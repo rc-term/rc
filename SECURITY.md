@@ -189,24 +189,29 @@ history. Machine-specific configuration and credentials live outside the repo.
 
 | Area / threat | Tests |
 | --- | --- |
-| Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional` |
+| Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional`, `TestConsumeEnrollmentRollbackOnPersistenceFailure`, `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
 | CSRF/Origin/Host/CORS/API validation | `TestHostOriginCSRFAndValidation`, `TestStaticAssetsAndHeaders`, `TestHostOriginHelpers` |
 | Session auth/isolation/identity pin/rename/reuse | `TestSessionsIsolationRenameAndReuse`, `TestStoreShareIdentityPin`, `TestMaliciousSessionNameIsData` |
-| CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown` |
+| CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, `TestDaemonStartReleasesLockOnUnixListenFailure`, `TestWaitForDaemonGoneStaleSocket` |
 | Terminal safety, injection, paste/control/bracket/keys, dedupe/concurrency, transactional state | `TestTmuxPasteKeysAndInjection`, `TestPasteAndKeysAPI`, `TestInputDedupeAndSerialization`, `TestConcurrentRequestsAndBuffers`, `TestTmuxCaptureBounds`, `TestTailBuffer`, `TestTrimTailLines`, `TestRedactDebugArgs`, `TestStoreMutationsRollbackOnPersistenceFailure`, `TestOffPersistenceFailureKeepsConsistentState` |
 | XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders` |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
 | TLS cert/key/host coverage/key perms, TLS1.3 minimum, verification failures, Secure cookie/HSTS, plain-HTTP public Host rejection | `TestLoadTLSValidation`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonTLSRepeatedShutdown`, `TestPublicHostNotAcceptedOnPlainHTTP` |
-| Install/lifecycle/plist/doctor/perms | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestDoctorBaselineAndProblems`, `TestDoctorTLSValidation`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
-| Run env/cwd/args/helper/reuse/PID ancestry/nested attach | `TestStartOrReuseSessionPreservesEnvCwdArgs`, `TestExecHelper`, `TestEncodeDecodeEnv`, `TestResolveSessionNameAndPID`, `TestTmuxRunHelpersAndCleanup`, `TestAttachArgsNestedTmux` |
+| Install/lifecycle/plist/doctor/perms/purge-safety | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdPrintErrorFailsClosed`, `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestDoctorBaselineAndProblems`, `TestDoctorTLSValidation`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
+| Run env/cwd/args/helper/reuse/PID ancestry/nested attach | `TestStartOrReuseSessionPreservesEnvCwdArgs`, `TestExecHelper`, `TestEncodeDecodeEnv`, `TestResolveSessionNameAndPID`, `TestTmuxRunHelpersAndCleanup`, `TestAttachArgsNestedTmux`, `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
 | Fuzz targets | `FuzzValidatePasteText`, `FuzzSessionID`, `FuzzValidKey`, `FuzzParsePublicURL`, `FuzzDecodeEnv` (bounded runs documented in STATE) |
 | Repository/history hygiene | Pre-commit scan for personal emails/domains/tunnel UUIDs/credentials/absolute home paths; Git history rewritten locally to generic author identity before any push; docs use `rc.example.com`/`YOUR_*` placeholders only |
 
 ## Known limitations, remaining risks and unresolved questions
 
-- Independent security/engineering reviews have not yet completed; public
-  deployment is not approved.
+- Independent delta reviews and manual Mac + Cloudflare + iPhone acceptance are
+  still pending; public deployment is not approved.
+- Revocation/expiry linearization: queued SSE snapshots are dropped after
+  revocation/expiry checks, but an SSE write already in progress can complete
+  after the administrative revoke call returns (at most one pre-revocation
+  snapshot; documented exception). Strict no-bytes-after-return would require
+  canceling in-flight writes; not claimed.
 - No WebAuthn/passkeys: cookie persistence depends on Safari/iPhone; users should
   rely on device passcode/biometric lock; passkey integration is future work.
 - No built-in SSH tunnel supervisor: external OpenSSH/cloudflared services are

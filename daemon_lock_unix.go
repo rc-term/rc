@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+var errDaemonRunning = errors.New("daemon already running for this data directory")
+
 type daemonLock struct {
 	f *os.File
 }
@@ -25,7 +27,7 @@ func acquireDaemonLock(dataDir string) (*daemonLock, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, errors.New("daemon already running for this data directory")
+		return nil, errDaemonRunning
 	}
 	return &daemonLock{f: f}, nil
 }
@@ -37,4 +39,17 @@ func (l *daemonLock) Close() {
 	_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
 	_ = l.f.Close()
 	l.f = nil
+}
+
+// daemonLockHeld reports whether another live daemon holds the data-dir flock.
+func daemonLockHeld(dataDir string) (bool, error) {
+	l, err := acquireDaemonLock(dataDir)
+	if err == nil {
+		l.Close()
+		return false, nil
+	}
+	if errors.Is(err, errDaemonRunning) {
+		return true, nil
+	}
+	return false, err
 }

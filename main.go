@@ -223,7 +223,7 @@ func cmdStop(paths Paths, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: stop failed: %v\n", err)
 		return 1
 	}
-	if err := waitForDaemonGone(paths, 5*time.Second); err != nil {
+	if err := waitForDaemonGone(paths, 6*time.Second); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}

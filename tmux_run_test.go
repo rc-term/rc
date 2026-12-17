@@ -13,6 +13,9 @@ import (
 )
 
 func TestResolveSessionNameAndPID(t *testing.T) {
+	if _, err := exec.Command("ps", "-o", "ppid=", "-p", strconv.Itoa(os.Getpid())).Output(); err != nil {
+		t.Skip("ps process lookup unavailable in this environment")
+	}
 	e := newTmuxTestEnv(t)
 	ctx := context.Background()
 	sid := e.startSession(t, "weird name; x", 80, 12, "/bin/sleep", "30")
@@ -263,5 +266,66 @@ func TestAttachArgsNestedTmux(t *testing.T) {
 	tm := &Tmux{Env: []string{"PATH=/bin", "TMUX=/tmp/sock,1,0"}}
 	if !tm.envHas("TMUX") || tm.envHas("TMUX_PANE") {
 		t.Fatalf("envHas mismatch")
+	}
+}
+
+func TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure(t *testing.T) {
+	dir := shortTempDir(t)
+	logFile := filepath.Join(dir, "tmux-calls.log")
+	for _, tc := range []struct {
+		name    string
+		display string
+	}{
+		{"malformed metadata", "bad\n"},
+		{"mismatched name", "other\t%0\t80\t24\t0\t123\t456\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(logFile)
+			script := filepath.Join(dir, "fake-tmux")
+			body := "#!/bin/sh\n" +
+				"echo \"CALL:$*\" >> '" + logFile + "'\n" +
+				"case \"$1\" in\n" +
+				"new-session) printf '$42\\n' ;;\n" +
+				"set-option) exit 0 ;;\n" +
+				"display-message) printf '" + tc.display + "' ;;\n" +
+				"kill-session) exit 0 ;;\n" +
+				"esac\n"
+			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tm := &Tmux{Bin: script, Timeout: time.Second}
+			_, err := tm.CreateSessionWithEnv(context.Background(), "okname", dir, "/bin/true", filepath.Join(dir, "env-x"), "/bin/sh", nil)
+			if err == nil {
+				t.Fatal("expected metadata failure")
+			}
+			calls, _ := os.ReadFile(logFile)
+			if !strings.Contains(string(calls), "kill-session -t $42") {
+				t.Fatalf("created session was not cleaned up: %q", calls)
+			}
+		})
+	}
+}
+
+func TestAttachSessionExecutesSwitchClientInTmux(t *testing.T) {
+	dir := shortTempDir(t)
+	logFile := filepath.Join(dir, "attach.log")
+	script := filepath.Join(dir, "fake-attach")
+	body := "#!/bin/sh\necho \"$*\" >> '" + logFile + "'\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseEnv := []string{"PATH=/usr/bin:/bin"}
+	tm := &Tmux{Bin: script, Env: baseEnv}
+	if err := tm.AttachSession("$2"); err != nil {
+		t.Fatalf("AttachSession outside tmux: %v", err)
+	}
+	tm.Env = append(append([]string{}, baseEnv...), "TMUX=/tmp/sock,1,0")
+	if err := tm.AttachSession("$2"); err != nil {
+		t.Fatalf("AttachSession inside tmux: %v", err)
+	}
+	logged, _ := os.ReadFile(logFile)
+	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(lines) != 2 || lines[0] != "attach-session -t $2" || lines[1] != "switch-client -t $2" {
+		t.Fatalf("unexpected attach invocations: %v", lines)
 	}
 }

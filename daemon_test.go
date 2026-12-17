@@ -579,3 +579,35 @@ func TestDaemonStopBoundedWithStalledPoll(t *testing.T) {
 		t.Fatal("stalled poller did not exit after release")
 	}
 }
+
+func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	_ = e.startSession(t, "locktest", 80, 12, "/bin/cat")
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	badPaths := paths
+	badPaths.Socket = filepath.Join(paths.DataDir, "missing-parent", "rc.sock")
+	d1, err := newDaemon(badPaths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d1.Start(); err == nil {
+		t.Fatal("Start succeeded with missing socket parent")
+	}
+	if held, err := daemonLockHeld(paths.DataDir); err != nil || held {
+		t.Fatalf("failed Start leaked daemon lock: held=%v err=%v", held, err)
+	}
+	// Same data dir can start on a retry / new daemon immediately.
+	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d2.Start(); err != nil {
+		t.Fatalf("retry Start after failed Start: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := d2.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}

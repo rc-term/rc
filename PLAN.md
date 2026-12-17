@@ -25,7 +25,8 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Go 1.27.5 darwin/arm64; tmux 3.8a at `/opt/homebrew/bin/tmux`.
 - macOS 26.5.2, 8 CPUs, 16 GiB RAM. Existing default tmux sessions were left untouched; tests use disposable isolated
   `TMUX_TMPDIR` servers under `/tmp`.
-- OpenSSH client/server tools available for the disposable loopback relay test.
+- External Cloudflare Tunnel and OpenSSH are user-managed deployment choices; no
+  integrated tunnel relay or loopback sshd test exists in the Go suite.
 
 ## Backend decision (P0, retained)
 

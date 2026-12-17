@@ -210,10 +210,16 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
        service: https://127.0.0.1:8788
        originRequest:
          originServerName: rc.example.com
+         httpHostHeader: rc.example.com
          # If using Cloudflare Origin CA, point caPool at its root certificate:
          # caPool: /path/to/YOUR_ORIGIN_CA_ROOT.pem
      - service: http_status:404
    ```
+   `originServerName` controls certificate/SNI verification; `httpHostHeader`
+   pins the Host header sent to rc. **Set `httpHostHeader` to the public host and
+   port when the public URL has a non-default port** (for example
+   `rc.example.com:8443` for `https://rc.example.com:8443`) so `Host` and the
+   browser `Origin` agree exactly; rc rejects mismatches (fail closed).
    Do not use `noTLSVerify`; configure `caPool` or a publicly trusted certificate
    instead. Browser requests reach rc via HTTPS, so rc sets `Secure` cookies and
    HSTS and validates `Origin: https://rc.example.com` and the Host allowlist.
@@ -222,7 +228,9 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    required so `Secure` cookies/HSTS/Origin checks stay sound without trusting
    forwarded headers. The `cloudflared`↔Mac hop is local but TLS certificate
    validation remains mandatory; see [SECURITY.md](SECURITY.md) for the trust
-   rationale.
+   rationale. After connecting, verify `https://rc.example.com/pair` loads over
+   valid TLS with no warnings and, on the origin, that TLS, `Host`, `Origin` and
+   the certificate SAN all agree.
 7. **Validate** before exposing anything widely:
    ```sh
    cloudflared tunnel ingress validate
@@ -456,6 +464,15 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
   validation and `cloudflared tunnel info`; for SSH inspect your own `ssh`
   process/service, key permissions (`0600`), `known_hosts` and remote port bind
   permissions (`GatewayPorts`). `rc` does not manage these processes.
+- **`daemon already running`** — another daemon owns the socket/flock; use `rc
+  status`, `rc restart`/`rc stop`, or check for a stray foreground `rc daemon`.
+- **Stale socket after a killed daemon** — `rc doctor` reports an unreachable
+  socket; `rc stop`/`uninstall` treat a stale socket as gone when no daemon flock
+  is held, but you can recover manually with `rm ~/.rc/rc.sock` if needed. Never
+  delete a socket while a daemon is running.
+- **Permissions error** — `~/.rc` must be `0700`, config/state/socket `0600`;
+  doctor prints the exact `chmod` command. Fix rather than loosening. TLS private
+  keys must be regular files owned by you with no group/world bits.
 - **After Mac reboot** — tmux sessions do not survive a reboot; launchd restarts
   the daemon, devices/config/shares remain, inactive shares are shown as
   `inactive` by `rc list`; start sessions again and re-attach as needed.
@@ -484,10 +501,15 @@ make run CMD="opencode"   # build + rc run
 ```
 
 Tests use isolated disposable `TMUX_TMPDIR` servers under `/tmp` and never touch
-existing user sessions. The remote transport test starts a disposable loopback
-`sshd` with temporary host/client keys; it skips if OpenSSH server tools are not
-available. `govulncheck` is not installed by this repository; if you have it,
-run `govulncheck ./...` as an extra check.
+existing user sessions. Automated Go tests cover the application, TLS origin,
+auth, stores, lifecycle, tmux integration and CLI helpers; there is **no
+automated test for external `cloudflared` or `sshd`** because those services are
+external and not supervised by rc. Validate them manually: run your tunnel,
+confirm `https://rc.example.com/pair` loads with valid TLS and no warnings,
+confirm the origin sees the expected `Host`/`Origin` (pinning `httpHostHeader`
+for Cloudflare), then complete `rc pair` and a Paste/Enter smoke test from the
+iPhone. `govulncheck` is not installed by this repository; if you have it, run
+`govulncheck ./...` as an extra check.
 
 **Known limitations** (details in `STATE.md` / `SECURITY.md`): no WebAuthn/passkey
 initial implementation; remote requires your own external tunnel (Cloudflare

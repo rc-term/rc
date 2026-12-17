@@ -293,3 +293,33 @@ func TestHostOriginHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForDaemonGoneStaleSocket(t *testing.T) {
+	paths := testDaemonPaths(t)
+	ln, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(paths.Socket, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ul := ln.(*net.UnixListener)
+	ul.SetUnlinkOnClose(false)
+	_ = ln.Close()
+	start := time.Now()
+	if err := waitForDaemonGone(paths, 2*time.Second); err != nil {
+		t.Fatalf("stale socket without daemon lock not treated as gone: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("stale socket check was slow: %s", time.Since(start))
+	}
+	// If the daemon flock is held, an unresponsive socket is not assumed gone.
+	lock, err := acquireDaemonLock(paths.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := waitForDaemonGone(paths, 300*time.Millisecond); err == nil {
+		t.Fatal("waitForDaemonGone succeeded while daemon lock was held")
+	}
+}

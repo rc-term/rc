@@ -312,16 +312,19 @@ func (s *Store) ConsumeEnrollment(token, name string) (Device, string, error) {
 		delete(s.enrollments, h)
 		return Device{}, "", errInvalidEnrollment
 	}
-	// Single-use: consume before any further work.
+	// Single-use: consume before any further work, restoring on any failure.
 	delete(s.enrollments, h)
+	restoreEnrollment := func() { s.enrollments[h] = e }
 
 	idBytes := make([]byte, 9)
 	if _, err := rand.Read(idBytes); err != nil {
+		restoreEnrollment()
 		return Device{}, "", fmt.Errorf("secure random: %w", err)
 	}
 	deviceID := "dev-" + hex.EncodeToString(idBytes)
 	rawToken, err := randomToken(32)
 	if err != nil {
+		restoreEnrollment()
 		return Device{}, "", err
 	}
 	d := Device{
@@ -332,12 +335,15 @@ func (s *Store) ConsumeEnrollment(token, name string) (Device, string, error) {
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(s.deviceTTL),
 	}
+	oldDirty := s.dirty
 	s.state.Devices = append(s.state.Devices, d)
 	s.dirty = true
 	if err := s.saveLocked(); err != nil {
-		// Remove the in-memory device so a failed persistence never grants access.
+		// Remove the in-memory device and restore the enrollment code so a
+		// failed persistence creates no device and leaves the code retryable.
 		s.state.Devices = s.state.Devices[:len(s.state.Devices)-1]
-		s.dirty = true
+		s.dirty = oldDirty
+		restoreEnrollment()
 		return Device{}, "", err
 	}
 	return d, rawToken, nil
@@ -362,10 +368,14 @@ func (s *Store) Authenticate(token string) (Device, error) {
 			return Device{}, errUnauthorized
 		}
 		if now.Sub(d.LastSeenAt) > time.Minute {
+			oldSeen := d.LastSeenAt
+			oldDirty := s.dirty
 			d.LastSeenAt = now
 			s.dirty = true
 			if now.Sub(s.lastPersist) > lastSeenPersistGate {
 				if err := s.saveLocked(); err != nil {
+					d.LastSeenAt = oldSeen
+					s.dirty = oldDirty
 					return Device{}, err
 				}
 			}

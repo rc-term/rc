@@ -190,6 +190,7 @@ func (d *Daemon) Start() error {
 
 	adminLn, err := net.Listen("unix", d.paths.Socket)
 	if err != nil {
+		cleanup()
 		return fmt.Errorf("listen unix socket: %w", err)
 	}
 	d.adminLn = adminLn
@@ -378,6 +379,11 @@ func (d *Daemon) Stop(ctx context.Context) error {
 			errCh <- ctx.Err()
 		}
 
+		// Persist state while the flock is still held so a successor cannot load
+		// the file and then be overwritten by this instance's pending flush.
+		if err := d.store.Flush(); err != nil {
+			errCh <- err
+		}
 		d.mu.Lock()
 		if d.ownsSocket {
 			_ = os.Remove(socket)
@@ -388,9 +394,6 @@ func (d *Daemon) Stop(ctx context.Context) error {
 			d.lock = nil
 		}
 		d.mu.Unlock()
-		if err := d.store.Flush(); err != nil {
-			errCh <- err
-		}
 		close(errCh)
 		for err := range errCh {
 			if err != nil && d.stopErr == nil {

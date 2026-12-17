@@ -60,12 +60,12 @@ func TestLaunchdInstallLifecycleFake(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths := Paths{
-		DataDir:        filepath.Join(root, "data"),
-		Config:         filepath.Join(root, "data", "config.json"),
-		State:          filepath.Join(root, "data", "state.json"),
-		RunDir:         filepath.Join(root, "data", "run"),
+		DataDir:        filepath.Join(root, "rc-data"),
+		Config:         filepath.Join(root, "rc-data", "config.json"),
+		State:          filepath.Join(root, "rc-data", "state.json"),
+		RunDir:         filepath.Join(root, "rc-data", "run"),
 		Socket:         filepath.Join(root, "data", "rc.sock"),
-		Log:            filepath.Join(root, "data", "daemon.log"),
+		Log:            filepath.Join(root, "rc-data", "daemon.log"),
 		BinDir:         filepath.Join(root, "bin"),
 		Bin:            filepath.Join(root, "bin", "rc"),
 		LaunchAgentDir: filepath.Join(root, "LaunchAgents"),
@@ -92,7 +92,7 @@ func TestLaunchdInstallLifecycleFake(t *testing.T) {
 			if loaded {
 				return "loaded", nil
 			}
-			return "", errors.New("not loaded")
+			return "Could not find service \"dev.rc.daemon\" in domain for port", errors.New("exit status 113")
 		case "bootstrap":
 			loaded = true
 			return "", nil
@@ -317,5 +317,91 @@ func TestLaunchdBootoutFailureFailsClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.DataDir); err != nil {
 		t.Fatal("data dir removed despite failed bootout")
+	}
+}
+
+func TestLaunchdPrintErrorFailsClosed(t *testing.T) {
+	root := shortTempDir(t)
+	paths := Paths{
+		DataDir: filepath.Join(root, "rc-data"), BinDir: filepath.Join(root, "bin"),
+		Bin: filepath.Join(root, "bin", "rc"), Plist: filepath.Join(root, "agent.plist"), Label: DefaultLabel,
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(paths.BinDir, 0o755)
+	if err := os.WriteFile(paths.Bin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Plist, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := &launchd{
+		paths: paths, uid: 501, goos: "darwin",
+		run: func(name string, args ...string) (string, error) {
+			if args[0] == "print" {
+				return "permission denied", errors.New("exit status 1")
+			}
+			return "", errors.New("unexpected launchctl call")
+		},
+		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
+		execPath: func() (string, error) { return paths.Bin, nil },
+		homeDir:  func() (string, error) { return root, nil },
+	}
+	if err := l.Stop(); err == nil {
+		t.Fatal("Stop succeeded when launchctl print failed operationally")
+	}
+	if err := l.Uninstall(false); err == nil {
+		t.Fatal("Uninstall succeeded when launchctl print failed operationally")
+	}
+	if _, err := os.Stat(paths.Plist); err != nil {
+		t.Fatal("plist removed despite unknown launchd state")
+	}
+	if _, err := os.Stat(paths.Bin); err != nil {
+		t.Fatal("binary removed despite unknown launchd state")
+	}
+	if _, err := os.Stat(paths.DataDir); err != nil {
+		t.Fatal("data dir removed despite unknown launchd state")
+	}
+}
+
+func TestSafeRemoveDataDirRefusesUnsafePaths(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	linkDir := shortTempDir(t)
+	link := filepath.Join(linkDir, "rc-link")
+	if err := os.Symlink("/private/tmp", link); err != nil {
+		t.Fatal(err)
+	}
+	refuse := []string{
+		"/", "/tmp", "/private", "/private/tmp", "/private/var", "/var", "/etc", "/Users", "/System",
+		cwd, home, link, filepath.Join(cwd, "rc-data"),
+	}
+	for _, path := range refuse {
+		if err := safeRemoveDataDir(path); err == nil {
+			t.Errorf("safeRemoveDataDir(%q) unexpectedly allowed", path)
+		} else if _, statErr := os.Stat(path); statErr != nil && path != link && path != filepath.Join(cwd, "rc-data") {
+			// Never actually remove system/home/cwd targets; this is just a sanity guard.
+			if errors.Is(statErr, os.ErrNotExist) && path != "/private/tmp" && path != "/private/var" {
+				// Not all platform placeholders exist (e.g. /private/etc); refusal is what matters.
+			}
+		}
+	}
+	// A dedicated rc-* leaf under a disposable root remains removable.
+	safeDir := filepath.Join(linkDir, "rc-safe-remove")
+	if err := os.Mkdir(safeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(safeDir, "state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := safeRemoveDataDir(safeDir); err != nil {
+		t.Fatalf("safeRemoveDataDir(dedicated): %v", err)
+	}
+	if _, err := os.Stat(safeDir); !os.IsNotExist(err) {
+		t.Fatal("dedicated data directory was not removed")
 	}
 }

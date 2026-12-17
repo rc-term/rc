@@ -169,9 +169,24 @@ func (l *launchd) domain() string {
 	return fmt.Sprintf("gui/%d", l.uid)
 }
 
-func (l *launchd) isLoaded() bool {
-	_, err := l.run("launchctl", "print", l.target())
-	return err == nil
+// loadState probes launchd without conflating operational errors with absence.
+func (l *launchd) loadState() (bool, error) {
+	out, err := l.run("launchctl", "print", l.target())
+	if err == nil {
+		return true, nil
+	}
+	low := strings.ToLower(out)
+	for _, marker := range []string{
+		"could not find service",
+		"could not find specified service",
+		"service not found",
+		"no such process",
+	} {
+		if strings.Contains(low, marker) {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("launchctl print failed: %w: %s", err, sanitizeLogLine(out))
 }
 
 func (l *launchd) bootstrap() error {
@@ -188,7 +203,11 @@ func (l *launchd) bootout() error {
 		return fmt.Errorf("launchctl bootout failed: %w: %s", err, sanitizeLogLine(out))
 	}
 	for i := 0; i < 10; i++ {
-		if !l.isLoaded() {
+		loaded, err := l.loadState()
+		if err != nil {
+			return err
+		}
+		if !loaded {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -243,7 +262,11 @@ func (l *launchd) Install() error {
 		return fmt.Errorf("write LaunchAgent: %w", err)
 	}
 	// Idempotent restart: stop old job if present, then bootstrap the updated plist.
-	if l.isLoaded() {
+	loaded, err := l.loadState()
+	if err != nil {
+		return err
+	}
+	if loaded {
 		if err := l.bootout(); err != nil {
 			return err
 		}
@@ -258,7 +281,11 @@ func (l *launchd) Start() error {
 	if _, err := os.Stat(l.paths.Plist); err != nil {
 		return errors.New("rc is not installed; run: rc install")
 	}
-	if l.isLoaded() {
+	loaded, err := l.loadState()
+	if err != nil {
+		return err
+	}
+	if loaded {
 		return l.kickstart()
 	}
 	return l.bootstrap()
@@ -268,7 +295,11 @@ func (l *launchd) Stop() error {
 	if err := l.requireDarwin(); err != nil {
 		return err
 	}
-	if !l.isLoaded() {
+	loaded, err := l.loadState()
+	if err != nil {
+		return err
+	}
+	if !loaded {
 		return nil
 	}
 	return l.bootout()
@@ -281,37 +312,151 @@ func (l *launchd) Restart() error {
 	if _, err := os.Stat(l.paths.Plist); err != nil {
 		return errors.New("rc is not installed; run: rc install")
 	}
-	if l.isLoaded() {
+	loaded, err := l.loadState()
+	if err != nil {
+		return err
+	}
+	if loaded {
 		return l.kickstart()
 	}
 	return l.bootstrap()
 }
 
-func safeRemoveDataDir(path string) error {
+func canonicalExistingPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
+		return "", err
+	}
+	p := filepath.Clean(abs)
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", err
+		}
+		suffix = append(suffix, filepath.Base(p))
+		p = parent
+	}
+}
+
+func isPathAncestor(parent, child string) bool {
+	if parent == child {
+		return true
+	}
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func safeRemoveDataDir(path string) error {
+	// Refuse a symlinked data directory itself; parent symlinks such as
+	// /tmp -> /private/tmp are resolved before checking.
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to purge a symlinked data directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if abs == "/" || abs == "/tmp" || abs == "/var" || abs == "/Users" {
-		return fmt.Errorf("refusing to remove unsafe data directory %s", abs)
+	resolved, err := canonicalExistingPath(path)
+	if err != nil {
+		return fmt.Errorf("canonicalize data directory: %w", err)
 	}
-	home, _ := os.UserHomeDir()
-	if home != "" && abs == home {
-		return errors.New("refusing to remove home directory")
+	if resolved == string(os.PathSeparator) {
+		return fmt.Errorf("refusing to remove unsafe data directory %s", resolved)
 	}
-	return os.RemoveAll(abs)
+	systemRoots := []string{
+		"/", "/tmp", "/var", "/etc", "/private", "/private/tmp", "/private/var",
+		"/private/etc", "/Users", "/System", "/Library", "/Applications",
+		"/bin", "/sbin", "/usr", "/opt", "/dev", "/home",
+	}
+	for _, root := range systemRoots {
+		if resolved == root {
+			return fmt.Errorf("refusing to remove unsafe data directory %s", resolved)
+		}
+	}
+	base := filepath.Base(resolved)
+	if base != ".rc" && !strings.HasPrefix(base, "rc-") && !strings.HasPrefix(base, ".rc-") {
+		return fmt.Errorf("refusing to purge unapproved data directory name %q", base)
+	}
+	canonicalHome := ""
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if ch, err := canonicalExistingPath(home); err == nil {
+			canonicalHome = ch
+			if resolved == canonicalHome || isPathAncestor(resolved, canonicalHome) {
+				return fmt.Errorf("refusing to remove home or an ancestor of home: %s", resolved)
+			}
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if canonicalCwd, err := canonicalExistingPath(cwd); err == nil {
+			if resolved == canonicalCwd || isPathAncestor(resolved, canonicalCwd) {
+				return fmt.Errorf("refusing to remove current working directory or an ancestor: %s", resolved)
+			}
+		}
+	}
+	// Purge is limited to the default per-user rc directory (or a direct
+	// dedicated rc-* child of home) and disposable rc-* leaves under temp roots.
+	approved := false
+	if canonicalHome != "" {
+		if resolved == filepath.Join(canonicalHome, ".rc") {
+			approved = true
+		} else if filepath.Dir(resolved) == canonicalHome &&
+			(base == ".rc" || strings.HasPrefix(base, "rc-") || strings.HasPrefix(base, ".rc-")) {
+			approved = true
+		}
+	}
+	tempCandidates := []string{os.TempDir(), "/private/tmp", "/private/var/tmp", "/tmp", "/var/tmp"}
+	for _, root := range tempCandidates {
+		if root == "" {
+			continue
+		}
+		canonicalRoot, err := canonicalExistingPath(root)
+		if err != nil {
+			continue
+		}
+		if isPathAncestor(canonicalRoot, resolved) {
+			approved = true
+			break
+		}
+	}
+	if !approved {
+		return fmt.Errorf("refusing to purge unapproved data directory %s", resolved)
+	}
+	if info, err := os.Lstat(resolved); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("refusing to purge non-directory %s", resolved)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.RemoveAll(resolved)
 }
 
 func (l *launchd) Uninstall(purge bool) error {
 	if err := l.requireDarwin(); err != nil {
 		return err
 	}
-	if l.isLoaded() {
+	loaded, err := l.loadState()
+	if err != nil {
+		return err
+	}
+	if loaded {
 		if err := l.bootout(); err != nil {
 			return err
 		}
 	}
-	if err := waitForDaemonGone(l.paths, 3*time.Second); err != nil {
+	if err := waitForDaemonGone(l.paths, 6*time.Second); err != nil {
 		return fmt.Errorf("daemon is still running; refusing to uninstall: %w", err)
 	}
 	if err := os.Remove(l.paths.Plist); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -370,8 +515,15 @@ func waitForDaemonGone(paths Paths, timeout time.Duration) error {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		// Socket still exists but no daemon responds (stopping/crashed). Keep
-		// waiting for the socket to disappear until the deadline.
+		// Socket exists but no daemon answers. If the daemon flock is also
+		// free, the socket is stale (e.g. crash) and no daemon is running.
+		held, lockErr := daemonLockHeld(filepath.Dir(paths.Socket))
+		if lockErr != nil {
+			return fmt.Errorf("cannot determine daemon state: %w", lockErr)
+		}
+		if !held {
+			return nil
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return errors.New("daemon is still running or its socket still exists")

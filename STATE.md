@@ -21,10 +21,21 @@
   - Review artifacts (prompts, invocation metadata, logs, reports) are preserved
     outside the repository in the local review workspace under
     `rc-reviews/94f6823/{muse,luna}/` (not tracked, not pushed).
-- **Remediation implemented after both reviews**; a corrected candidate commit is
-  on local `main` (SHA reported in handoff/git log) and both reviewers are to be
-  reinvoked for focused delta reviews against it. Nothing has been pushed or
-  published.
+- **Remediation cycle 1** produced commit `19f7a6578936c6320f211448571c3c11cddce7db`.
+  Focused **delta review cycle 2** was then run independently against 19f7a65:
+  - Muse delta: **PASS** (all prior findings resolved; three low hardening notes
+    N1 start lock leak, N2 flush-before-unlock ordering, N3 stale-socket UX).
+  - Luna delta: **BLOCKED** (D-01 launchd probe error classification, D-02
+    destructive purge path safety, D-07 Cloudflare `httpHostHeader` docs; plus
+    D-03/D-04 rollback, D-05/D-06 cleanup, D-08 stale docs, D-09 SSE in-flight
+    residual, D-10 nested-tmux test gap).
+  - Delta review artifacts are preserved locally under
+    `rc-reviews/19f7a65/{muse,luna}/` (outside repo, not tracked).
+- **Delta remediation implemented**: all confirmed blockers and actionable
+  findings fixed with regression tests (table row below). The post-delta
+  corrected candidate commit is on local `main` (SHA reported in handoff/git
+  log); a final focused confirmation review/manual acceptance remains. Nothing
+  has been pushed or published.
 - Existing default tmux sessions were never modified or terminated. All tests and
   reproductions use disposable isolated `TMUX_TMPDIR` servers under `/tmp` with
   `TMUX`/`TMUX_PANE` removed; cleanup kills only isolated servers/directories.
@@ -56,6 +67,24 @@ Non-blocking review observations accepted for manual/browser acceptance: no real
 browser/Safari automation in the Go suite (static/asset tests + manual checklist),
 terminal not an `aria-live` region (avoid noisy screen-reader updates), clipboard
 behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
+
+### Delta review findings (cycle 2) and remediation
+
+| ID | Source | Finding | Status / fix | Regression tests |
+| --- | --- | --- | --- | --- |
+| D-01 | Luna | `launchctl print` operational errors treated as job absent; Stop/Uninstall could proceed while unknown/loaded | Fixed: `launchd.loadState()` classifies only documented not-found markers as absent; all other errors propagate through Install/Start/Stop/Restart/Uninstall/bootout verification | `TestLaunchdPrintErrorFailsClosed`, `TestLaunchdBootoutFailureFailsClosed`, lifecycle test |
+| D-02/N3 | Luna/Muse | `--purge` only lexically blocked few roots; symlinks/`/private/tmp`/cwd broad dirs could be targeted; stale socket UX trap | Fixed: canonicalize paths/symlinks, reject roots/home/cwd ancestors/broad system dirs, require dedicated rc leaf under home or temp roots, reject symlinked data dir, distinguish stale socket when flock free, 6 s wait; docs recovery | `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestWaitForDaemonGoneStaleSocket` |
+| D-03 | Luna | Failed enrollment persistence consumed valid pairing code | Fixed: restore enrollment entry and dirty state on failure; code retryable | `TestConsumeEnrollmentRollbackOnPersistenceFailure` |
+| D-04 | Luna | Failed throttled LastSeen persistence left memory ahead of disk | Fixed: restore timestamp/dirty flag on save failure | `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
+| D-05/N1 | Luna/Muse | Unix-socket listen failure leaked daemon flock | Fixed: `cleanup()` on every Start failure path including unix listen | `TestDaemonStartReleasesLockOnUnixListenFailure` |
+| D-06 | Luna | Post-create tmux metadata failure/mismatch left created session alive | Fixed: cleanup exact newly created session ID on MarkManaged/metadata/mismatch failures | `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
+| D-07 | Luna | Cloudflare quick start did not pin Host header required by Origin validation | Fixed docs: sample includes `httpHostHeader: rc.example.com` (with port note), explicit TLS/Host/Origin validation step; no forwarded-header trust kept | `TestDaemonTLSEnrollmentAndVerification` (Origin/Host mismatch => 403), `TestPublicHostNotAcceptedOnPlainHTTP` |
+| D-08 | Luna | README/PLAN claimed automated sshd/cloudflared transport test that was removed | Fixed docs: removed stale claims; explicitly manual external tunnel validation checklist; no in-process supervision/test claimed | Documentation audit; `rg` no stale test claims |
+| D-09 | Luna/Muse | In-flight SSE write can complete after revoke call returns | Accepted/documented residual (at most one pre-revocation snapshot; queued snapshots blocked; no strict write-cancel linearization claimed). See SECURITY/STATE limitations | `TestSSENoSensitiveSnapshotAfterRevoke`, existing revocation/expiry tests |
+| D-10 | Luna | Nested tmux only helper-level tested | Improved: `AttachSession` executes fake tmux with/without TMUX and verifies actual `switch-client`/`attach-session` argv/env; real pty/device nested client remains manual acceptance (external); no defect observed | `TestAttachSessionExecutesSwitchClientInTmux`, `TestAttachArgsNestedTmux` |
+| N2 | Muse | `Stop` released socket/flock before state flush | Fixed: `store.Flush()` while flock/socket still held, then remove socket/release lock | Code ordering in `Daemon.Stop`; shutdown tests |
+| R1–R7 | Muse/Luna | Micro-race/residual notes (share removal vs input, `__exec` parent not pinned to RunDir/loader vars, shared connection sem, chmod window, install writes before bootout, dedupe API semantic change) | Evaluated/accepted within documented single-user/same-user trust model; SSE write and share/unshare in-flight exceptions documented; no new feature added | Documented in SECURITY/STATE |
+
 
 ## Environment
 
@@ -130,12 +159,12 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
 
 ```sh
 gofmt -l .                         # clean
-go test -count=1 ./...              # PASS (~11.1s)
-go test -count=1 -race ./...        # PASS (~10.8s)
+go test -count=1 ./...              # PASS (~12.8s; TestResolveSessionNameAndPID skips only if ps unavailable)
+go test -count=1 -race ./...        # PASS (~12.5s)
 go vet ./...                        # clean
-go test -coverprofile=/tmp/rc-cover-fix.out ./...
-go tool cover -func=/tmp/rc-cover-fix.out | tail -1   # 77.6% statements
-go build -trimpath -o /tmp/rc-fix .  # 11,865,538 bytes, Mach-O arm64
+go test -coverprofile=/tmp/rc-cover-d2.out ./...
+go tool cover -func=/tmp/rc-cover-d2.out | tail -1   # 78.5% statements
+go build -trimpath -o /tmp/rc-d2 .  # 11,898,994 bytes, Mach-O arm64
 go list -m all                      # rc only
 go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./... | sort -u  # rc
 # bounded fuzz (each 2s, all PASS):
@@ -146,21 +175,22 @@ go test -run='^$' -fuzz='^FuzzParsePublicURL$' -fuzztime=2s .
 go test -run='^$' -fuzz='^FuzzDecodeEnv$' -fuzztime=2s .
 ```
 
-- Regression coverage includes all confirmed review findings: persistence-failure
-  rollback for all mutations/Off, launchd bootout failure, post-revocation SSE
-  behavior, stalled-poller shutdown bound + repeated TLS shutdown, exact session
-  identity sharing, dedupe fingerprint/conflict/cancelled errors, nested-tmux
-  attach args, transient TLS key permissions, loopback-only HTTP Host policy,
-  trailing JSON rejection, private-dir `__exec`, daemon lock/stale socket, plus
-  prior auth/enrollment/CSRF/injection/XSS/limits/TLS/concurrency/store tests.
+- Regression coverage includes all confirmed review-cycle-1 and delta findings:
+  persistence rollback for shares/revoke/Off/enrollment/LastSeen, launchd
+  bootout/probe/uninstall/purge safety, bounded shutdown/repeated TLS/stalled
+  poll/stale socket, post-revocation SSE, exact session identity share, dedupe
+  fingerprints/conflicts/cancellation, nested-tmux command execution, TLS key
+  perms, loopback-only HTTP Host policy, trailing JSON, private-dir `__exec`,
+  daemon lock lifecycle, post-create tmux cleanup, plus prior auth/enrollment/
+  CSRF/injection/XSS/limits/TLS/concurrency/store tests.
 - Manual smoke in isolated env performed earlier; no default session touched.
 
-## Sizes (corrected candidate)
+## Sizes (post-delta candidate)
 
-- Source LOC: **6,298** (`5,497` Go non-test + `801` frontend HTML/CSS/JS/manifest;
+- Source LOC: **6,483** (`5,682` Go non-test + `801` frontend HTML/CSS/JS/manifest;
   `wc -l`).
-- Test LOC: **5,102**.
-- Binary: **11,865,538 bytes** (~11.3 MiB), darwin/arm64, `go build -trimpath`.
+- Test LOC: **5,408**.
+- Binary: **11,898,994 bytes** (~11.35 MiB), darwin/arm64, `go build -trimpath`.
 - Repository size: measured after corrected commit and reported in handoff.
 
 ## Measured resource usage (post-remediation, isolated tmux, 8-core arm64)
@@ -216,14 +246,16 @@ sampled separately):
   suite; manual Safari matrix required. Terminal is not an aria-live region by
   design (avoids noisy announcements).
 
-## Reviewer handoff (delta review)
+## Reviewer handoff (final confirmation)
 
-- Corrected candidate is on local `main` (SHA reported in handoff); delta reviewer
-  prompts/reports/metadata are preserved in the local review workspace alongside
-  the first-cycle reports. No push/public deployment.
-- Delta focus: verify each fixed finding against code/regression tests; check for
-  regressions from removing the SSH supervisor; verify Cloudflare/HTTPS origin
-  policy and docs; transactional store behavior under persistence failure;
-  bounded shutdown/repeated TLS test; exact session identity share; SSE
-  revocation/expiry ordering; dedupe fingerprint semantics; TLS key/state/config
-  strictness; nested tmux behavior; history/placeholder audit.
+- Post-delta candidate is on local `main` (SHA reported in handoff); review
+  artifacts for cycles 1 and 2 are preserved locally outside the repo. No
+  push/public deployment.
+- Final focus: verify D-01 launchd probe fail-closed, D-02 purge safety/stale
+  socket, D-03/D-04 enrollment/LastSeen rollback, D-05 Start lock cleanup, D-06
+  created-session cleanup, D-07 Cloudflare Host-header docs + Origin/Host test,
+  D-08 docs truthfulness, N2 flush ordering, nested attach exec test, and that
+  no regressions were introduced. D-09 in-flight SSE write is an explicit
+  documented residual, not a claim of strict no-write-after-return.
+- Manual Mac + Cloudflare Tunnel + iPhone acceptance remains the user's final
+  gate; external `cloudflared`/`sshd` are not installed or supervised by rc.

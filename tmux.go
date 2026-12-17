@@ -435,7 +435,7 @@ func processParentPID(ctx context.Context, pid int) (int, error) {
 		if ctx.Err() != nil {
 			return 0, fmt.Errorf("ps: %w", ctx.Err())
 		}
-		return 0, errors.New("process not found")
+		return 0, fmt.Errorf("%w: process not found", errNotFound)
 	}
 	fields := strings.Fields(string(out))
 	if len(fields) != 1 {

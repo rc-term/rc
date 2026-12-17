@@ -88,18 +88,23 @@ func (t *Tmux) CreateSessionWithEnv(ctx context.Context, name, cwd, rcBin, envFi
 	if !sessionIDRe.MatchString(id) {
 		return SessionMeta{}, errors.New("tmux: unexpected new session id")
 	}
-	if err := t.MarkManaged(ctx, id); err != nil {
-		// Only remove the session we just created.
+	cleanupCreated := func() {
+		// Only remove the exact session id returned by our new-session call.
 		cctx, cancel := context.WithTimeout(context.Background(), t.timeout())
 		_, _ = t.run(cctx, nil, "kill-session", "-t", id)
 		cancel()
+	}
+	if err := t.MarkManaged(ctx, id); err != nil {
+		cleanupCreated()
 		return SessionMeta{}, err
 	}
 	meta, err := t.SessionMeta(ctx, id)
 	if err != nil {
+		cleanupCreated()
 		return SessionMeta{}, err
 	}
 	if meta.Name != name {
+		cleanupCreated()
 		return SessionMeta{}, errors.New("tmux: session metadata mismatch")
 	}
 	return meta, nil

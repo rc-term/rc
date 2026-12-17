@@ -341,6 +341,19 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Fatalf("evil Host over TLS status=%d", resp.StatusCode)
 	}
+	// Origin host must equal the request Host (Cloudflare httpHostHeader contract).
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+	req.Header.Set("Origin", baseURL)
+	req.Host = "127.0.0.1:" + fmt.Sprint(port)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("Origin/Host mismatch over TLS status=%d want 403", resp.StatusCode)
+	}
 	// SSE over TLS works with the Secure cookie.
 	sseResp, err := func() (*http.Response, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
