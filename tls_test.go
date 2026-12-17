@@ -325,9 +325,10 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 403 {
-		t.Fatalf("http Origin over TLS status=%d want 403", resp.StatusCode)
+	if resp.StatusCode != 403 || !strings.Contains(string(body), "invalid origin") {
+		t.Fatalf("http Origin over TLS status=%d body=%s want 403 invalid origin", resp.StatusCode, body)
 	}
 	// Host allowlist still applies over TLS.
 	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
@@ -350,9 +351,10 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 403 {
-		t.Fatalf("Origin/Host mismatch over TLS status=%d want 403", resp.StatusCode)
+	if resp.StatusCode != 403 || !strings.Contains(string(body), "invalid origin") {
+		t.Fatalf("Origin/Host mismatch over TLS status=%d body=%s want 403 invalid origin", resp.StatusCode, body)
 	}
 	// SSE over TLS works with the Secure cookie.
 	sseResp, err := func() (*http.Response, error) {

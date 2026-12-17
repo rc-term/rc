@@ -42,14 +42,30 @@ func (l *daemonLock) Close() {
 }
 
 // daemonLockHeld reports whether another live daemon holds the data-dir flock.
+// It never creates the lock file or data directory.
 func daemonLockHeld(dataDir string) (bool, error) {
-	l, err := acquireDaemonLock(dataDir)
-	if err == nil {
-		l.Close()
+	path := filepath.Join(dataDir, "daemon.lock")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if errors.Is(err, errDaemonRunning) {
-		return true, nil
+	if err != nil {
+		return false, err
 	}
-	return false, err
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, errors.New("unsafe daemon lock file")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return true, nil
+		}
+		return false, err
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false, nil
 }

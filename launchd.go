@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -360,20 +361,22 @@ func isPathAncestor(parent, child string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-func safeRemoveDataDir(path string) error {
+func validatePurgePath(path string) (string, error) {
+	cleanPath := filepath.Clean(path)
 	// Refuse a symlinked data directory itself; parent symlinks such as
-	// /tmp -> /private/tmp are resolved before checking.
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refusing to purge a symlinked data directory")
+	// /tmp -> /private/tmp are resolved before checking. Clean first so a
+	// trailing slash or "/." cannot bypass the Lstat symlink check.
+	if info, err := os.Lstat(cleanPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("refusing to purge a symlinked data directory")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
-	resolved, err := canonicalExistingPath(path)
+	resolved, err := canonicalExistingPath(cleanPath)
 	if err != nil {
-		return fmt.Errorf("canonicalize data directory: %w", err)
+		return "", fmt.Errorf("canonicalize data directory: %w", err)
 	}
 	if resolved == string(os.PathSeparator) {
-		return fmt.Errorf("refusing to remove unsafe data directory %s", resolved)
+		return "", fmt.Errorf("refusing to remove unsafe data directory %s", resolved)
 	}
 	systemRoots := []string{
 		"/", "/tmp", "/var", "/etc", "/private", "/private/tmp", "/private/var",
@@ -382,26 +385,26 @@ func safeRemoveDataDir(path string) error {
 	}
 	for _, root := range systemRoots {
 		if resolved == root {
-			return fmt.Errorf("refusing to remove unsafe data directory %s", resolved)
+			return "", fmt.Errorf("refusing to remove unsafe data directory %s", resolved)
 		}
 	}
 	base := filepath.Base(resolved)
 	if base != ".rc" && !strings.HasPrefix(base, "rc-") && !strings.HasPrefix(base, ".rc-") {
-		return fmt.Errorf("refusing to purge unapproved data directory name %q", base)
+		return "", fmt.Errorf("refusing to purge unapproved data directory name %q", base)
 	}
 	canonicalHome := ""
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		if ch, err := canonicalExistingPath(home); err == nil {
 			canonicalHome = ch
 			if resolved == canonicalHome || isPathAncestor(resolved, canonicalHome) {
-				return fmt.Errorf("refusing to remove home or an ancestor of home: %s", resolved)
+				return "", fmt.Errorf("refusing to remove home or an ancestor of home: %s", resolved)
 			}
 		}
 	}
 	if cwd, err := os.Getwd(); err == nil {
 		if canonicalCwd, err := canonicalExistingPath(cwd); err == nil {
 			if resolved == canonicalCwd || isPathAncestor(resolved, canonicalCwd) {
-				return fmt.Errorf("refusing to remove current working directory or an ancestor: %s", resolved)
+				return "", fmt.Errorf("refusing to remove current working directory or an ancestor: %s", resolved)
 			}
 		}
 	}
@@ -431,13 +434,21 @@ func safeRemoveDataDir(path string) error {
 		}
 	}
 	if !approved {
-		return fmt.Errorf("refusing to purge unapproved data directory %s", resolved)
+		return "", fmt.Errorf("refusing to purge unapproved data directory %s", resolved)
 	}
 	if info, err := os.Lstat(resolved); err == nil {
 		if !info.IsDir() {
-			return fmt.Errorf("refusing to purge non-directory %s", resolved)
+			return "", fmt.Errorf("refusing to purge non-directory %s", resolved)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func safeRemoveDataDir(path string) error {
+	resolved, err := validatePurgePath(path)
+	if err != nil {
 		return err
 	}
 	return os.RemoveAll(resolved)
@@ -446,6 +457,11 @@ func safeRemoveDataDir(path string) error {
 func (l *launchd) Uninstall(purge bool) error {
 	if err := l.requireDarwin(); err != nil {
 		return err
+	}
+	if purge {
+		if _, err := validatePurgePath(l.paths.DataDir); err != nil {
+			return fmt.Errorf("refusing uninstall --purge: %w", err)
+		}
 	}
 	loaded, err := l.loadState()
 	if err != nil {
@@ -477,18 +493,30 @@ func waitForDaemon(paths Paths, timeout time.Duration) (*AdminStatus, error) {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
 		client, err := newAdminClient(paths)
 		if err == nil {
 			var st AdminStatus
-			if err := client.do("GET", "/admin/status", nil, &st); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), remaining)
+			err = client.doContext(ctx, "GET", "/admin/status", nil, &st)
+			cancel()
+			if err == nil {
 				return &st, nil
-			} else {
-				lastErr = err
 			}
+			lastErr = err
 		} else {
 			lastErr = err
 		}
-		time.Sleep(100 * time.Millisecond)
+		sleep := time.Until(deadline)
+		if sleep > 100*time.Millisecond {
+			sleep = 100 * time.Millisecond
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("timed out")
@@ -498,33 +526,37 @@ func waitForDaemon(paths Paths, timeout time.Duration) (*AdminStatus, error) {
 
 func waitForDaemonGone(paths Paths, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, err := os.Lstat(paths.Socket); errors.Is(err, os.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return err
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return errors.New("daemon is still running or its socket still exists")
 		}
-		client, err := newAdminClient(paths)
+		held, err := daemonLockHeld(paths.DataDir)
 		if err != nil {
-			// A socket path exists but is unsafe/not a socket: fail closed rather
-			// than assuming the daemon is gone.
-			return fmt.Errorf("unsafe socket while waiting for daemon exit: %w", err)
-		}
-		var st AdminStatus
-		if err := client.do("GET", "/admin/status", nil, &st); err == nil {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		// Socket exists but no daemon answers. If the daemon flock is also
-		// free, the socket is stale (e.g. crash) and no daemon is running.
-		held, lockErr := daemonLockHeld(filepath.Dir(paths.Socket))
-		if lockErr != nil {
-			return fmt.Errorf("cannot determine daemon state: %w", lockErr)
+			return fmt.Errorf("cannot determine daemon state: %w", err)
 		}
 		if !held {
+			// No live daemon owns the flock; a leftover socket is stale. Validate
+			// socket type/permissions fail-closed before declaring it gone.
+			if info, err := os.Lstat(paths.Socket); err == nil {
+				if info.Mode()&os.ModeSocket == 0 {
+					return errors.New("unsafe socket path while waiting for daemon exit")
+				}
+				if info.Mode().Perm()&0o077 != 0 {
+					return fmt.Errorf("unsafe socket permissions %o while waiting for daemon exit", info.Mode().Perm())
+				}
+				if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+					return errors.New("unsafe socket owner while waiting for daemon exit")
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		sleep := remaining
+		if sleep > 100*time.Millisecond {
+			sleep = 100 * time.Millisecond
+		}
+		time.Sleep(sleep)
 	}
-	return errors.New("daemon is still running or its socket still exists")
 }

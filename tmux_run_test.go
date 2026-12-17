@@ -273,20 +273,26 @@ func TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure(t *testing.T)
 	dir := shortTempDir(t)
 	logFile := filepath.Join(dir, "tmux-calls.log")
 	for _, tc := range []struct {
-		name    string
-		display string
+		name     string
+		display  string
+		failMark bool
 	}{
-		{"malformed metadata", "bad\n"},
-		{"mismatched name", "other\t%0\t80\t24\t0\t123\t456\n"},
+		{"mark failure", "", true},
+		{"malformed metadata", "bad\n", false},
+		{"mismatched name", "other\t%0\t80\t24\t0\t123\t456\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(logFile)
 			script := filepath.Join(dir, "fake-tmux")
+			markStatus := "0"
+			if tc.failMark {
+				markStatus = "1"
+			}
 			body := "#!/bin/sh\n" +
 				"echo \"CALL:$*\" >> '" + logFile + "'\n" +
 				"case \"$1\" in\n" +
 				"new-session) printf '$42\\n' ;;\n" +
-				"set-option) exit 0 ;;\n" +
+				"set-option) exit " + markStatus + " ;;\n" +
 				"display-message) printf '" + tc.display + "' ;;\n" +
 				"kill-session) exit 0 ;;\n" +
 				"esac\n"
@@ -310,7 +316,7 @@ func TestAttachSessionExecutesSwitchClientInTmux(t *testing.T) {
 	dir := shortTempDir(t)
 	logFile := filepath.Join(dir, "attach.log")
 	script := filepath.Join(dir, "fake-attach")
-	body := "#!/bin/sh\necho \"$*\" >> '" + logFile + "'\nexit 0\n"
+	body := "#!/bin/sh\necho \"$*|TMUX=${TMUX-unset}\" >> '" + logFile + "'\nexit 0\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +331,7 @@ func TestAttachSessionExecutesSwitchClientInTmux(t *testing.T) {
 	}
 	logged, _ := os.ReadFile(logFile)
 	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
-	if len(lines) != 2 || lines[0] != "attach-session -t $2" || lines[1] != "switch-client -t $2" {
+	if len(lines) != 2 || lines[0] != "attach-session -t $2|TMUX=unset" || lines[1] != "switch-client -t $2|TMUX=/tmp/sock,1,0" {
 		t.Fatalf("unexpected attach invocations: %v", lines)
 	}
 }

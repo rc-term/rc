@@ -126,9 +126,10 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
   reachable relay/NAT solution; optional deployment, not built in), Web Crypto
   application-layer encryption on top of TLS (redundant custom crypto risk).
 - Production relay/DNS/certificate provisioning is explicit external
-  infrastructure; both transports were validated locally with disposable loopback
-  `sshd` + client keys + test CA and with TLS/mock tests. No public endpoint is
-  deployed by rc.
+  infrastructure. Go tests cover the TLS listener/certificate validation and
+  loopback auth/security paths only; Cloudflare Tunnel and external OpenSSH are
+  validated manually per the README checklist (no integrated sshd/cloudflared
+  test or supervisor exists). No public endpoint is deployed by rc.
 
 ### CLI, installation, lifecycle
 
@@ -222,5 +223,7 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Linux systemd user unit helper; launchd-only now.
 - Optional WireGuard deployment guidance/tooling; production relay automation.
 - Full terminal emulation / alternate-screen scrollback reconstruction.
-- P3 further polish (audit logs, rotation, multi-tenant isolation); independent
-  review findings will be triaged and fixed in a delta candidate.
+- P3 further polish (audit logs, rotation, multi-tenant isolation).
+- Independent review findings through the final delta cycle were triaged and
+  fixed in this candidate; manual Mac + Cloudflare + iPhone deployment acceptance
+  remains the final external gate.

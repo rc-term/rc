@@ -611,3 +611,54 @@ func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 }
+
+func TestDaemonStopFlushesBeforeUnlock(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	_ = e.startSession(t, "stopflush", 80, 12, "/bin/cat")
+	paths := testDaemonPaths(t)
+	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	// Hold the store mutex so Stop blocks inside Flush. The daemon flock and
+	// socket must remain owned until after Flush returns.
+	d.store.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			d.store.mu.Unlock()
+		}
+	}()
+	stopDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		stopDone <- d.Stop(ctx)
+	}()
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Stop completed while store flush was blocked: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	held, err := daemonLockHeld(paths.DataDir)
+	if err != nil || !held {
+		t.Fatalf("daemon lock released before Flush completed: held=%v err=%v", held, err)
+	}
+	if owner, err := acquireDaemonLock(paths.DataDir); err == nil {
+		owner.Close()
+		t.Fatal("successor acquired daemon lock before Flush completed")
+	}
+	d.store.mu.Unlock()
+	locked = false
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not complete after Flush was released")
+	}
+	if held, err := daemonLockHeld(paths.DataDir); err != nil || held {
+		t.Fatalf("daemon lock still held after Stop: held=%v err=%v", held, err)
+	}
+	if _, err := os.Lstat(paths.Socket); !os.IsNotExist(err) {
+		t.Fatalf("socket still exists after Stop: %v", err)
+	}
+}

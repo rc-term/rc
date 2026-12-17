@@ -369,6 +369,10 @@ func newAdminClient(paths Paths) (*adminClient, error) {
 }
 
 func (c *adminClient) do(method, path string, in, out any) error {
+	return c.doContext(context.Background(), method, path, in, out)
+}
+
+func (c *adminClient) doContext(ctx context.Context, method, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -377,7 +381,7 @@ func (c *adminClient) do(method, path string, in, out any) error {
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, "http://rc.local"+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, "http://rc.local"+path, body)
 	if err != nil {
 		return err
 	}

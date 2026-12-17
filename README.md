@@ -484,6 +484,11 @@ rc uninstall          # stops/removes LaunchAgent and ~/.local/bin/rc, keeps ~/.
 rc uninstall --purge  # also removes ~/.rc (devices, config, state, log)
 ```
 
+`--purge` validates the data directory before touching the LaunchAgent/binary and
+only removes the default `~/.rc`, a direct `rc-*` child of home, or a dedicated
+`rc-*` leaf under a temporary root; custom `RC_HOME` locations elsewhere are
+refused safely (remove them manually if intended).
+
 Uninstall never terminates tmux sessions. Remove the relay config/certificate and
 DNS/firewall entries separately on the relay host.
 

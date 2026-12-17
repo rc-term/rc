@@ -378,7 +378,7 @@ func TestSafeRemoveDataDirRefusesUnsafePaths(t *testing.T) {
 	}
 	refuse := []string{
 		"/", "/tmp", "/private", "/private/tmp", "/private/var", "/var", "/etc", "/Users", "/System",
-		cwd, home, link, filepath.Join(cwd, "rc-data"),
+		cwd, home, link, link + "/", link + "/.", filepath.Join(cwd, "rc-data"),
 	}
 	for _, path := range refuse {
 		if err := safeRemoveDataDir(path); err == nil {
@@ -403,5 +403,90 @@ func TestSafeRemoveDataDirRefusesUnsafePaths(t *testing.T) {
 	}
 	if _, err := os.Stat(safeDir); !os.IsNotExist(err) {
 		t.Fatal("dedicated data directory was not removed")
+	}
+}
+
+func TestUninstallPurgePreflightPreservesInstall(t *testing.T) {
+	root := shortTempDir(t)
+	paths := Paths{
+		DataDir: filepath.Join(root, "data"), Config: filepath.Join(root, "data", "config.json"),
+		State: filepath.Join(root, "data", "state.json"), Socket: filepath.Join(root, "data", "rc.sock"),
+		BinDir: filepath.Join(root, "bin"), Bin: filepath.Join(root, "bin", "rc"),
+		Plist: filepath.Join(root, "agent.plist"), Label: DefaultLabel,
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(paths.BinDir, 0o755)
+	if err := os.WriteFile(paths.Bin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Plist, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := &launchd{
+		paths: paths, uid: 501, goos: "darwin",
+		run: func(name string, args ...string) (string, error) {
+			if args[0] == "print" {
+				return "Could not find service \"dev.rc.daemon\" in domain for port", errors.New("exit status 113")
+			}
+			return "", errors.New("unexpected launchctl call")
+		},
+		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
+		execPath: func() (string, error) { return paths.Bin, nil },
+		homeDir:  func() (string, error) { return root, nil },
+	}
+	if err := l.Uninstall(true); err == nil {
+		t.Fatal("Uninstall --purge accepted unsafe data directory")
+	}
+	for name, path := range map[string]string{"plist": paths.Plist, "binary": paths.Bin, "data": paths.DataDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s was modified before purge preflight failed: %v", name, err)
+		}
+	}
+}
+
+func TestUninstallPurgePreservesFilesWhileDaemonLockHeld(t *testing.T) {
+	root := shortTempDir(t)
+	paths := Paths{
+		DataDir: filepath.Join(root, "rc-data"), Config: filepath.Join(root, "rc-data", "config.json"),
+		State: filepath.Join(root, "rc-data", "state.json"), Socket: filepath.Join(root, "rc-data", "rc.sock"),
+		BinDir: filepath.Join(root, "bin"), Bin: filepath.Join(root, "bin", "rc"),
+		Plist: filepath.Join(root, "agent.plist"), Label: DefaultLabel,
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(paths.BinDir, 0o755)
+	if err := os.WriteFile(paths.Bin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Plist, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquireDaemonLock(paths.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	l := &launchd{
+		paths: paths, uid: 501, goos: "darwin",
+		run: func(name string, args ...string) (string, error) {
+			if args[0] == "print" {
+				return "Could not find service \"dev.rc.daemon\" in domain for port", errors.New("exit status 113")
+			}
+			return "", errors.New("unexpected launchctl call")
+		},
+		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
+		execPath: func() (string, error) { return paths.Bin, nil },
+		homeDir:  func() (string, error) { return root, nil },
+	}
+	if err := l.Uninstall(true); err == nil {
+		t.Fatal("Uninstall --purge succeeded while daemon lock was held")
+	}
+	for name, path := range map[string]string{"plist": paths.Plist, "binary": paths.Bin, "data": paths.DataDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s removed while daemon lock held: %v", name, err)
+		}
 	}
 }

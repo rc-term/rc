@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -321,5 +322,82 @@ func TestWaitForDaemonGoneStaleSocket(t *testing.T) {
 	defer lock.Close()
 	if err := waitForDaemonGone(paths, 300*time.Millisecond); err == nil {
 		t.Fatal("waitForDaemonGone succeeded while daemon lock was held")
+	}
+	// An absent socket with the daemon flock held is still a live daemon
+	// (startup or socket-removal/lock-release window), never "gone".
+	if err := os.Remove(paths.Socket); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForDaemonGone(paths, 200*time.Millisecond); err == nil {
+		t.Fatal("waitForDaemonGone treated absent socket with held lock as gone")
+	}
+	lock.Close()
+	start = time.Now()
+	if err := waitForDaemonGone(paths, 2*time.Second); err != nil {
+		t.Fatalf("waitForDaemonGone after lock release: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("post-lock wait was slow: %s", time.Since(start))
+	}
+	// A genuinely missing data directory must not be created just to check.
+	missing := paths
+	missing.DataDir = filepath.Join(filepath.Dir(paths.DataDir), "does-not-exist-rc")
+	if err := waitForDaemonGone(missing, 100*time.Millisecond); err != nil {
+		t.Fatalf("waitForDaemonGone missing data dir: %v", err)
+	}
+	if _, err := os.Stat(missing.DataDir); !os.IsNotExist(err) {
+		t.Fatal("waitForDaemonGone created missing data directory")
+	}
+}
+
+func TestWaitHelpersBoundedWithHangingSocket(t *testing.T) {
+	paths := testDaemonPaths(t)
+	ln, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(paths.Socket, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+	start := time.Now()
+	if _, err := waitForDaemon(paths, 150*time.Millisecond); err == nil {
+		t.Fatal("waitForDaemon succeeded against hanging socket")
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("waitForDaemon exceeded outer deadline: %s", elapsed)
+	}
+	// Held lock + hanging socket must also honor the outer wait deadline.
+	lock, err := acquireDaemonLock(paths.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	start = time.Now()
+	if err := waitForDaemonGone(paths, 150*time.Millisecond); err == nil {
+		t.Fatal("waitForDaemonGone succeeded with held lock and hanging socket")
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("waitForDaemonGone exceeded outer deadline: %s", elapsed)
 	}
 }
