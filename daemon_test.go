@@ -1,0 +1,581 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testDaemonPaths(t *testing.T) Paths {
+	t.Helper()
+	dir := shortTempDir(t)
+	return Paths{
+		DataDir: dir,
+		Config:  filepath.Join(dir, "config.json"),
+		State:   filepath.Join(dir, "state.json"),
+		RunDir:  filepath.Join(dir, "run"),
+		Socket:  filepath.Join(dir, "rc.sock"),
+		Log:     filepath.Join(dir, "daemon.log"),
+	}
+}
+
+func testDaemonConfig(port int) Config {
+	cfg := DefaultConfig()
+	cfg.Listen = "127.0.0.1:" + strconv.Itoa(port)
+	cfg.PublicURL = "http://127.0.0.1:" + strconv.Itoa(port)
+	cfg.PollInterval = "60ms"
+	cfg.MaxLines = 200
+	cfg.MaxBytes = 64 << 10
+	cfg.MaxClients = 4
+	cfg.MaxConnections = 16
+	return cfg
+}
+
+func startTestDaemon(t *testing.T, e *tmuxTestEnv, paths Paths, cfg Config) *Daemon {
+	t.Helper()
+	d, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("newDaemon: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Stop(ctx)
+	})
+	return d
+}
+
+func TestDaemonAdminLifecycle(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "work", 100, 30, "/bin/sh", "-c", `printf "READY\n"; exec cat`)
+	waitCapture(t, e, sid, "READY")
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	d := startTestDaemon(t, e, paths, cfg)
+
+	info, err := os.Stat(paths.Socket)
+	if err != nil || info.Mode().Perm() != 0o600 || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("socket mode/info: %v err=%v", info.Mode(), err)
+	}
+	dirInfo, _ := os.Stat(paths.DataDir)
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("data dir mode = %o", dirInfo.Mode().Perm())
+	}
+	// Socket owned by current user; client accepts it.
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatalf("newAdminClient: %v", err)
+	}
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.Version != Version || st.PID != os.Getpid() || st.Listen != cfg.Listen || st.PublicURL != cfg.PublicURL {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// Second daemon on same data dir fails and does not disturb first.
+	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d2.Start(); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("second daemon Start err = %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_ = d2.Stop(ctx)
+	cancel()
+
+	// Share session by name, idempotently; private sessions stay unshared.
+	var sr AdminShareResponse
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "work"}, &sr); err != nil {
+		t.Fatalf("share: %v", err)
+	}
+	if !sr.Added || sr.Share.SessionID != sid || !sr.Active {
+		t.Fatalf("share response: %+v", sr)
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "work"}, &sr); err != nil || sr.Added {
+		t.Fatalf("duplicate share: added=%v err=%v", sr.Added, err)
+	}
+	var listResp struct {
+		Sessions []AdminSession `json:"sessions"`
+	}
+	if err := admin.do(http.MethodGet, "/admin/sessions", nil, &listResp); err != nil {
+		t.Fatalf("admin sessions: %v", err)
+	}
+	if len(listResp.Sessions) != 1 || !listResp.Sessions[0].Active || listResp.Sessions[0].ID != sid || listResp.Sessions[0].Width != 100 || listResp.Sessions[0].Height != 30 {
+		t.Fatalf("unexpected admin sessions: %+v", listResp.Sessions)
+	}
+
+	// Pair + enroll over the local HTTP listener and authenticate.
+	var pair AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pair); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	prefix := fmt.Sprintf("http://127.0.0.1:%d/pair#", port)
+	if !strings.HasPrefix(pair.URL, prefix) || len(strings.TrimPrefix(pair.URL, prefix)) < 40 {
+		t.Fatalf("pair URL unexpected: %q", pair.URL)
+	}
+	code := strings.TrimPrefix(pair.URL, prefix)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	body, _ := json.Marshal(map[string]string{"code": code, "name": "Daemon Phone"})
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/enroll", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-RC-CSRF", "1")
+	req.Header.Set("Origin", baseURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("enroll status=%d body=%s", resp.StatusCode, data)
+	}
+	var sessionToken string
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookieName {
+			sessionToken = c.Value
+		}
+	}
+	if sessionToken == "" {
+		t.Fatal("enrollment did not set session cookie")
+	}
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionToken})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(data), sid) {
+		t.Fatalf("sessions after enroll: %d %s", resp.StatusCode, data)
+	}
+
+	// Admin unshare, share again, then device commands through CLI helpers.
+	var unshareResp struct {
+		Removed int `json:"removed"`
+	}
+	if err := admin.do(http.MethodPost, "/admin/unshare", map[string]string{"session": "work"}, &unshareResp); err != nil || unshareResp.Removed != 1 {
+		t.Fatalf("unshare: %+v err=%v", unshareResp, err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "work"}, &sr); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := cmdStatus(paths, &out, &errOut); code != 0 || !strings.Contains(out.String(), "version:") {
+		t.Fatalf("cmdStatus code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := cmdList(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "work") || !strings.Contains(out.String(), "active") {
+		t.Fatalf("cmdList code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := cmdDevices(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "Daemon Phone") {
+		t.Fatalf("cmdDevices code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := cmdPair(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "/pair#") {
+		t.Fatalf("cmdPair code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	// Find device id from admin devices.
+	var devResp struct {
+		Devices []DeviceView `json:"devices"`
+	}
+	if err := admin.do(http.MethodGet, "/admin/devices", nil, &devResp); err != nil || len(devResp.Devices) != 1 {
+		t.Fatalf("devices: %+v err=%v", devResp, err)
+	}
+	out.Reset()
+	if code := cmdRevoke(paths, []string{devResp.Devices[0].ID}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "revoked device") {
+		t.Fatalf("cmdRevoke code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	// Revoked cookie no longer authenticates.
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionToken})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("revoked cookie status=%d", resp.StatusCode)
+	}
+	// Off clears shares and pending access; tmux session remains.
+	out.Reset()
+	if code := cmdOff(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "remote access off") {
+		t.Fatalf("cmdOff code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if err := admin.do(http.MethodGet, "/admin/sessions", nil, &listResp); err != nil || len(listResp.Sessions) != 0 {
+		t.Fatalf("shares after off: %+v err=%v", listResp.Sessions, err)
+	}
+	if _, err := e.tm.SessionMeta(context.Background(), sid); err != nil {
+		t.Fatalf("tmux session lost after off: %v", err)
+	}
+	// Stop removes socket and preserves tmux session.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopCancel()
+	if err := d.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := os.Lstat(paths.Socket); !os.IsNotExist(err) {
+		t.Fatalf("socket not removed: %v", err)
+	}
+	meta, err := e.tm.SessionMeta(context.Background(), sid)
+	if err != nil || meta.Width != 100 || meta.Height != 30 {
+		t.Fatalf("tmux session changed/lost after daemon stop: %+v err=%v", meta, err)
+	}
+	if _, err := newAdminClient(paths); err == nil {
+		t.Fatal("admin client connected after stop")
+	}
+}
+
+func TestAdminAttachPIDAndErrors(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "pidwork", 80, 12, "/bin/sleep", "30")
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := e.raw("list-panes", "-t", sid, "-F", "#{pane_pid}")
+	panePID, _ := strconv.Atoi(strings.TrimSpace(out))
+	if panePID <= 1 {
+		t.Fatalf("pane pid not found: %q", out)
+	}
+	var sr AdminShareResponse
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]int{"pid": panePID}, &sr); err != nil {
+		t.Fatalf("share pid: %v", err)
+	}
+	if sr.Share.SessionID != sid {
+		t.Fatalf("shared wrong session: %+v", sr)
+	}
+	// Both fields / neither / invalid pid errors.
+	for _, body := range []any{
+		map[string]any{"session": "pidwork", "pid": panePID},
+		map[string]any{},
+		map[string]int{"pid": 1},
+		map[string]int{"pid": -5},
+		map[string]string{"session": "does-not-exist"},
+	} {
+		if err := admin.do(http.MethodPost, "/admin/share", body, nil); err == nil {
+			t.Errorf("admin share %+v unexpectedly succeeded", body)
+		}
+	}
+	// Unshare missing / revoke missing / unknown endpoint / wrong method.
+	if err := admin.do(http.MethodPost, "/admin/unshare", map[string]string{"session": "missing"}, nil); err == nil {
+		t.Error("unshare missing succeeded")
+	}
+	if err := admin.do(http.MethodPost, "/admin/revoke", map[string]string{"device": "dev-missing"}, nil); err == nil {
+		t.Error("revoke missing succeeded")
+	}
+	if err := admin.do(http.MethodGet, "/admin/unknown", nil, nil); err == nil {
+		t.Error("unknown admin endpoint succeeded")
+	}
+	if err := admin.do(http.MethodGet, "/admin/share", nil, nil); err == nil {
+		t.Error("GET admin share succeeded")
+	}
+	// Malformed admin JSON.
+	req, _ := http.NewRequest(http.MethodPost, "http://rc.local/admin/share", strings.NewReader("{"))
+	resp, err := admin.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("malformed admin json status=%d", resp.StatusCode)
+	}
+}
+
+func TestAdminSocketClientSafetyAndStale(t *testing.T) {
+	// Missing socket.
+	paths := testDaemonPaths(t)
+	if _, err := newAdminClient(paths); err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("missing socket error = %v", err)
+	}
+	// Non-socket path.
+	if err := os.WriteFile(paths.Socket, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newAdminClient(paths); err == nil || !strings.Contains(err.Error(), "not a Unix socket") {
+		t.Fatalf("non-socket error = %v", err)
+	}
+	_ = os.Remove(paths.Socket)
+
+	// Unsafe socket permissions rejected by client and doctor.
+	ln, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := ln.(*net.UnixListener)
+	ul.SetUnlinkOnClose(false)
+	if err := os.Chmod(paths.Socket, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newAdminClient(paths); err == nil || !strings.Contains(err.Error(), "unsafe socket permissions") {
+		t.Fatalf("unsafe socket error = %v", err)
+	}
+	_ = ln.Close()
+	_ = os.Remove(paths.Socket)
+
+	// Stale socket is replaced on daemon start.
+	ln2, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul2 := ln2.(*net.UnixListener)
+	ul2.SetUnlinkOnClose(false)
+	_ = ln2.Close()
+	e := newTmuxTestEnv(t)
+	_ = e.startSession(t, "stale", 80, 12, "/bin/cat")
+	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	if _, err := newAdminClient(paths); err != nil {
+		t.Fatalf("client after stale cleanup: %v", err)
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := d.Stop(stopCtx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "persist", 95, 25, "/bin/cat")
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	d1, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "persist"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var pair AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pair); err != nil {
+		t.Fatal(err)
+	}
+	code := pair.URL[strings.LastIndex(pair.URL, "#")+1:]
+	body, _ := json.Marshal(map[string]string{"code": code, "name": "Restart Phone"})
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/enroll", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-RC-CSRF", "1")
+	req.Header.Set("Origin", baseURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	var token string
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookieName {
+			token = c.Value
+		}
+	}
+	if token == "" {
+		t.Fatal("no cookie")
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := d1.Stop(stopCtx); err != nil {
+		t.Fatalf("d1 stop: %v", err)
+	}
+	cancel()
+
+	// Restart daemon on same data/config; tmux session never touched.
+	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("restart newDaemon: %v", err)
+	}
+	if err := d2.Start(); err != nil {
+		t.Fatalf("restart Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d2.Stop(ctx)
+	}()
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(data), sid) {
+		t.Fatalf("device/share not preserved across restart: %d %s", resp.StatusCode, data)
+	}
+	meta, err := e.tm.SessionMeta(context.Background(), sid)
+	if err != nil || meta.Width != 95 || meta.Height != 25 {
+		t.Fatalf("tmux session changed after daemon restart: %+v err=%v", meta, err)
+	}
+}
+
+func TestDaemonAttachAndUnshareCommands(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	_ = e.startSession(t, "cliwork", 80, 12, "/bin/cat")
+	paths := testDaemonPaths(t)
+	startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	var out, errOut bytes.Buffer
+	if code := cmdAttach(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared cliwork") {
+		t.Fatalf("cmdAttach code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := cmdAttach(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already shared") {
+		t.Fatalf("cmdAttach duplicate code=%d out=%q", code, out.String())
+	}
+	out.Reset()
+	if code := cmdUnshare(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "unshared 1") {
+		t.Fatalf("cmdUnshare code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if code := cmdAttach(paths, []string{"missing"}, &out, &errOut); code == 0 {
+		t.Fatal("cmdAttach missing succeeded")
+	}
+	if code := cmdUnshare(paths, []string{"missing"}, &out, &errOut); code == 0 {
+		t.Fatal("cmdUnshare missing succeeded")
+	}
+}
+
+func TestAdminExactShareIdentity(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "race", 80, 12, "/bin/cat")
+	paths := testDaemonPaths(t)
+	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := e.tm.ResolveSessionName(context.Background(), "race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp AdminShareResponse
+	exact := map[string]any{
+		"session_id": meta.SessionID,
+		"name":       meta.Name,
+		"created":    meta.Created,
+		"server_pid": meta.ServerPID,
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", exact, &resp); err != nil || !resp.Added {
+		t.Fatalf("exact share: %+v err=%v", resp, err)
+	}
+	// Simulate identity replacement with the same session name.
+	e.mustRaw(t, "kill-session", "-t", sid)
+	newID := e.startSession(t, "race", 80, 12, "/bin/cat")
+	newMeta, err := e.tm.ResolveSessionName(context.Background(), "race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = newID
+	if err := admin.do(http.MethodPost, "/admin/share", exact, nil); err == nil {
+		t.Fatal("exact share of replaced session unexpectedly succeeded")
+	}
+	if d.store.MatchShare(newMeta) {
+		t.Fatal("replacement session was shared by stale identity")
+	}
+	// Mismatched identity for the current session is rejected.
+	bad := map[string]any{
+		"session_id": newMeta.SessionID,
+		"name":       newMeta.Name,
+		"created":    newMeta.Created + 1,
+		"server_pid": newMeta.ServerPID,
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", bad, nil); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("mismatched exact share error = %v", err)
+	}
+	good := map[string]any{
+		"session_id": newMeta.SessionID,
+		"name":       newMeta.Name,
+		"created":    newMeta.Created,
+		"server_pid": newMeta.ServerPID,
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", good, &resp); err != nil || !resp.Added {
+		t.Fatalf("exact share new identity: %+v err=%v", resp, err)
+	}
+	// Partial exact identity is rejected.
+	partial := map[string]any{"session_id": newMeta.SessionID, "name": newMeta.Name}
+	if err := admin.do(http.MethodPost, "/admin/share", partial, nil); err == nil {
+		t.Fatal("partial exact identity accepted")
+	}
+}
+
+func TestDaemonStopBoundedWithStalledPoll(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	_ = e.startSession(t, "stall", 80, 12, "/bin/cat")
+	paths := testDaemonPaths(t)
+	d, err := newDaemon(paths, testDaemonConfig(freeTCPPort(t)), &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the hub with a poller that deliberately ignores cancellation.
+	oldHub := d.web.hub
+	oldHub.close()
+	pollStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	stalled := newHub(10*time.Millisecond, time.Hour, func(ctx context.Context, id string) (Snapshot, error) {
+		select {
+		case pollStarted <- struct{}{}:
+		default:
+		}
+		<-release
+		return Snapshot{}, context.Canceled
+	})
+	d.web.hub = stalled
+	_, unsub := stalled.subscribe("$0")
+	defer unsub()
+	select {
+	case <-pollStarted:
+	case <-time.After(time.Second):
+		t.Fatal("stalled poller did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = d.Stop(ctx)
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("Stop exceeded bound: %s", elapsed)
+	}
+	if err == nil {
+		t.Fatal("expected Stop error when poller ignores cancellation beyond context")
+	}
+	close(release)
+	select {
+	case <-stalled.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled poller did not exit after release")
+	}
+}

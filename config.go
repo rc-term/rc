@@ -1,0 +1,451 @@
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	Version           = "0.1.0-rc.1"
+	DefaultLabel      = "dev.rc.daemon"
+	defaultListen     = "127.0.0.1:8787"
+	defaultPubURL     = "http://127.0.0.1:8787"
+	defaultPoll       = 350 * time.Millisecond
+	defaultMaxLines   = 2000
+	defaultMaxBytes   = 256 << 10
+	defaultMaxClients = 8
+	defaultDeviceTTL  = 90 * 24 * time.Hour
+	defaultMaxConns   = 64
+)
+
+// Paths are the per-user files and directories used by rc. Overrides are only
+// environment based (RC_HOME, RC_BIN_DIR) to keep tests isolated.
+type Paths struct {
+	DataDir        string
+	Config         string
+	State          string
+	RunDir         string
+	Socket         string
+	Log            string
+	BinDir         string
+	Bin            string
+	LaunchAgentDir string
+	Plist          string
+	Label          string
+}
+
+func ResolvePaths() (Paths, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return Paths{}, fmt.Errorf("resolve home directory: %w", err)
+	}
+	data := os.Getenv("RC_HOME")
+	if data == "" {
+		data = filepath.Join(home, ".rc")
+	}
+	data, err = filepath.Abs(data)
+	if err != nil {
+		return Paths{}, fmt.Errorf("resolve RC_HOME: %w", err)
+	}
+	binDir := os.Getenv("RC_BIN_DIR")
+	if binDir == "" {
+		binDir = filepath.Join(home, ".local", "bin")
+	}
+	binDir, err = filepath.Abs(binDir)
+	if err != nil {
+		return Paths{}, fmt.Errorf("resolve bin directory: %w", err)
+	}
+	launchDir := filepath.Join(home, "Library", "LaunchAgents")
+	return Paths{
+		DataDir:        data,
+		Config:         filepath.Join(data, "config.json"),
+		State:          filepath.Join(data, "state.json"),
+		RunDir:         filepath.Join(data, "run"),
+		Socket:         filepath.Join(data, "rc.sock"),
+		Log:            filepath.Join(data, "daemon.log"),
+		BinDir:         binDir,
+		Bin:            filepath.Join(binDir, "rc"),
+		LaunchAgentDir: launchDir,
+		Plist:          filepath.Join(launchDir, DefaultLabel+".plist"),
+		Label:          DefaultLabel,
+	}, nil
+}
+
+type Config struct {
+	Listen         string   `json:"listen"`
+	PublicURL      string   `json:"public_url"`
+	TLSListen      string   `json:"tls_listen,omitempty"`
+	TLSCert        string   `json:"tls_cert,omitempty"`
+	TLSKey         string   `json:"tls_key,omitempty"`
+	PublicHosts    []string `json:"public_hosts,omitempty"`
+	PollInterval   string   `json:"poll_interval,omitempty"`
+	MaxLines       int      `json:"max_lines,omitempty"`
+	MaxBytes       int      `json:"max_bytes,omitempty"`
+	MaxClients     int      `json:"max_clients,omitempty"`
+	DeviceTTLDays  int      `json:"device_ttl_days,omitempty"`
+	MaxConnections int      `json:"max_connections,omitempty"`
+}
+
+func DefaultConfig() Config {
+	return Config{
+		Listen:         defaultListen,
+		PublicURL:      defaultPubURL,
+		PollInterval:   defaultPoll.String(),
+		MaxLines:       defaultMaxLines,
+		MaxBytes:       defaultMaxBytes,
+		MaxClients:     defaultMaxClients,
+		DeviceTTLDays:  int(defaultDeviceTTL / (24 * time.Hour)),
+		MaxConnections: defaultMaxConns,
+	}
+}
+
+func ensurePrivateDir(path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("directory %s has permissions %o; require 0700 (run: chmod 700 %s)", path, info.Mode().Perm(), path)
+	}
+	return nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func loadOrCreateConfig(path string) (Config, error) {
+	if dir := filepath.Dir(path); dir != "" {
+		if err := ensurePrivateDir(dir); err != nil {
+			return Config{}, err
+		}
+	}
+	cfg := DefaultConfig()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return Config{}, fmt.Errorf("read config: %w", err)
+		}
+		if err := saveConfig(path, cfg); err != nil {
+			return Config{}, err
+		}
+		return cfg, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return Config{}, fmt.Errorf("config %s has permissions %o; require 0600 (run: chmod 600 %s)", path, info.Mode().Perm(), path)
+	}
+	if len(data) > 64<<10 {
+		return Config{}, errors.New("config file too large")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	cfg = DefaultConfig()
+	if err := dec.Decode(&cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return Config{}, errors.New("config file contains trailing data")
+	}
+	if err := ValidateConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func saveConfig(path string, cfg Config) error {
+	if err := ValidateConfig(cfg); err != nil {
+		return err
+	}
+	if dir := filepath.Dir(path); dir != "" {
+		if err := ensurePrivateDir(dir); err != nil {
+			return err
+		}
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return writeFileAtomic(path, b, 0o600)
+}
+
+func parsePollInterval(s string) (time.Duration, error) {
+	if s == "" {
+		return defaultPoll, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid poll_interval: %w", err)
+	}
+	if d < minPollInterval || d > maxPollInterval {
+		return 0, fmt.Errorf("poll_interval must be between %s and %s", minPollInterval, maxPollInterval)
+	}
+	return d, nil
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func validateLoopbackListen(addr, field string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", field, addr, err)
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		return fmt.Errorf("%s must bind loopback 127.0.0.1 or ::1, got %q", field, host)
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 0 || p > 65535 {
+		return fmt.Errorf("invalid port in %s %q", field, addr)
+	}
+	return nil
+}
+
+func normalizeHostname(host string) (string, error) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" || strings.ContainsAny(host, "/\\?#@ \t\r\n[]") || strings.Contains(host, "://") {
+		return "", fmt.Errorf("invalid hostname %q", host)
+	}
+	if strings.ContainsAny(host, "\x00") {
+		return "", errors.New("invalid hostname")
+	}
+	return host, nil
+}
+
+func hostFromURL(u *url.URL) string {
+	h := u.Hostname()
+	return strings.ToLower(h)
+}
+
+func parsePublicURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("invalid public_url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("public_url must use http or https")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("public_url requires a host")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("public_url must not include credentials, path, query or fragment")
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, errors.New("public_url has invalid port")
+		}
+	}
+	if u.Scheme == "https" && u.Port() == "443" {
+		u.Host = u.Hostname()
+	}
+	return u, nil
+}
+
+func ValidateConfig(cfg Config) error {
+	if err := validateLoopbackListen(cfg.Listen, "listen"); err != nil {
+		return err
+	}
+	if cfg.TLSListen != "" {
+		if err := validateLoopbackListen(cfg.TLSListen, "tls_listen"); err != nil {
+			return err
+		}
+		if cfg.TLSCert == "" || cfg.TLSKey == "" {
+			return errors.New("tls_listen requires tls_cert and tls_key")
+		}
+		if !filepath.IsAbs(cfg.TLSCert) || !filepath.IsAbs(cfg.TLSKey) {
+			return errors.New("tls_cert and tls_key must be absolute paths")
+		}
+	} else if cfg.TLSCert != "" || cfg.TLSKey != "" {
+		return errors.New("tls_cert/tls_key set without tls_listen")
+	}
+	u, err := parsePublicURL(cfg.PublicURL)
+	if err != nil {
+		return err
+	}
+	if u.Scheme == "https" {
+		if cfg.TLSListen == "" || cfg.TLSCert == "" || cfg.TLSKey == "" {
+			return errors.New("https public_url requires tls_listen, tls_cert and tls_key")
+		}
+	}
+	if u.Scheme == "http" && !isLoopbackHostname(hostFromURL(u)) {
+		return errors.New("non-loopback public_url must use https")
+	}
+	hosts := make(map[string]struct{})
+	for _, h := range cfg.PublicHosts {
+		norm, err := normalizeHostname(h)
+		if err != nil {
+			return err
+		}
+		if strings.ContainsAny(norm, ":") && net.ParseIP(norm) == nil {
+			return fmt.Errorf("invalid public_hosts entry %q", h)
+		}
+		if !isLoopbackHostname(norm) && (u.Scheme != "https" || cfg.TLSListen == "") {
+			return errors.New("non-loopback public_hosts require an https public_url with local TLS")
+		}
+		hosts[norm] = struct{}{}
+	}
+	pubHost := hostFromURL(u)
+	if _, ok := hosts[pubHost]; !ok {
+		if _, err := normalizeHostname(pubHost); err != nil {
+			return err
+		}
+	}
+	if _, err := parsePollInterval(cfg.PollInterval); err != nil {
+		return err
+	}
+	if cfg.MaxLines < 1 || cfg.MaxLines > maxCaptureLines {
+		return fmt.Errorf("max_lines must be between 1 and %d", maxCaptureLines)
+	}
+	if cfg.MaxBytes < minCaptureBytes || cfg.MaxBytes > maxCaptureBytes {
+		return fmt.Errorf("max_bytes must be between %d and %d", minCaptureBytes, maxCaptureBytes)
+	}
+	if cfg.MaxClients < 1 || cfg.MaxClients > maxSSEClients {
+		return fmt.Errorf("max_clients must be between 1 and %d", maxSSEClients)
+	}
+	if cfg.DeviceTTLDays < 1 || cfg.DeviceTTLDays > 3650 {
+		return errors.New("device_ttl_days must be between 1 and 3650")
+	}
+	if cfg.MaxConnections < cfg.MaxClients || cfg.MaxConnections > 4096 {
+		return fmt.Errorf("max_connections must be between max_clients (%d) and 4096", cfg.MaxClients)
+	}
+	return nil
+}
+
+// AllowedHosts returns loopback names plus configured public hosts and the
+// public URL host, all lowercase. It never trusts a wildcard.
+func AllowedHosts(cfg Config) map[string]struct{} {
+	out := map[string]struct{}{
+		"localhost": {},
+		"127.0.0.1": {},
+		"::1":       {},
+	}
+	for _, h := range cfg.PublicHosts {
+		if norm, err := normalizeHostname(h); err == nil {
+			out[norm] = struct{}{}
+		}
+	}
+	if u, err := parsePublicURL(cfg.PublicURL); err == nil {
+		out[hostFromURL(u)] = struct{}{}
+	}
+	return out
+}
+
+// LoadTLS loads and validates the configured certificate/key pair. TLS 1.3 is
+// the minimum version; certificate validation is never disabled.
+func validateTLSPrivateKey(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat tls private key: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("tls private key must be a regular file (not a symlink)")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("tls private key %s has permissions %o; require no group/world access (chmod 600 %s)", path, info.Mode().Perm(), path)
+	}
+	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+		return errors.New("tls private key must be owned by the current user")
+	}
+	return nil
+}
+
+func LoadTLS(cfg Config) (*tls.Config, error) {
+	if cfg.TLSListen == "" || cfg.TLSCert == "" || cfg.TLSKey == "" {
+		return nil, errors.New("tls is not configured")
+	}
+	if err := validateTLSPrivateKey(cfg.TLSKey); err != nil {
+		return nil, err
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
+	if err != nil {
+		return nil, fmt.Errorf("load tls certificate: %w", err)
+	}
+	if len(cert.Certificate) == 0 {
+		return nil, errors.New("tls certificate is empty")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("parse tls certificate: %w", err)
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return nil, fmt.Errorf("tls certificate is not valid at %s (valid %s to %s)", now.Format(time.RFC3339), leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))
+	}
+	cert.Leaf = leaf
+	needed := []string{}
+	if u, err := parsePublicURL(cfg.PublicURL); err == nil {
+		needed = append(needed, hostFromURL(u))
+	}
+	for _, h := range cfg.PublicHosts {
+		if norm, err := normalizeHostname(h); err == nil {
+			needed = append(needed, norm)
+		}
+	}
+	sort.Strings(needed)
+	seen := make(map[string]bool)
+	for _, h := range needed {
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		if err := leaf.VerifyHostname(h); err != nil {
+			return nil, fmt.Errorf("tls certificate does not cover host %q: %w", h, err)
+		}
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+	}, nil
+}

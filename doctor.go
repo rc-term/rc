@@ -1,0 +1,185 @@
+package main
+
+import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"time"
+)
+
+type doctorReport struct {
+	w     io.Writer
+	fails int
+}
+
+func (r *doctorReport) line(level, name, detail string) {
+	if level == "FAIL" {
+		r.fails++
+	}
+	if detail == "" {
+		fmt.Fprintf(r.w, "%-4s %-18s\n", level, name)
+		return
+	}
+	fmt.Fprintf(r.w, "%-4s %-18s %s\n", level, name, detail)
+}
+
+func runDoctor(paths Paths, stdout, stderr io.Writer) int {
+	r := &doctorReport{w: stdout}
+	r.line("OK", "platform", fmt.Sprintf("%s/%s (%s)", runtime.GOOS, runtime.GOARCH, runtime.Version()))
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		r.line("WARN", "platform", "unsupported OS; macOS is primary, Linux is best effort")
+	}
+
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		r.line("FAIL", "tmux", "not found in PATH; install tmux for macOS (e.g. brew install tmux) and retry")
+	} else {
+		out, err := exec.Command(tmuxBin, "-V").Output()
+		if err != nil {
+			r.line("FAIL", "tmux", fmt.Sprintf("%s is not runnable: %v", tmuxBin, err))
+		} else {
+			r.line("OK", "tmux", fmt.Sprintf("%s (%s)", sanitizeLogLine(string(out)), tmuxBin))
+		}
+	}
+
+	dirInfo, dirErr := os.Stat(paths.DataDir)
+	if dirErr != nil {
+		if errors.Is(dirErr, os.ErrNotExist) {
+			r.line("WARN", "data directory", paths.DataDir+" does not exist yet (created by rc install)")
+		} else {
+			r.line("FAIL", "data directory", dirErr.Error())
+		}
+	} else if !dirInfo.IsDir() {
+		r.line("FAIL", "data directory", paths.DataDir+" is not a directory")
+	} else if dirInfo.Mode().Perm()&0o077 != 0 {
+		r.line("FAIL", "data directory", fmt.Sprintf("%s has permissions %o; require 0700 (chmod 700 %s)", paths.DataDir, dirInfo.Mode().Perm(), paths.DataDir))
+	} else {
+		r.line("OK", "data directory", fmt.Sprintf("%s (0700)", paths.DataDir))
+	}
+
+	var cfg Config
+	cfgValid := false
+	if _, err := os.Stat(paths.Config); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			r.line("WARN", "config", paths.Config+" does not exist yet (created by rc install)")
+		} else {
+			r.line("FAIL", "config", err.Error())
+		}
+	} else if c, err := loadOrCreateConfig(paths.Config); err != nil {
+		r.line("FAIL", "config", err.Error())
+	} else {
+		cfg = c
+		cfgValid = true
+		r.line("OK", "config", fmt.Sprintf("%s (public_url=%s, listen=%s)", paths.Config, cfg.PublicURL, cfg.Listen))
+		if cfg.DeviceTTLDays > 90 {
+			r.line("WARN", "device ttl", fmt.Sprintf("%d days; long-lived bearer cookies increase revocation risk", cfg.DeviceTTLDays))
+		}
+	}
+
+	if cfgValid && cfg.TLSListen != "" {
+		if _, err := LoadTLS(cfg); err != nil {
+			r.line("FAIL", "tls", err.Error())
+		} else {
+			r.line("OK", "tls", fmt.Sprintf("certificate valid and covers configured hosts (%s, %s)", cfg.TLSCert, cfg.TLSListen))
+		}
+	}
+
+	if dirErr == nil && dirInfo.IsDir() && dirInfo.Mode().Perm()&0o077 == 0 {
+		if _, err := os.Stat(paths.State); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				r.line("WARN", "state", paths.State+" does not exist yet (written on first pair/share)")
+			} else {
+				r.line("FAIL", "state", err.Error())
+			}
+		} else {
+			ttl := defaultDeviceTTL
+			if cfgValid {
+				ttl = time.Duration(cfg.DeviceTTLDays) * 24 * time.Hour
+			}
+			if _, err := NewStore(paths.State, ttl); err != nil {
+				r.line("FAIL", "state", err.Error())
+			} else {
+				r.line("OK", "state", paths.State+" (0600)")
+			}
+		}
+	}
+
+	running := false
+	client, err := newAdminClient(paths)
+	if err != nil {
+		r.line("WARN", "daemon", err.Error()+" (run: rc start or rc install)")
+	} else {
+		var st AdminStatus
+		if err := client.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+			r.line("WARN", "daemon", err.Error())
+		} else {
+			running = true
+			r.line("OK", "daemon", fmt.Sprintf("pid=%d version=%s uptime=%s", st.PID, st.Version, time.Since(st.StartedAt).Round(time.Second)))
+		}
+	}
+
+	if info, err := os.Lstat(paths.Socket); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			r.line("FAIL", "socket", paths.Socket+" exists but is not a Unix socket")
+		} else if info.Mode().Perm() != 0o600 {
+			r.line("FAIL", "socket", fmt.Sprintf("%s has permissions %o; require 0600", paths.Socket, info.Mode().Perm()))
+		} else if running {
+			r.line("OK", "socket", paths.Socket+" (0600)")
+		} else {
+			r.line("WARN", "socket", paths.Socket+" exists but daemon is not reachable (stale or stopping)")
+		}
+	}
+
+	if runtime.GOOS == "darwin" {
+		plistInfo, plistErr := os.Stat(paths.Plist)
+		if plistErr != nil {
+			r.line("WARN", "launchd", paths.Plist+" not installed (run: rc install)")
+		} else if plistInfo.Mode().Perm()&0o022 != 0 {
+			r.line("FAIL", "launchd", fmt.Sprintf("%s is group/world writable (%o)", paths.Plist, plistInfo.Mode().Perm()))
+		} else {
+			data, err := os.ReadFile(paths.Plist)
+			if err != nil {
+				r.line("FAIL", "launchd", err.Error())
+			} else if err := validateXML(data); err != nil {
+				r.line("FAIL", "launchd", "plist is not well-formed XML: "+err.Error())
+			} else if _, err := os.Stat(paths.Bin); err != nil {
+				r.line("WARN", "launchd", fmt.Sprintf("%s present but installed binary %s is missing; run rc install", paths.Plist, paths.Bin))
+			} else {
+				r.line("OK", "launchd", paths.Plist+" -> "+paths.Bin+" daemon")
+			}
+		}
+	} else {
+		r.line("WARN", "launchd", "macOS launchd is unavailable; use rc daemon directly on this platform")
+	}
+
+	if !pathListContains(os.Getenv("PATH"), paths.BinDir) {
+		r.line("WARN", "PATH", fmt.Sprintf("%s is not in PATH; add: export PATH=\"%s:$PATH\"", paths.BinDir, paths.BinDir))
+	} else {
+		r.line("OK", "PATH", paths.BinDir+" is in PATH")
+	}
+
+	if r.fails > 0 {
+		fmt.Fprintf(stderr, "rc: doctor found %d problem(s)\n", r.fails)
+		return 1
+	}
+	return 0
+}
+
+func validateXML(data []byte) error {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		_, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}

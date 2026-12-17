@@ -1,0 +1,168 @@
+package main
+
+import (
+	"bytes"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func doctorPaths(t *testing.T) Paths {
+	t.Helper()
+	dir := shortTempDir(t)
+	return Paths{
+		DataDir: dir,
+		Config:  filepath.Join(dir, "config.json"),
+		State:   filepath.Join(dir, "state.json"),
+		RunDir:  filepath.Join(dir, "run"),
+		Socket:  filepath.Join(dir, "rc.sock"),
+		Log:     filepath.Join(dir, "daemon.log"),
+		BinDir:  filepath.Join(dir, "bin"),
+		Bin:     filepath.Join(dir, "bin", "rc"),
+		Plist:   filepath.Join(dir, DefaultLabel+".plist"),
+		Label:   DefaultLabel,
+	}
+}
+
+func runDoctorBuffers(paths Paths) (int, string, string) {
+	var out, errOut bytes.Buffer
+	code := runDoctor(paths, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestDoctorBaselineAndProblems(t *testing.T) {
+	paths := doctorPaths(t)
+	cfg := DefaultConfig()
+	if err := saveConfig(paths.Config, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(paths.State, defaultDeviceTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollCode, _, _ := st.CreateEnrollment()
+	_, _, err = st.ConsumeEnrollment(enrollCode, "doctor-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := runDoctorBuffers(paths)
+	if code != 0 {
+		t.Fatalf("baseline doctor code=%d\n%s", code, out)
+	}
+	for _, want := range []string{"OK   tmux", "OK   config", "OK   state", "WARN daemon"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Open data directory is a failure.
+	if err := os.Chmod(paths.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runDoctorBuffers(paths)
+	if code == 0 || !strings.Contains(out, "FAIL data directory") || !strings.Contains(errOut, "problem") {
+		t.Fatalf("open data dir doctor code=%d out=%s err=%s", code, out, errOut)
+	}
+	_ = os.Chmod(paths.DataDir, 0o700)
+
+	// Open config permissions fail.
+	_ = os.Chmod(paths.Config, 0o644)
+	code, out, _ = runDoctorBuffers(paths)
+	if code == 0 || !strings.Contains(out, "FAIL config") {
+		t.Fatalf("open config doctor code=%d out=%s", code, out)
+	}
+	_ = os.Chmod(paths.Config, 0o600)
+
+	// Unsafe socket permissions fail.
+	ln, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := ln.(*net.UnixListener)
+	ul.SetUnlinkOnClose(false)
+	_ = os.Chmod(paths.Socket, 0o666)
+	code, out, _ = runDoctorBuffers(paths)
+	if code == 0 || !strings.Contains(out, "FAIL socket") {
+		t.Fatalf("unsafe socket doctor code=%d out=%s", code, out)
+	}
+	_ = ln.Close()
+	_ = os.Remove(paths.Socket)
+
+	// Bad launchd plist fails; missing binary warns.
+	if runtimeIsDarwin() {
+		if err := os.MkdirAll(filepath.Dir(paths.Plist), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(paths.Plist, []byte("<not-xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ = runDoctorBuffers(paths)
+		if code == 0 || !strings.Contains(out, "FAIL launchd") {
+			t.Fatalf("bad plist doctor code=%d out=%s", code, out)
+		}
+		// Group-writable plist fails.
+		if err := os.WriteFile(paths.Plist, []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(paths.Plist, 0o664); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ = runDoctorBuffers(paths)
+		if code == 0 || !strings.Contains(out, "FAIL launchd") {
+			t.Fatalf("writable plist doctor code=%d out=%s", code, out)
+		}
+		// Valid plist with missing binary warns.
+		if err := os.Chmod(paths.Plist, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ = runDoctorBuffers(paths)
+		if code != 0 || !strings.Contains(out, "WARN launchd") {
+			t.Fatalf("plist missing bin doctor code=%d out=%s", code, out)
+		}
+		// Valid plist and binary is OK.
+		if err := os.MkdirAll(filepath.Dir(paths.Bin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(paths.Bin, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ = runDoctorBuffers(paths)
+		if code != 0 || !strings.Contains(out, "OK   launchd") {
+			t.Fatalf("valid plist doctor code=%d out=%s", code, out)
+		}
+	}
+}
+
+func runtimeIsDarwin() bool {
+	return runtime.GOOS == "darwin"
+}
+
+func TestDoctorTLSValidation(t *testing.T) {
+	paths := doctorPaths(t)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg := DefaultConfig()
+	cfg.TLSListen = "127.0.0.1:8788"
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = "https://rc.test"
+	cfg.PublicHosts = []string{"rc.test"}
+	if err := saveConfig(paths.Config, cfg); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := runDoctorBuffers(paths)
+	if code != 0 || !strings.Contains(out, "OK   tls") {
+		t.Fatalf("valid TLS doctor code=%d out=%s", code, out)
+	}
+	if err := os.Chmod(cert.keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ = runDoctorBuffers(paths)
+	if code == 0 || !strings.Contains(out, "FAIL tls") {
+		t.Fatalf("overly open TLS key doctor code=%d out=%s", code, out)
+	}
+	_ = os.Chmod(cert.keyPath, 0o600)
+}

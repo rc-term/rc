@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>rc — pair device</title>
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="icon" href="/icon-180.png">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body class="pair-page">
+  <main class="pair-card">
+    <div class="brand">rc</div>
+    <h1>Pair this device</h1>
+    <p class="pair-help">Run <code>rc pair</code> on your Mac and open the one-time link it prints. The code stays in the URL fragment and is never logged.</p>
+    <form id="pairForm" novalidate>
+      <label for="deviceName">Device name</label>
+      <input id="deviceName" name="deviceName" type="text" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" value="Device">
+      <button id="enroll" type="submit" class="primary">Enroll this device</button>
+    </form>
+    <div id="pairStatus" class="feedback" role="status" aria-live="polite"></div>
+    <div id="pairError" class="error" role="alert"></div>
+  </main>
+  <script src="/pair.js"></script>
+</body>
+</html>

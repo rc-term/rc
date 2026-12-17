@@ -20,46 +20,60 @@ import (
 )
 
 const (
-	defaultPollInterval = 350 * time.Millisecond
-	defaultMaxLines     = 2000
-	defaultMaxBytes     = 256 << 10
-	defaultMaxClients   = 8
-	maxRequestBody      = 64 << 10
-	maxPasteText        = 48 << 10
-	minPollInterval     = 50 * time.Millisecond
-	maxPollInterval     = time.Minute
-	maxCaptureLines     = 10000
-	minCaptureBytes     = 4 << 10
-	maxCaptureBytes     = 1 << 20
-	maxSSEClients       = 64
-	sseKeepalive        = 15 * time.Second
-	sseWriteDeadline    = 10 * time.Second
-	csrfHeader          = "X-RC-CSRF"
+	minPollInterval    = 50 * time.Millisecond
+	maxPollInterval    = time.Minute
+	maxCaptureLines    = 10000
+	minCaptureBytes    = 4 << 10
+	maxCaptureBytes    = 1 << 20
+	maxSSEClients      = 64
+	maxRequestBody     = 64 << 10
+	maxPasteText       = 48 << 10
+	sseKeepalive       = 15 * time.Second
+	sseWriteDeadline   = 10 * time.Second
+	csrfHeader         = "X-RC-CSRF"
+	requestIDHeader    = "X-RC-Request-Id"
+	sessionCookieName  = "rc_session"
+	enrollRateLimit    = 10
+	enrollRateWindow   = time.Minute
+	authFailRateLimit  = 30
+	authFailRateWindow = time.Minute
+	apiRateLimit       = 600
+	apiRateWindow      = time.Minute
 )
 
-type Config struct {
-	Addr       string
-	Share      []string
-	Poll       time.Duration
-	MaxLines   int
-	MaxBytes   int
-	MaxClients int
-	Tmux       *Tmux
-	Logger     *log.Logger
+type WebOptions struct {
+	Config Config
+	Tmux   *Tmux
+	Store  *Store
+	Logger *log.Logger
 }
 
-type Server struct {
-	cfg       Config
-	tmux      *Tmux
-	allowed   map[string]struct{}
-	hub       *hub
-	sseSlots  chan struct{}
-	logger    *log.Logger
-	done      chan struct{}
-	closeOnce sync.Once
-	indexHTML []byte
-	appCSS    []byte
-	appJS     []byte
+type WebServer struct {
+	cfg         Config
+	tmux        *Tmux
+	store       *Store
+	logger      *log.Logger
+	allowed     map[string]struct{}
+	publicURL   *url.URL
+	poll        time.Duration
+	hub         *hub
+	sseSlots    chan struct{}
+	done        chan struct{}
+	closeOnce   sync.Once
+	closeErr    error
+	indexHTML   []byte
+	appCSS      []byte
+	appJS       []byte
+	pairHTML    []byte
+	pairJS      []byte
+	manifest    []byte
+	icon180     []byte
+	icon512     []byte
+	limiter     *rateLimiter
+	deduper     *requestDeduper
+	inputLocks  *keyedMutex
+	authGate    sync.RWMutex
+	revocations *revocationHub
 }
 
 type apiSession struct {
@@ -69,121 +83,138 @@ type apiSession struct {
 	Windows  int    `json:"windows"`
 	Width    int    `json:"width"`
 	Height   int    `json:"height"`
+	Active   bool   `json:"active"`
 }
 
 var errForbidden = errors.New("session not shared")
 
-func validateLoopbackAddr(addr string) error {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("invalid address %q: %w", addr, err)
-	}
-	portNum, err := strconv.Atoi(port)
-	if err != nil || portNum < 0 || portNum > 65535 {
-		return fmt.Errorf("invalid port in %q", addr)
-	}
-	if host == "127.0.0.1" || host == "::1" {
-		return nil
-	}
-	return fmt.Errorf("bind address must be loopback 127.0.0.1 or ::1, got %q", host)
+type authInfo struct {
+	device Device
+	token  string
 }
 
-func NewServer(cfg Config) (*Server, error) {
-	if err := validateLoopbackAddr(cfg.Addr); err != nil {
-		return nil, err
-	}
-	if cfg.Tmux == nil || cfg.Tmux.Bin == "" {
+type authCtxKey struct{}
+
+func authFromContext(ctx context.Context) (authInfo, bool) {
+	v, ok := ctx.Value(authCtxKey{}).(authInfo)
+	return v, ok && v.token != ""
+}
+
+func NewWebServer(opt WebOptions) (*WebServer, error) {
+	if opt.Tmux == nil || opt.Tmux.Bin == "" {
 		return nil, errors.New("tmux binary is required")
 	}
-	if cfg.Tmux.Timeout <= 0 {
-		cfg.Tmux.Timeout = defaultTmuxTimeout
+	if opt.Store == nil {
+		return nil, errors.New("store is required")
 	}
-	if cfg.Poll == 0 {
-		cfg.Poll = defaultPollInterval
+	if err := ValidateConfig(opt.Config); err != nil {
+		return nil, err
 	}
-	if cfg.Poll < minPollInterval || cfg.Poll > maxPollInterval {
-		return nil, fmt.Errorf("poll interval must be between %s and %s", minPollInterval, maxPollInterval)
+	if opt.Tmux.Timeout <= 0 {
+		opt.Tmux.Timeout = defaultTmuxTimeout
 	}
-	if cfg.MaxLines == 0 {
-		cfg.MaxLines = defaultMaxLines
+	poll, err := parsePollInterval(opt.Config.PollInterval)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.MaxLines < 1 || cfg.MaxLines > maxCaptureLines {
-		return nil, fmt.Errorf("max lines must be between 1 and %d", maxCaptureLines)
+	publicURL, err := parsePublicURL(opt.Config.PublicURL)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.MaxBytes == 0 {
-		cfg.MaxBytes = defaultMaxBytes
-	}
-	if cfg.MaxBytes < minCaptureBytes || cfg.MaxBytes > maxCaptureBytes {
-		return nil, fmt.Errorf("max bytes must be between %d and %d", minCaptureBytes, maxCaptureBytes)
-	}
-	if cfg.MaxClients == 0 {
-		cfg.MaxClients = defaultMaxClients
-	}
-	if cfg.MaxClients < 1 || cfg.MaxClients > maxSSEClients {
-		return nil, fmt.Errorf("max clients must be between 1 and %d", maxSSEClients)
-	}
-	logger := cfg.Logger
+	logger := opt.Logger
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	allowed := make(map[string]struct{}, len(cfg.Share))
-	for _, name := range cfg.Share {
-		if name == "" || hasControl(name) {
-			return nil, errors.New("session share name must be non-empty without control characters")
+	assets := map[string][]byte{}
+	for _, name := range []string{
+		"web/index.html", "web/app.css", "web/app.js", "web/pair.html", "web/pair.js",
+		"web/manifest.webmanifest", "web/icon-180.png", "web/icon-512.png",
+	} {
+		b, err := webAssets.ReadFile(name)
+		if err != nil {
+			return nil, fmt.Errorf("embedded asset %s: %w", name, err)
 		}
-		allowed[name] = struct{}{}
+		assets[name] = b
 	}
-	indexHTML, err := webAssets.ReadFile("web/index.html")
-	if err != nil {
-		return nil, err
+	s := &WebServer{
+		cfg:         opt.Config,
+		tmux:        opt.Tmux,
+		store:       opt.Store,
+		logger:      logger,
+		allowed:     AllowedHosts(opt.Config),
+		publicURL:   publicURL,
+		poll:        poll,
+		sseSlots:    make(chan struct{}, opt.Config.MaxClients),
+		done:        make(chan struct{}),
+		indexHTML:   assets["web/index.html"],
+		appCSS:      assets["web/app.css"],
+		appJS:       assets["web/app.js"],
+		pairHTML:    assets["web/pair.html"],
+		pairJS:      assets["web/pair.js"],
+		manifest:    assets["web/manifest.webmanifest"],
+		icon180:     assets["web/icon-180.png"],
+		icon512:     assets["web/icon-512.png"],
+		limiter:     newRateLimiter(1024),
+		deduper:     newRequestDeduper(),
+		inputLocks:  newKeyedMutex(),
+		revocations: newRevocationHub(),
 	}
-	appCSS, err := webAssets.ReadFile("web/app.css")
-	if err != nil {
-		return nil, err
-	}
-	appJS, err := webAssets.ReadFile("web/app.js")
-	if err != nil {
-		return nil, err
-	}
-	s := &Server{
-		cfg:       cfg,
-		tmux:      cfg.Tmux,
-		allowed:   allowed,
-		sseSlots:  make(chan struct{}, cfg.MaxClients),
-		logger:    logger,
-		done:      make(chan struct{}),
-		indexHTML: indexHTML,
-		appCSS:    appCSS,
-		appJS:     appJS,
-	}
-	s.hub = newHub(cfg.Poll, cfg.Tmux.Timeout, s.captureShared)
+	s.hub = newHub(poll, opt.Tmux.Timeout, s.captureShared)
 	return s, nil
 }
 
-func hasControl(s string) bool {
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return true
-		}
-	}
-	return false
+func (s *WebServer) Close() {
+	_ = s.CloseContext(context.Background())
 }
 
-func (s *Server) Close() {
+// CloseContext stops accepting work, cancels the hub and waits for its poller
+// only until ctx is done.
+func (s *WebServer) CloseContext(ctx context.Context) error {
 	s.closeOnce.Do(func() {
 		close(s.done)
-		s.hub.close()
+		s.revocations.revokeAll()
+		s.closeErr = s.hub.closeContext(ctx)
 	})
+	return s.closeErr
 }
 
-func setSecurityHeaders(w http.ResponseWriter) {
+func (s *WebServer) RevokeDevice(id string) (DeviceView, error) {
+	s.authGate.Lock()
+	defer s.authGate.Unlock()
+	d, err := s.store.Revoke(id)
+	if err != nil {
+		return DeviceView{}, err
+	}
+	s.revocations.revokeDevice(d.ID)
+	return d, nil
+}
+
+// Off revokes every device, clears pending enrollments and shared sessions, and
+// terminates active streams. It never touches tmux sessions.
+func (s *WebServer) Off() (devices int, shares int, err error) {
+	s.authGate.Lock()
+	defer s.authGate.Unlock()
+	devices, shares, err = s.store.Off()
+	if err != nil {
+		return 0, 0, err
+	}
+	s.store.ClearPendingEnrollments()
+	s.revocations.revokeAll()
+	return devices, shares, nil
+}
+
+func setSecurityHeaders(w http.ResponseWriter, tlsConn bool) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; manifest-src 'self'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	if tlsConn {
+		h.Set("Strict-Transport-Security", "max-age=31536000")
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -196,24 +227,58 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func validHostHeader(hostport string) bool {
-	if hostport == "" {
-		return false
-	}
-	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-	} else if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
-		host = hostport[1 : len(hostport)-1]
-	} else if strings.Contains(hostport, ":") && !strings.Contains(hostport, "]") {
-		// Allow bare IPv6 loopback without a port only.
-		host = hostport
-	}
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+func writeMethodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
-func validOrigin(origin, host string) bool {
+func hostPart(hostport string) (string, bool) {
+	if hostport == "" {
+		return "", false
+	}
+	if h, port, err := net.SplitHostPort(hostport); err == nil {
+		if h == "" || port == "" {
+			return "", false
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", false
+		}
+		return strings.ToLower(h), true
+	}
+	if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
+		inner := hostport[1 : len(hostport)-1]
+		if net.ParseIP(inner) == nil {
+			return "", false
+		}
+		return strings.ToLower(inner), true
+	}
+	if !strings.ContainsAny(hostport, ":") {
+		return strings.ToLower(hostport), true
+	}
+	if ip := net.ParseIP(hostport); ip != nil {
+		return strings.ToLower(hostport), true
+	}
+	return "", false
+}
+
+// validHost applies a per-listener host policy: the plain HTTP loopback
+// listener accepts loopback host names only; configured public hosts are only
+// accepted when the request arrived over TLS.
+func (s *WebServer) validHost(hostport string, tlsConn bool) bool {
+	h, ok := hostPart(hostport)
+	if !ok {
+		return false
+	}
+	if !tlsConn {
+		return isLoopbackHostname(h)
+	}
+	_, allowed := s.allowed[h]
+	return allowed
+}
+
+func validOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
@@ -221,32 +286,113 @@ func validOrigin(origin, host string) bool {
 	if err != nil {
 		return false
 	}
-	if u.Scheme != "http" || !strings.EqualFold(u.Host, host) || u.User != nil {
+	wantScheme := "http"
+	if r.TLS != nil {
+		wantScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, wantScheme) || !strings.EqualFold(u.Host, r.Host) || u.User != nil {
 		return false
 	}
 	return u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	if !validHostHeader(r.Host) {
+func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w, r.TLS != nil)
+	if !s.validHost(r.Host, r.TLS != nil) {
 		writeError(w, http.StatusForbidden, "invalid host")
 		return
 	}
-	if !validOrigin(r.Header.Get("Origin"), r.Host) {
+	if !validOrigin(r) {
 		writeError(w, http.StatusForbidden, "invalid origin")
 		return
 	}
 	path := r.URL.Path
+	// Public enrollment and static assets.
 	switch path {
-	case "/":
-		s.serveStatic(w, r, "text/html; charset=utf-8", s.indexHTML)
+	case "/pair":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		s.serveStatic(w, r, "text/html; charset=utf-8", s.pairHTML)
+		return
+	case "/pair.js":
+		s.serveStatic(w, r, "text/javascript; charset=utf-8", s.pairJS)
 		return
 	case "/app.css":
 		s.serveStatic(w, r, "text/css; charset=utf-8", s.appCSS)
 		return
 	case "/app.js":
 		s.serveStatic(w, r, "text/javascript; charset=utf-8", s.appJS)
+		return
+	case "/manifest.webmanifest":
+		s.serveStatic(w, r, "application/manifest+json; charset=utf-8", s.manifest)
+		return
+	case "/icon-180.png":
+		s.serveStatic(w, r, "image/png", s.icon180)
+		return
+	case "/icon-512.png":
+		s.serveStatic(w, r, "image/png", s.icon512)
+		return
+	case "/favicon.ico":
+		s.serveStatic(w, r, "image/png", s.icon180)
+		return
+	case "/api/enroll":
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleEnroll(w, r)
+		return
+	}
+
+	// Everything else requires a valid persistent device session cookie.
+	token := ""
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		token = c.Value
+	}
+	device, authErr := s.store.Authenticate(token)
+	if authErr != nil {
+		if path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			w.Header().Set("Location", "/pair")
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		if strings.HasPrefix(path, "/api/") {
+			if !s.limiter.Allow("auth-fail", authFailRateLimit, authFailRateWindow) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, http.StatusTooManyRequests, "too many failed authentication attempts")
+				return
+			}
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if path == "/" {
+			w.Header().Set("Location", "/pair")
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	ctx := context.WithValue(r.Context(), authCtxKey{}, authInfo{device: device, token: token})
+	r = r.WithContext(ctx)
+
+	if strings.HasPrefix(path, "/api/") {
+		if !s.limiter.Allow("api", apiRateLimit, apiRateWindow) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "request rate limit exceeded")
+			return
+		}
+	}
+
+	switch path {
+	case "/":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		s.serveStatic(w, r, "text/html; charset=utf-8", s.indexHTML)
 		return
 	case "/api/sessions":
 		if r.Method != http.MethodGet {
@@ -308,12 +454,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func writeMethodNotAllowed(w http.ResponseWriter, allow string) {
-	w.Header().Set("Allow", allow)
-	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-}
-
-func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, ct string, data []byte) {
+func (s *WebServer) serveStatic(w http.ResponseWriter, r *http.Request, ct string, data []byte) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeMethodNotAllowed(w, http.MethodGet)
 		return
@@ -326,7 +467,11 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, ct string, 
 	}
 }
 
-func (s *Server) checkMutation(w http.ResponseWriter, r *http.Request) bool {
+func (s *WebServer) checkMutation(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Origin") == "" || !validOrigin(r) {
+		writeError(w, http.StatusForbidden, "missing or invalid origin")
+		return false
+	}
 	if r.Header.Get(csrfHeader) != "1" {
 		writeError(w, http.StatusForbidden, "missing csrf header")
 		return false
@@ -367,7 +512,65 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) *httpError 
 	return nil
 }
 
-func (s *Server) authorizeMeta(ctx context.Context, id string) (SessionMeta, error) {
+func (s *WebServer) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) {
+	maxAge := int(time.Until(expires).Seconds())
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   maxAge,
+		Expires:  expires,
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request) {
+	if !s.checkMutation(w, r) {
+		return
+	}
+	if !s.limiter.Allow("enroll", enrollRateLimit, enrollRateWindow) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too many enrollment attempts")
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+	}
+	if herr := decodeJSONBody(w, r, &req); herr != nil {
+		writeError(w, herr.status, herr.msg)
+		return
+	}
+	if req.Code == "" || len(req.Code) > 256 {
+		writeError(w, http.StatusUnauthorized, "invalid or expired enrollment")
+		return
+	}
+	name, err := validateDeviceName(req.Name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	device, rawToken, err := s.store.ConsumeEnrollment(req.Code, name)
+	if err != nil {
+		if errors.Is(err, errInvalidEnrollment) {
+			writeError(w, http.StatusUnauthorized, "invalid or expired enrollment")
+			return
+		}
+		s.logger.Printf("enrollment failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "enrollment failed")
+		return
+	}
+	s.setSessionCookie(w, r, rawToken, device.ExpiresAt)
+	s.logger.Printf("device paired: %s", device.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *WebServer) authorizeMeta(ctx context.Context, id string) (SessionMeta, error) {
 	if !sessionIDRe.MatchString(id) {
 		return SessionMeta{}, errInvalidID
 	}
@@ -375,13 +578,13 @@ func (s *Server) authorizeMeta(ctx context.Context, id string) (SessionMeta, err
 	if err != nil {
 		return SessionMeta{}, err
 	}
-	if _, ok := s.allowed[meta.Name]; !ok {
+	if !s.store.MatchShare(meta) {
 		return SessionMeta{}, errForbidden
 	}
 	return meta, nil
 }
 
-func (s *Server) captureShared(ctx context.Context, id string) (Snapshot, error) {
+func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, error) {
 	meta, err := s.authorizeMeta(ctx, id)
 	if err != nil {
 		return Snapshot{}, err
@@ -402,7 +605,7 @@ func (s *Server) captureShared(ctx context.Context, id string) (Snapshot, error)
 	}, nil
 }
 
-func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
 	defer cancel()
 	raw, err := s.tmux.ListSessions(ctx)
@@ -411,9 +614,15 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "tmux unavailable")
 		return
 	}
-	out := make([]apiSession, 0, len(raw))
+	shares := s.store.ListShares()
+	byID := make(map[string]Share, len(shares))
+	for _, sh := range shares {
+		byID[sh.SessionID] = sh
+	}
+	out := make([]apiSession, 0)
 	for _, rs := range raw {
-		if _, ok := s.allowed[rs.Name]; !ok {
+		sh, ok := byID[rs.ID]
+		if !ok || sh.Name != rs.Name || sh.Created != rs.Created || sh.ServerPID != rs.ServerPID {
 			continue
 		}
 		out = append(out, apiSession{
@@ -423,6 +632,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			Windows:  rs.Windows,
 			Width:    rs.Width,
 			Height:   rs.Height,
+			Active:   true,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -434,7 +644,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
-func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
+func (s *WebServer) writeSessionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errForbidden), errors.Is(err, errNotFound):
 		writeError(w, http.StatusNotFound, "session not found")
@@ -448,7 +658,7 @@ func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request, id string) {
+func (s *WebServer) handleSnapshot(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
 	defer cancel()
 	snap, err := s.captureShared(ctx, id)
@@ -460,7 +670,50 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request, id strin
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) handlePaste(w http.ResponseWriter, r *http.Request, id string) {
+func (s *WebServer) reauthUnderGate(r *http.Request) (authInfo, bool) {
+	ai, ok := authFromContext(r.Context())
+	if !ok {
+		return authInfo{}, false
+	}
+	device, err := s.store.Authenticate(ai.token)
+	if err != nil {
+		return authInfo{}, false
+	}
+	return authInfo{device: device, token: ai.token}, true
+}
+
+// validatePasteText returns (0, "") for acceptable paste text.
+func validatePasteText(text string) (int, string) {
+	if text == "" {
+		return http.StatusBadRequest, "text required"
+	}
+	if len(text) > maxPasteText {
+		return http.StatusRequestEntityTooLarge, "text too large"
+	}
+	if !utf8.ValidString(text) {
+		return http.StatusBadRequest, "invalid utf-8"
+	}
+	if strings.ContainsRune(text, 0) {
+		return http.StatusBadRequest, "NUL not allowed"
+	}
+	if strings.ContainsRune(text, '\r') {
+		return http.StatusBadRequest, "CR not allowed; use LF"
+	}
+	return 0, ""
+}
+
+func (s *WebServer) writeDedupeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errDedupeConflict):
+		writeError(w, http.StatusConflict, "request id reused with different input")
+	case errors.Is(err, errDedupeBusy):
+		writeError(w, http.StatusServiceUnavailable, "too many pending input requests")
+	default:
+		writeError(w, http.StatusServiceUnavailable, "input request cancelled")
+	}
+}
+
+func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id string) {
 	var req struct {
 		Text string `json:"text"`
 	}
@@ -469,31 +722,49 @@ func (s *Server) handlePaste(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 	text := req.Text
-	if text == "" {
-		writeError(w, http.StatusBadRequest, "text required")
+	if status, msg := validatePasteText(text); status != 0 {
+		writeError(w, status, msg)
 		return
 	}
-	if len(text) > maxPasteText {
-		writeError(w, http.StatusRequestEntityTooLarge, "text too large")
+	reqID := r.Header.Get(requestIDHeader)
+	if reqID != "" && !requestIDRe.MatchString(reqID) {
+		writeError(w, http.StatusBadRequest, "invalid request id")
 		return
 	}
-	if !utf8.ValidString(text) {
-		writeError(w, http.StatusBadRequest, "invalid utf-8")
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	ai, ok := s.reauthUnderGate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if strings.ContainsRune(text, 0) {
-		writeError(w, http.StatusBadRequest, "NUL not allowed")
-		return
+	finish := func(bool) {}
+	if reqID != "" {
+		fingerprint := inputFingerprint("paste", id, []byte(text))
+		var duplicate bool
+		var err error
+		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai.device.ID+"\x00"+reqID, fingerprint)
+		if err != nil {
+			s.writeDedupeError(w, err)
+			return
+		}
+		if duplicate {
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
+			return
+		}
+		defer finish(false)
 	}
-	if strings.ContainsRune(text, '\r') {
-		writeError(w, http.StatusBadRequest, "CR not allowed; use LF")
-		return
-	}
+	unlock := s.inputLocks.lock(id)
+	defer unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 2*s.tmux.Timeout)
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)
 	if err != nil {
 		s.writeSessionError(w, err)
+		return
+	}
+	if _, err := s.store.Authenticate(ai.token); err != nil {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	if strings.ContainsRune(text, '\n') && !meta.BracketedPaste {
@@ -504,10 +775,11 @@ func (s *Server) handlePaste(w http.ResponseWriter, r *http.Request, id string) 
 		s.writeSessionError(w, err)
 		return
 	}
+	finish(true)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request, id string) {
+func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string) {
 	var req struct {
 		Key string `json:"key"`
 	}
@@ -519,6 +791,36 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, http.StatusBadRequest, "invalid key")
 		return
 	}
+	reqID := r.Header.Get(requestIDHeader)
+	if reqID != "" && !requestIDRe.MatchString(reqID) {
+		writeError(w, http.StatusBadRequest, "invalid request id")
+		return
+	}
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	ai, ok := s.reauthUnderGate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	finish := func(bool) {}
+	if reqID != "" {
+		fingerprint := inputFingerprint("keys", id, []byte(req.Key))
+		var duplicate bool
+		var err error
+		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai.device.ID+"\x00"+reqID, fingerprint)
+		if err != nil {
+			s.writeDedupeError(w, err)
+			return
+		}
+		if duplicate {
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
+			return
+		}
+		defer finish(false)
+	}
+	unlock := s.inputLocks.lock(id)
+	defer unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 2*s.tmux.Timeout)
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)
@@ -526,19 +828,41 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request, id string) {
 		s.writeSessionError(w, err)
 		return
 	}
+	if _, err := s.store.Authenticate(ai.token); err != nil {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	if err := s.tmux.SendKey(ctx, meta.PaneID, req.Key); err != nil {
 		s.writeSessionError(w, err)
 		return
 	}
+	finish(true)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, id string) {
+func (s *WebServer) handleEvents(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
 	_, err := s.authorizeMeta(ctx, id)
 	cancel()
 	if err != nil {
 		s.writeSessionError(w, err)
+		return
+	}
+	s.authGate.RLock()
+	ai, ok := s.reauthUnderGate(r)
+	var regID uint64
+	var revoked <-chan struct{}
+	if ok {
+		regID, revoked = s.revocations.register(ai.device.ID)
+	}
+	s.authGate.RUnlock()
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	defer s.revocations.unregister(regID)
+	if !time.Now().Before(ai.device.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	select {
@@ -563,9 +887,44 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, id string)
 
 	keep := time.NewTicker(sseKeepalive)
 	defer keep.Stop()
-	for {
+	expiry := time.NewTimer(time.Until(ai.device.ExpiresAt))
+	defer expiry.Stop()
+	stopped := func() bool {
 		select {
+		case <-revoked:
+			return true
+		case <-s.done:
+			return true
+		case <-r.Context().Done():
+			return true
+		default:
+		}
+		if !time.Now().Before(ai.device.ExpiresAt) {
+			return true
+		}
+		_, err := s.store.Authenticate(ai.token)
+		return err != nil
+	}
+	for {
+		if stopped() {
+			return
+		}
+		select {
+		case <-revoked:
+			return
+		case <-expiry.C:
+			return
+		case <-r.Context().Done():
+			return
+		case <-s.done:
+			return
 		case ev := <-ch:
+			// Re-check authorization/revocation immediately before consuming a
+			// queued event so a revoked or expired stream cannot emit a final
+			// snapshot.
+			if stopped() {
+				return
+			}
 			if ev.Unavailable {
 				_ = s.writeSSEEvent(w, rc, "unavailable", map[string]string{"message": "session unavailable"})
 				return
@@ -574,24 +933,23 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, id string)
 				return
 			}
 		case <-keep.C:
+			if stopped() {
+				return
+			}
 			if err := s.writeSSEComment(w, rc, "keepalive"); err != nil {
 				return
 			}
-		case <-r.Context().Done():
-			return
-		case <-s.done:
-			return
 		}
 	}
 }
 
-func (s *Server) setSSEDeadline(rc *http.ResponseController) {
+func (s *WebServer) setSSEDeadline(rc *http.ResponseController) {
 	if err := rc.SetWriteDeadline(time.Now().Add(sseWriteDeadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return
 	}
 }
 
-func (s *Server) writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, event string, payload any) error {
+func (s *WebServer) writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, event string, payload any) error {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -606,7 +964,7 @@ func (s *Server) writeSSEEvent(w http.ResponseWriter, rc *http.ResponseControlle
 	return nil
 }
 
-func (s *Server) writeSSEComment(w http.ResponseWriter, rc *http.ResponseController, comment string) error {
+func (s *WebServer) writeSSEComment(w http.ResponseWriter, rc *http.ResponseController, comment string) error {
 	s.setSSEDeadline(rc)
 	if _, err := fmt.Fprintf(w, ": %s\n\n", comment); err != nil {
 		return err

@@ -1,151 +1,225 @@
-# rc — Plan (P0)
+# rc — Plan and Architecture (Release Candidate)
 
-`rc` is a minimal, self-hosted, harness-agnostic remote control utility for terminal
-applications, initially AI coding agents running inside tmux. P0 is a local-only proof
-of concept; remote transport is explicitly out of scope until P0 passes independent
-security review.
+`rc` is a minimal, self-hosted, harness-agnostic remote control utility for
+terminal applications (especially AI coding agents), using tmux as the initial
+terminal backend. The release candidate keeps the implementation small, auditable
+and standard-library-only, with an iPhone-friendly embedded PWA.
 
-## Constraints
+## Constraints (all phases)
 
-- Go standard library only; vanilla embedded HTML/CSS/JS in one executable.
-- No npm, Node.js, CDN, frameworks, databases, Docker, telemetry or auto-update.
-- macOS arm64 first; Linux arm64/amd64 later. Prefer mature system tools.
-- tmux is the terminal backend. Never own or mutate session lifecycle.
-- Never interpolate user input into shell commands; use argv subprocesses.
-- Render untrusted terminal output as text (`textContent`), never HTML.
-- No public network endpoint. No background tmux polling without connected clients.
-- Multiline paste and submit are distinct operations. No automatic input replay.
-- Keep PLAN.md, SECURITY.md and STATE.md current for handoffs.
+- Go standard library only; no npm, Node.js, frontend frameworks, CDN, database,
+  Docker, telemetry, analytics, external assets or automatic remote updates.
+- Vanilla HTML5/CSS/JS embedded into one executable (`//go:embed`).
+- macOS ARM64 first; Linux ARM64/AMD64 best-effort for daemon/CLI; launchd
+  installation is macOS-only.
+- tmux remains the terminal backend; rc never owns, attaches, resizes, renames
+  or terminates existing sessions. Session allowlisting is not an OS sandbox.
+- Prefer mature system tools and protocols over custom implementations; no custom
+  cryptography or improvised authentication protocols.
+- Never interpolate untrusted input into shell commands; use argv subprocesses.
+- Keep PLAN.md, SECURITY.md, STATE.md, README.md current; local commits only, no
+  push/public deployment without explicit approval.
 
-## Inspected environment
+## Environment tested
 
-- Go 1.27.5, darwin/arm64; tmux 3.8a at `/opt/homebrew/bin/tmux`.
-- macOS 26.5.2, 8 CPUs, 16 GiB RAM.
-- Existing tmux sessions were left untouched; research and tests use isolated
-  disposable servers with `TMUX`/`TMUX_PANE` removed from the environment.
+- Go 1.27.5 darwin/arm64; tmux 3.8a at `/opt/homebrew/bin/tmux`.
+- macOS 26.5.2, 8 CPUs, 16 GiB RAM. Existing default tmux sessions were left untouched; tests use disposable isolated
+  `TMUX_TMPDIR` servers under `/tmp`.
+- OpenSSH client/server tools available for the disposable loopback relay test.
 
-## Backend research and choice
+## Backend decision (P0, retained)
 
-### Snapshot polling with `capture-pane` (chosen)
+### Snapshot polling via `capture-pane` (chosen)
 
 - `tmux capture-pane -p -t <pane> -S -<maxLines>` returns tmux-rendered plain text
-  (no ANSI attributes unless `-e`), including bounded scrollback; results are
-  trimmed to the last maxLines rows including visible rows. No ANSI emulator.
-- Spawns a short-lived tmux client per poll; the daemon never attaches a client,
-  never resizes panes and owns no tmux session/resources.
-- Polling is driven by an in-process hub and runs **only while at least one SSE
-  subscriber exists**. No clients => zero tmux commands, only an idle goroutine.
-- Default interval 350 ms; snapshots are deduplicated server-side before broadcast.
-  Capture is bounded by max lines and a streaming tail buffer that caps bytes.
+  (no ANSI attributes); results are trimmed to the last `max_lines` rows and a
+  bounded tail byte buffer. No ANSI terminal emulator.
+- Spawns short-lived tmux clients; daemon never attaches a tmux client, never
+  changes dimensions and owns no tmux session resources.
+- In-process hub polls only while at least one authenticated SSE subscriber exists;
+  per-session dedupe and size-1 latest-wins channels; idle means zero tmux work.
 
-### tmux control mode (`tmux -C attach`) (rejected for P0)
+### tmux control mode / hybrid (rejected for now)
 
-- Streams `%output` notifications and command framing, but requires an attached
-  tmux client. Tested: plain control attach kept `100x30` dimensions, but
-  `refresh-client -C 60x15` resized the pane to `60x15`; a persistent client also
-  changes client counts/status and can interact with settings such as
-  `destroy-unattached`. It couples daemon lifetime to tmux client state and emits
-  raw ANSI output that would need emulation or snapshot reconciliation.
-- Hybrid event-triggered snapshots (control-mode notification triggers a
-  `capture-pane`) keep the persistent-client drawbacks and add protocol parsing.
-  Deferred until measurements show polling is insufficient.
+- Requires an attached tmux client (`tmux -C attach`): affects client counts/status,
+  can interact with `destroy-unattached`, and `refresh-client -C` resized test
+  panes (100x30 -> 60x15). Emits raw ANSI requiring emulation/reconciliation.
+- Hybrid notification-triggered snapshots keep the persistent-client drawbacks and
+  add protocol parsing. Revisit only if measurements show polling is insufficient.
 
-### tmux primitives
+### tmux command surface
 
-- `load-buffer -b <generated> -`: reads exact bytes from stdin. Avoids temp files,
-  shell interpolation and argv length limits. Buffer names are daemon-generated
-  (`rc-<pid>-<counter>`), never user input.
-- `paste-buffer -p -r -d -b <generated> -t <pane>`: `-r` preserves LF multiline
-  content, `-p` inserts bracketed-paste markers when the application requested
-  bracketed paste, `-d` removes the buffer. Default tmux sanitization is kept
-  (no `-S`), so ESC/control bytes become visible text; pasted input cannot inject
-  a bracketed-paste terminator or terminal escapes. On failure the daemon runs
-  `delete-buffer` best-effort.
-- Bracketed paste matters: without it, LF/CR in a canonical-mode tty can submit
-  lines. The daemon queries `#{bracket_paste_flag}` and refuses any paste containing
-  LF/CR unless the target reports bracketed paste enabled. CR bytes are rejected;
-  UI/API use LF line endings. Pasting never includes Enter; Enter is a separate key.
-- `send-keys -t <pane> <key>`: only whitelisted tmux key names mapped from fixed
-  API values (`enter`, `escape`, `ctrl-c`, `tab`, arrows) are sent. User text is
-  never passed through `send-keys`.
-- All command targets are tmux IDs (`$N`, `%N`) validated against strict regexes;
-  session names and request input never become tmux targets or format strings.
-  Allowed tmux commands: `list-sessions`, `list-panes`, `display-message`,
-  `capture-pane`, `load-buffer`, `paste-buffer`, `delete-buffer`, `send-keys`.
-  No `run-shell`, `source-file`, `new-session`, `kill-session`, `resize-*`,
-  `set-option`, `bind-key`, `refresh-client`, `attach-session` or `pipe-pane`.
+- Daemon uses only `list-sessions`, `list-panes`, `display-message`, `capture-pane`,
+  `load-buffer`, `paste-buffer`, `delete-buffer`, `send-keys`.
+- CLI `rc run` additionally uses `new-session`, `set-option` (managed marker on
+  the session it just created), `display-message`, `attach-session`; `rc attach
+  --pid` uses `ps` for ancestry; `rc attach` only resolves via `list-sessions` /
+  `display-message`. No `run-shell`, `source-file`, `if-shell`, arbitrary tmux
+  commands or generic shell API exist.
+- Targets are validated tmux IDs (`$N`, `%N`); session names/request input never
+  become tmux targets. `load-buffer` reads stdin with daemon-generated buffer names;
+  `paste-buffer -p -r -d` keeps default tmux vis sanitization (no `-S`), preserves
+  LF, inserts bracketed markers when supported and never appends Enter. CR/NUL are
+  rejected; multiline paste requires `#{bracket_paste_flag}` = 1.
 
-## P0 architecture
+## Implemented architecture (RC)
 
-- Single Go binary. CLI: `rc -share <session-name> [-share ...]`; binds
-  `127.0.0.1:8787` by default. Non-loopback bind addresses are rejected.
-- Sharing is an explicit per-session-name allowlist; no shares means no access.
-  Authorization is re-checked from tmux metadata on every request and poll, so
-  renamed/replaced/unshared sessions fail closed (API returns 404 for both missing
-  and unshared sessions).
-- HTTP server: loopback bind check, Host loopback allowlist (DNS-rebinding
-  protection), Origin match if present, custom `X-RC-CSRF: 1` header plus JSON
-  Content-Type for mutations, strict CSP, no CORS headers, no-store, body limits,
-  timeouts, bounded SSE clients, response write deadlines.
-- SSE hub: one subscription channel (size 1, latest wins) per client/session;
-  one hub polling loop for all active sessions; broadcasts only changed snapshots;
-  stops all tmux work when the last subscriber disconnects.
-- UI: mobile-first, session selector, selectable `<pre>` terminal, copy snapshot,
-  multiline composer with separate **Paste** and **Enter** buttons, Esc, Ctrl+C,
-  Tab and arrow keys, connection/paste-mode status. All untrusted values are set
-  via `textContent`. Assets are embedded and served with a strict CSP.
+### Authentication and devices (P1)
 
-### HTTP API (JSON; all errors JSON)
+- `rc pair` (only via 0600 Unix admin socket) creates an in-memory 256-bit
+  single-use enrollment code with 5-minute TTL (max 8 pending). Link puts code in
+  the URL fragment (`/pair#code`), never query or logs; pair page clears fragment.
+- Device enrollment creates an independent `dev-*` identity and 256-bit opaque
+  session token; only SHA-256(token) is stored in `state.json` (0600, dir 0700).
+  Cookie: `HttpOnly`, `SameSite=Strict`, `Secure` over TLS, Max-Age to expiry;
+  default device TTL 90 days. No localStorage/sessionStorage/service worker.
+- Every API route except `/pair`, public assets and `/api/enroll` requires a valid
+  non-expired device cookie. Failed auth and enrollment are rate-limited; API
+  requests have a bounded global rate and connection cap. Valid auth bypasses the
+  failure limiter so broken clients cannot lock out paired devices.
+- `rc devices`, `rc revoke ID`, `rc off`; revocation/expiry immediately closes
+  active SSE streams (per-stream revocation channel + expiry timer) and prevents
+  further input (`authGate` write lock waits for in-flight mutations to finish,
+  then removes the device before returning).
+- WebAuthn/passkeys evaluated and deferred: correct implementation requires
+  disproportionate protocol/compliance surface without a dependency; no partial
+  or custom biometric stack. Face ID/Touch ID protects the browser/phone holding
+  the persistent cookie; passkeys are a future enhancement. mTLS evaluated and
+  rejected for iPhone Safari UX/cert distribution complexity.
+- Strict `Host` allowlist (loopback + configured public hosts), `Origin` required
+  and exact on mutations, `X-RC-CSRF: 1`, JSON Content-Type, no CORS headers;
+  `/admin/*` exists only on the Unix socket (0600, owner-checked by CLI).
 
-- `GET /` + `/app.css`, `/app.js` — embedded UI.
-- `GET /api/sessions` — currently shared sessions only.
-- `GET /api/sessions/{id}/snapshot` — bounded plain-text snapshot + metadata.
-- `GET /api/sessions/{id}/events` — SSE `snapshot` / `unavailable` events.
-- `POST /api/sessions/{id}/paste` — `{"text":"..."}` literal bracketed paste,
-  no Enter.
-- `POST /api/sessions/{id}/keys` — `{"key":"enter|escape|ctrl-c|tab|up|down|left|right"}`.
+### Remote transport (P2)
 
-## Tests
+- **Cloudflare Tunnel Free (recommended, optional, external):** documented in
+  README as the simplest deployment path. It is entirely external to `rc`: each
+  user configures their own Cloudflare account, domain, tunnel UUID, credentials,
+  DNS, ingress and persistent `cloudflared` service. `rc` never creates tunnels,
+  modifies DNS or exposes itself, and remains fully functional without Cloudflare.
+  Ingress points `https://rc.example.com` at the Mac's loopback HTTPS listener
+  (`https://127.0.0.1:8788`, certificate covered/validated; `caPool` for Origin CA,
+  never `noTLSVerify`). Cloudflare terminates browser TLS at the edge and is
+  trusted for the edge in this mode (can observe HTTP/metadata); the
+  `cloudflared`↔Mac origin is TLS-verified. Cloudflare Access is documented as an
+  optional additional edge gate; rc device auth remains required. All
+  machine-specific Cloudflare/domain/credential config stays outside the repo.
+- **External OpenSSH reverse forwarding with end-to-end TLS terminating on the
+  Mac (documented, no built-in supervisor):** for users who do not want
+  Cloudflare edge visibility, README shows a generic external `ssh -N -T ... -R
+  0.0.0.0:8443:127.0.0.1:8788 ...` command (or user-owned LaunchAgent). The
+  daemon only serves loopback HTTP (loopback Host only) and loopback HTTPS/TLS
+  1.3 (`crypto/tls`, validated certificate/key/host coverage, no
+  `InsecureSkipVerify`; private key must be a regular file owned by the current
+  user with no group/world access). Relay forwards opaque TLS bytes and cannot
+  read/replace HTML/JS/API/prompts. **Architectural decision after external
+  review:** the previously integrated SSH tunnel supervisor/config/status/doctor
+  code was removed. OpenSSH already owns host-key verification, identity
+  selection, keepalives and forwarding; externalizing it deletes lifecycle,
+  process-supervision, shutdown and argument-validation surface from rc and keeps
+  installation simple. Users monitor their own tunnel service; `rc doctor`
+  validates only rc's daemon/TLS/config/launchd/state. Strict host checking and
+  verified host keys remain documented requirements.
+- Rejected/alternatives: custom transparent TLS relay (more code/relay trust and
+  TLS-termination risk), WireGuard (mature but requires system app/endpoint and a
+  reachable relay/NAT solution; optional deployment, not built in), Web Crypto
+  application-layer encryption on top of TLS (redundant custom crypto risk).
+- Production relay/DNS/certificate provisioning is explicit external
+  infrastructure; both transports were validated locally with disposable loopback
+  `sshd` + client keys + test CA and with TLS/mock tests. No public endpoint is
+  deployed by rc.
 
-- Argument/command injection: malicious session names and paste text with shell
-  metacharacters, subprocess argv checks, no shell side effects, generated buffer
-  names, key whitelist.
-- Untrusted terminal output: `<script>`/img/escape output captured as text, JSON
-  encoding, CSP and no-`innerHTML` static checks, static asset safety.
-- Session isolation: unshared session absent from list and all endpoints 404;
-  shared cannot target another session; renamed session loses access.
-- Input validation: IDs, JSON, size limits, CR/NUL/UTF-8, unknown keys, wrong
-  method/content-type/CSRF/Origin/Host.
-- Concurrency: parallel subscribers/pastes/keys, race detector, hub unsubscribe
-  races, buffer cleanup.
-- Resource limits: max lines/bytes, max SSE clients, bounded queue, no polling with
-  zero clients, server/client timeouts, shutdown.
-- Integration tests run against an isolated tmux server (`TMUX_TMPDIR`, `TMUX`
-  unset) and never touch existing sessions.
+### CLI, installation, lifecycle
 
-## Future phases (design only)
+- `rc install`: no sudo; copies executable atomically to `~/.local/bin/rc`
+  (0755), creates `~/.rc` (0700) and default `config.json` (0600), renders/writes
+  `~/Library/LaunchAgents/dev.rc.daemon.plist` (RunAtLoad, KeepAlive, Umask 077,
+  PATH with discovered tmux directory, log `~/.rc/daemon.log`), bootout+bootstrap
+  for safe upgrades. Refuses if tmux missing with remediation. Preserves tmux.
+- `rc uninstall [--purge]`, `start`, `stop`, `restart`, `status`, `doctor`,
+  `daemon`: launchctl wrappers with clear errors; default uninstall preserves
+  state, `--purge` removes `~/.rc` (refuses unsafe paths). Linux daemon works;
+  systemd helper deferred/documented.
+- `rc run [--name NAME] [--detach] -- cmd args...`: checks daemon, resolves
+  executable/cwd, creates managed tmux session (`rc-<basename>` or `--name`) with
+  `new-session -d -c cwd -P -F '#{session_id}' <rc-bin> __exec <env-file> <cmd> args`,
+  marks session `@rc_managed 1`, shares via admin socket, attaches local tmux
+  client unless `--detach`. Environment is passed via a private 0600 snapshot in
+  `~/.rc/run/`; hidden `__exec` validates owner/mode/name, removes the file, merges
+  pane-essential `TERM/TMUX/TMUX_PANE/TMUX_TMPDIR`, and `exec`s the command; cwd
+  and exact args are preserved. Reuses only rc-managed sessions; conflicts error.
+  Stale env files older than 1h are removed opportunistically.
+- `rc attach SESSION`: resolves exact session via tmux list metadata and stores a
+  pinned share (tmux server PID + session ID + creation time + name); no attach or
+  resize. `rc attach --pid PID`: ancestor walk via `ps` against pane PIDs; no
+  injection/PTY hijack.
+- `rc off`: revoke all devices, clear shares/pending enrollments/streams; tmux
+  untouched. Daemon restart persists devices/shares and preserves sessions; Mac
+  reboot kills tmux sessions (not claimed to survive) but launchd restarts daemon.
 
-- **P1 Auth/local hardening**: explicit device pairing, per-device revocable tokens,
-  secure credential storage (macOS Keychain preference), CSRF/origin/CSRF tokens,
-  localhost process boundary caveats, audit logs without terminal contents.
-- **P2 Remote transport**: evaluate OpenSSH local/reverse forwarding, transparent
-  TCP relay with TLS 1.3, and direct WireGuard. Recommendation to evaluate first:
-  keep `rc` loopback-only and tunnel with OpenSSH or WireGuard (mature, auditable,
-  no custom crypto); TLS relay needs cert/rotation work and is larger. No remote
-  implementation before P0 + independent security review.
-- **P3 Productionization**: launchd, reconnect/backoff, bounded queues, input
-  deduplication/idempotency (never replay potentially executed input), recovery,
-  iPhone PWA usability.
+### Terminal correctness, reliability, PWA
 
-## Open issues / limitations
+- Session identity pinned; authorization re-checked from live tmux metadata on
+  every request/poll and immediately before input under per-session input mutex
+  and auth read gate. Input idempotency via optional `X-RC-Request-Id`
+  (`[A-Za-z0-9_-]{8,128}`) with bounded in-memory TTL cache that waits on
+  in-flight duplicates; failed requests do not record success. No replay/queues.
+- Hub stops all polling on last unsubscribe; bounded SSE channels, max clients,
+  connection cap per shared TCP listener semaphore, body/capture limits, tmux
+  command timeouts, SSE write deadlines, graceful HTTP shutdown.
+- Logs contain startup/lifecycle/session-share/device-ID/revoke/error events only;
+  never tokens, enrollment codes, prompts, terminal contents or URLs. `RC_DEBUG=1`
+  logs redacted tmux argv (env values/user args redacted).
+- UI: mobile-first responsive portrait/landscape; native dark/light CSS; manifest +
+  icons + Home Screen meta; session selector; selectable `<pre>` terminal; copy
+  snapshot; follow toggle; hold updates during text selection; stale badge/opacity;
+  composer preserved on reconnect; separate Paste/Enter/Esc/Ctrl+C/Tab/arrows;
+  accepted/rejected/uncertain feedback; no auto-retry; no service worker; strict
+  CSP, `textContent` only, no inline script/style/CDN.
 
-- P0 has no authentication: any local process (and any browser page not blocked by
-  origin/CSRF checks) may reach the loopback port. Do not expose beyond loopback.
-- Multiline paste requires target bracketed-paste support; alternate-screen TUIs
-  may have no tmux scrollback.
-- Session sharing is keyed by session name; a newly created session with a shared
-  name is visible (its tmux session ID changes). Re-check on every poll/request.
-- `rc` inherits `TMUX`/`TMUX_TMPDIR` environment, so it talks to the tmux server of
-  the launch environment.
-- No shell/tmux config sandbox: tmux server hooks from the user's own config are
-  trusted. Single local user assumed.
+## Testing strategy
+
+- Isolated tmux servers under `/tmp` (0700) with `TMUX`/`TMUX_PANE` removed from
+  child env; cleanup kills only test servers/dirs. TestMain intercepts `__exec` so
+  tests exercise the real pane helper without building a second binary.
+- Unit/integration tests cover auth, enrollment, revocation, expiry, CSRF/Origin/
+  Host, isolation/reuse, injection, XSS, paste controls, concurrency/dedupe,
+  limits, HTTPS/TLS verification, launchd install/uninstall via fake launchctl,
+  doctor, CLI helpers, stores/perms, transactional persistence-failure
+  rollbacks, bounded shutdown with stalled polling, exact session-identity
+  sharing, nested tmux attach args, and fuzz targets (paste validator, session
+  IDs, keys, URL, env).
+- `go test ./...`, `go test -race ./...`, `go vet ./...`, `gofmt`, bounded fuzz,
+  coverage, build. `govulncheck` unavailable/not installed (do not install without
+  approval); document if run separately.
+
+## Review remediation decisions (first external review cycle)
+
+- Kept mandatory loopback HTTPS origin (TLS 1.3, validated certificate/key/hosts)
+  for Cloudflare Tunnel and external relays; did **not** add generic
+  `X-Forwarded-*`/Cloudflare Access header trust. Plain HTTP listener accepts
+  loopback Host names only; non-loopback `public_hosts` require HTTPS+TLS. This
+  preserves `Secure` cookies/HSTS/https Origin validation fail-closed; verified
+  HTTPS on loopback is preferred over a proxy-header mode for this RC (Cloudflare
+  edge trust is documented; users needing relay-safe plaintext use external
+  OpenSSH + TLS on Mac).
+- Removed the integrated SSH tunnel supervisor (code/tests/config/doctor/status)
+  in favor of external OpenSSH tooling, reducing lifecycle/attack surface.
+- Fixed transactional persistence/rollback for device/share/off mutations;
+  launchd bootout/uninstall fail-closed verification; ordered SSE
+  revocation/expiry checks; bounded daemon shutdown; exact session identity for
+  `rc run` sharing; request-id fingerprinting/conflict handling; strict trailing
+  JSON rejection; TLS private-key permission/ownership checks; loopback-only HTTP
+  Host policy; nested-tmux `switch-client`; private-directory pinning for
+  `__exec`; daemon flock; minimal launchd daemon PATH; history sanitation rewrite.
+  Regression tests were added for each confirmed defect.
+
+## Future / out of scope for this candidate
+
+- WebAuthn/passkey enrollment (only if a correct, auditable implementation is
+  justified); QR rendering (one-time link provided; avoids dependency/custom QR).
+- Linux systemd user unit helper; launchd-only now.
+- Optional WireGuard deployment guidance/tooling; production relay automation.
+- Full terminal emulation / alternate-screen scrollback reconstruction.
+- P3 further polish (audit logs, rotation, multi-tenant isolation); independent
+  review findings will be triaged and fixed in a delta candidate.

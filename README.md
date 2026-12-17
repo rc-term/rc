@@ -1,0 +1,502 @@
+# rc
+
+`rc` is a small, self-hosted remote control utility for interactive terminal
+applications — especially AI coding agents such as Pi, OpenCode, Codex, Claude
+Code, Hermes or any other CLI. It lets you follow and steer an existing tmux
+session from an iPhone without tying you to an agent vendor, model, provider or
+subscription. No telemetry, no LLM tokens, no automatic remote updates.
+
+## Quick Start (macOS)
+
+**Requirements**
+
+- macOS (Apple Silicon tested; macOS 26.5, arm64)
+- Go **1.24 or newer** (tested with Go 1.27.5) — install from <https://go.dev/dl/>
+  or `brew install go`
+- `tmux` **3.2 or newer** (tested with tmux 3.8a) — `brew install tmux`
+- Optional for remote access: Cloudflare Tunnel (external, recommended) or a
+  user-managed OpenSSH reverse forward + TLS certificate (see
+  [Remote connectivity](#remote-connectivity)). `rc` has no built-in tunnel
+  supervisor and works fully without any tunnel.
+
+No npm, Node.js, frontend framework, database, Docker or CDN is required. The
+whole UI is embedded in the Go binary.
+
+**Build, install, run, pair**
+
+```sh
+go build -trimpath -o rc .     # or: make build
+./rc install                   # installs ~/.local/bin/rc + LaunchAgent, starts daemon
+rc run opencode                # or: rc run codex, rc run pi, rc run claude, ...
+rc pair                        # open the one-time link on your iPhone
+```
+
+`rc install` prints a `PATH` hint if `~/.local/bin` is not in your shell path.
+`rc run` opens the normal interactive application inside a tmux session managed
+by rc and shares that session; detach with the tmux prefix (`Ctrl-b d`) and the
+agent keeps running. On the iPhone, open the `rc pair` link in Safari, enroll the
+device, and use **Share → Add to Home Screen**. If `rc pair` prints an
+`http://127.0.0.1` link it works on the Mac; for cellular access configure the
+remote transport below first.
+
+Check everything with `rc doctor`, and see `make help` for local shortcuts.
+
+## Local usage
+
+```text
+rc install                     install binary + LaunchAgent, start daemon
+rc uninstall [--purge]         remove LaunchAgent + binary (keep ~/.rc unless --purge)
+rc start | stop | restart      control the installed launchd daemon
+rc status                      daemon, sockets, shared sessions, devices
+rc doctor                      permissions, tmux, config, TLS, launchd checks
+rc daemon                      run daemon in foreground (debug/development)
+
+rc run [--name NAME] [--detach] -- <command> [args...]
+                               run command in a managed tmux session, share it, attach
+rc attach <session>            share an existing tmux session (no resize/restart)
+rc attach --pid <pid>          share the tmux session containing a process (ancestry)
+rc unshare <session>           stop sharing a session
+rc list                        list shared sessions and active state
+rc off                         revoke all devices, clear shares and close streams
+                               (tmux sessions keep running)
+
+rc pair                        create a single-use enrollment link (5 minutes)
+rc devices                     list paired devices, last seen, expiry
+rc revoke <id-or-prefix>       revoke one device immediately
+```
+
+`rc run` preserves your current working directory, environment and arguments
+(using a private, short-lived `0600` environment snapshot that the pane helper
+deletes before `exec`). It resolves the command with your current `PATH` and
+reuses an existing rc-managed tmux session of the same name; a conflicting
+non-rc session is never modified (use `--name` or `rc attach`). `--detach` creates
+and shares the session without attaching. `rc attach` only reads tmux metadata;
+it never attaches, resizes, restarts or terminates the target session. `rc attach
+--pid` walks process ancestry to find a tmux pane; it does not use debuggers,
+process injection or PTY hijacking and reports unsupported cases.
+
+Underlying tmux invocations are documented in `PLAN.md`; set `RC_DEBUG=1` to
+print redacted tmux commands to stderr/daemon log (environment values and `rc
+run` user arguments are redacted).
+
+State lives in `~/.rc` (mode `0700`): `config.json` and `state.json` are `0600`;
+the local admin socket `~/.rc/rc.sock` is `0600`; logs go to `~/.rc/daemon.log`
+(launchd `Umask 077`). `RC_HOME` and `RC_BIN_DIR` override the data and binary
+directories for testing or advanced setups.
+
+## Device pairing and authentication
+
+1. On the Mac run `rc pair`. It prints a high-entropy, single-use enrollment link
+   valid for **5 minutes**. The code is in the URL fragment (`/pair#...`), so it
+   is not sent to the server in requests, query strings or logs.
+2. Open the link on the iPhone. The page clears the fragment from history, asks
+   for a device name and posts the code once.
+3. The daemon sets an opaque, persistent cookie (`HttpOnly`, `SameSite=Strict`,
+   and `Secure` over HTTPS) valid for the device lifetime (default 90 days). Only
+   a SHA-256 hash of the token is persisted in `state.json`; the raw token exists
+   only in the browser cookie. No credentials are stored in `localStorage` or
+   `sessionStorage` and nothing is logged.
+4. Add the page to the iPhone Home Screen (Safari Share menu).
+
+Multiple independent devices are supported. `rc devices` shows paired devices,
+last-seen time and expiry; `rc revoke <id-or-prefix>` removes one device and
+**immediately closes its active SSE streams** so no further output or input is
+accepted. `rc off` revokes all devices, clears shared sessions and pending
+enrollment codes; running tmux sessions are never touched.
+
+**Face ID / Touch ID / passkeys:** WebAuthn/passkeys were evaluated but are not
+implemented in this release. Implementing WebAuthn correctly without adding a
+framework would add disproportionate protocol complexity; a partial implementation
+would be worse than none. The current design instead uses a single-use enrollment
+link plus a persistent device cookie protected by the browser and phone passcode
+/ biometric lock. Do not build custom biometric authentication; passkeys are a
+possible future enhancement. The server never receives biometric data.
+
+The local Mac administration API is only on the user-owned Unix socket with
+filesystem permissions `0700`/`0600`; it is not exposed on the HTTP listener.
+The web API never exposes device/pair/share administration endpoints.
+
+## PWA and mobile UX
+
+- Mobile-first layout for iPhone portrait and landscape; native light/dark CSS
+  (`prefers-color-scheme`); installable Home Screen metadata/manifest/icons.
+- Terminal output is tmux-rendered plain text (`<pre>`), selectable/copyable;
+  **Copy snapshot** copies the whole snapshot.
+- **Follow: on/off** controls auto-scrolling. If you scroll up or select text,
+  output updates preserve your position; while a text selection is active, new
+  snapshots are held and applied when the selection collapses, so reading/copying
+  is not disrupted. A **stale** badge and dimmed terminal appear on disconnect.
+- Multiline composer supports long pasted reports. **Paste** sends literal text
+  without Enter; **Enter** is a separate button. Esc, Ctrl+C, Tab and arrow keys
+  are explicit buttons. Multiline paste requires the target application to enable
+  bracketed paste; otherwise it is refused (`409`) rather than risking accidental
+  submission. CR and NUL are rejected.
+- Feedback distinguishes accepted (`Pasted without submitting`), rejected (server
+  error message) and uncertain delivery (network failure: *check the terminal
+  before retrying; input was not auto-retried*). The composer text is preserved
+  across ordinary reconnects and cleared only after a successful paste. Input is
+  never automatically replayed.
+- No service worker is registered: terminal output, authentication responses,
+  credentials and API data are never cached by a service worker. All responses
+  use `Cache-Control: no-store`.
+- Web APIs used: EventSource/SSE, Fetch, Clipboard, Page Visibility, Selection,
+  `crypto.randomUUID`/`getRandomValues` (for optional idempotency request ids).
+
+**Snapshot limitations:** rc is not a full terminal emulator. It renders the
+tmux-visible plain-text snapshot (last 2000 rows and 256 KiB by default, tail
+preserved). Full-screen TUIs that redraw or use the alternate screen may collapse
+content or have no tmux scrollback; cursors/colors are not reproduced.
+
+## Remote connectivity (optional, external)
+
+`rc` is fully functional locally without any tunnel: the Mac daemon serves the
+authenticated UI/API on loopback (`http://127.0.0.1:8787`) and the iPhone can
+reach it on the same Mac/local setup only through a tunnel you configure yourself.
+Two deployment patterns are supported; both are **optional and external to rc**:
+
+### A. Cloudflare Tunnel Free (recommended, optional)
+
+Cloudflare Tunnel is an external third-party service. **You must configure your
+own Cloudflare account, domain, tunnel, DNS and credentials.** `rc` never creates
+tunnels, registers domains, modifies DNS, starts `cloudflared`, or exposes itself
+automatically. Keep all Cloudflare credentials and configuration outside this
+repository. Do not commit `~/.cloudflared/` credentials or your account details.
+
+1. **Install `cloudflared`** (external tool; `rc` does not install or update it):
+   ```sh
+   brew install cloudflared
+   cloudflared --version
+   ```
+2. **Log in to your Cloudflare account** (browser opens; select `YOUR_DOMAIN`):
+   ```sh
+   cloudflared tunnel login
+   ```
+3. **Create your own tunnel** (credentials are written outside the repo, normally
+   under `~/.cloudflared/`; keep that directory private):
+   ```sh
+   cloudflared tunnel create YOUR_TUNNEL_NAME
+   # Note the printed UUID and use it below as YOUR_TUNNEL_UUID.
+   ```
+4. **Associate DNS** for `rc.example.com` using **your** Cloudflare DNS (run this
+   yourself; `rc` never edits DNS):
+   ```sh
+   cloudflared tunnel route dns YOUR_TUNNEL_NAME rc.example.com
+   ```
+5. **Serve rc over HTTPS on loopback for the tunnel origin.** Give `rc` a TLS
+   certificate/key whose SAN covers `rc.example.com` and is trusted by
+   `cloudflared`: a public certificate (e.g. Let's Encrypt via DNS-01) or a
+   Cloudflare Origin CA certificate with its root CA supplied via `caPool`. Put
+   paths outside the repo and keep the key `0600`. Edit `~/.rc/config.json`
+   (`0600`):
+   ```json
+   {
+     "listen": "127.0.0.1:8787",
+     "public_url": "https://rc.example.com",
+     "tls_listen": "127.0.0.1:8788",
+     "tls_cert": "/path/to/YOUR_FULLCHAIN.pem",
+     "tls_key": "/path/to/YOUR_PRIVKEY.pem",
+     "public_hosts": ["rc.example.com"]
+   }
+   ```
+   Then `rc restart` and `rc doctor` (certificate/host coverage must pass).
+6. **Cloudflare Tunnel ingress** in `~/.cloudflared/config.yml` (outside repo,
+   `0600`); point the **HTTPS origin** at rc's TLS loopback listener. Replace
+   `/path/to/...` with your own paths and `YOUR_TUNNEL_UUID` with your tunnel UUID:
+   ```yaml
+   tunnel: YOUR_TUNNEL_UUID
+   credentials-file: /path/to/YOUR_CLOUDFLARED_CREDENTIALS.json
+   ingress:
+     - hostname: rc.example.com
+       service: https://127.0.0.1:8788
+       originRequest:
+         originServerName: rc.example.com
+         # If using Cloudflare Origin CA, point caPool at its root certificate:
+         # caPool: /path/to/YOUR_ORIGIN_CA_ROOT.pem
+     - service: http_status:404
+   ```
+   Do not use `noTLSVerify`; configure `caPool` or a publicly trusted certificate
+   instead. Browser requests reach rc via HTTPS, so rc sets `Secure` cookies and
+   HSTS and validates `Origin: https://rc.example.com` and the Host allowlist.
+   Pointing `cloudflared` at rc's plain HTTP listener is **not supported** and fails
+   closed on Origin/scheme validation; verified HTTPS to the loopback origin is
+   required so `Secure` cookies/HSTS/Origin checks stay sound without trusting
+   forwarded headers. The `cloudflared`↔Mac hop is local but TLS certificate
+   validation remains mandatory; see [SECURITY.md](SECURITY.md) for the trust
+   rationale.
+7. **Validate** before exposing anything widely:
+   ```sh
+   cloudflared tunnel ingress validate
+   cloudflared tunnel ingress rule https://rc.example.com
+   cloudflared tunnel run YOUR_TUNNEL_NAME   # foreground test; Ctrl+C after check
+   curl -sSI https://rc.example.com/pair     # must validate TLS; never use -k
+   rc pair                                   # prints https://rc.example.com/pair#...
+   ```
+   Open the `rc pair` link on the iPhone. Keep `rc` device authentication enabled;
+   Cloudflare Tunnel alone does not replace rc's pairing/cookie auth.
+8. **Cloudflare Access (recommended additional edge gate)**: in your Cloudflare
+   dashboard, go to **Zero Trust → Access → Applications → Add a self-hosted
+   application** for `rc.example.com`; add a policy allowing only your identity
+   (e.g. `YOUR_EMAIL` or your SSO group) with MFA, and save. Verify an
+   unauthenticated request to `https://rc.example.com/pair` redirects to the
+   Cloudflare Access login. Access is optional and independent; rc still requires
+   its own paired device cookie, and Access availability depends on Cloudflare's
+   account terms. Do not put personal email/domain/tunnel UUID constants in this
+   repository or your application config examples.
+9. **Persistent macOS service for `cloudflared`** (external; do not add this to
+   `rc install`). Prefer a user LaunchAgent (no sudo), for example create
+   `~/Library/LaunchAgents/com.cloudflare.cloudflared.plist` with your paths:
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key><string>com.cloudflare.cloudflared</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string>/opt/homebrew/bin/cloudflared</string>
+       <string>tunnel</string>
+       <string>--config</string>
+       <string>/path/to/YOUR_CLOUDFLARED_CONFIG.yml</string>
+       <string>run</string>
+       <string>YOUR_TUNNEL_NAME</string>
+     </array>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardOutPath</key><string>/path/to/YOUR_CLOUDFLARED_LOG</string>
+     <key>StandardErrorPath</key><string>/path/to/YOUR_CLOUDFLARED_LOG</string>
+   </dict>
+   </plist>
+   ```
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cloudflare.cloudflared.plist
+   launchctl print gui/$(id -u)/com.cloudflare.cloudflared
+   cloudflared tunnel info YOUR_TUNNEL_NAME
+   ```
+   Alternatively use Cloudflare's own `cloudflared service install` flow if you
+   accept its system-wide/service requirements. Cloudflare Tunnel is completely
+   independent of `rc`; `rc uninstall` does not remove `cloudflared`, its
+   LaunchAgent, tunnel, DNS records or Cloudflare account resources.
+
+**Trust model note:** in Cloudflare Tunnel mode, Cloudflare terminates the
+browser's public TLS at the Cloudflare edge and can observe HTTP traffic and
+connection metadata. Cloudflare is therefore trusted for the edge in this mode;
+`cloudflared`↔Mac HTTPS origin traffic is additionally TLS-protected with
+certificate verification. If you require a transport where the forwarding relay
+cannot see plaintext, use the OpenSSH pattern below (the relay forwards only
+end-to-end TLS ciphertext). `rc` remains fully functional without Cloudflare.
+
+### B. External OpenSSH reverse forwarding (self-hosted alternative)
+
+For users who prefer not to route through Cloudflare, use OpenSSH externally to
+forward a relay port to rc's loopback HTTPS listener. `rc` does **not** run or
+supervise `ssh`; it only serves the TLS origin. You own the relay, DNS,
+certificate and SSH service lifecycle.
+
+```text
+iPhone Safari ──HTTPS/TLS 1.3──▶ relay:8443 (sshd)
+                                      │  SSH reverse TCP forward (opaque bytes)
+                                      ▼
+                              Mac 127.0.0.1:8788 (rc TLS listener)
+                                      │
+                                      ▼
+                              rc API + embedded UI
+```
+
+Run `ssh` from your user account or under your own LaunchAgent, for example:
+
+```sh
+ssh -N -T \
+  -o BatchMode=yes \
+  -o ExitOnForwardFailure=yes \
+  -o StrictHostKeyChecking=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -o IdentitiesOnly=yes -i /path/to/YOUR_SSH_KEY \
+  -o UserKnownHostsFile=/path/to/YOUR_KNOWN_HOSTS \
+  -R 0.0.0.0:8443:127.0.0.1:8788 \
+  YOUR_SSH_USER@relay.example.com
+```
+
+`rc` itself always binds loopback (`127.0.0.1`/`::1`); there are no inbound ports
+on the Mac and no router port forwarding. The relay's `sshd` forwards raw TCP
+bytes; TLS terminates on the Mac, so the relay sees only encrypted TLS and cannot
+replace the frontend. Verify the relay host-key fingerprint out-of-band before
+trusting `known_hosts`; never disable `StrictHostKeyChecking`. Configure your
+`sshd` with `AllowTcpForwarding yes` and `GatewayPorts clientspecified`, restrict
+the relay account/key and firewall, and expose only the chosen relay port.
+
+**What you need**
+
+1. **Self-hosted relay**: a Linux/BSD VPS or home server reachable by the Mac
+   over SSH, with a DNS name (`rc.example.com`) pointing to it.
+2. **TLS certificate for the Mac listener**: certificate/key whose SAN covers
+   `rc.example.com` and is trusted by the iPhone — public CA via DNS-01 (no
+   inbound port 80 on the Mac) or a private CA installed/trusted on the iPhone.
+   Paths are outside the repo; the key must be a regular file owned by you with
+   no group/world bits (e.g. `0600`); rc refuses symlinks, loose permissions,
+   expired certificates or host-name mismatches. Never disable verification.
+3. **SSH access**: key for the Mac client (`0600`) and the relay host key in
+   `known_hosts` (verify the fingerprint out-of-band, or connect once with `ssh`
+   after verifying it; `ssh-keyscan` only after verifying the fingerprint).
+4. **Config on the Mac**: edit `~/.rc/config.json` (`0600`), then `rc restart`
+   and `rc doctor`. Example:
+   ```json
+   {
+     "listen": "127.0.0.1:8787",
+     "public_url": "https://rc.example.com:8443",
+     "tls_listen": "127.0.0.1:8788",
+     "tls_cert": "/path/to/YOUR_FULLCHAIN.pem",
+     "tls_key": "/path/to/YOUR_PRIVKEY.pem",
+     "public_hosts": ["rc.example.com"],
+     "poll_interval": "350ms",
+     "max_lines": 2000,
+     "max_bytes": 262144,
+     "max_clients": 8,
+     "device_ttl_days": 90,
+     "max_connections": 64
+   }
+   ```
+   Every non-loopback `public_hosts` entry requires an `https` `public_url` with
+   local `tls_listen`/cert/key. Unknown config fields fail closed.
+5. Run `rc pair`; the link uses `https://rc.example.com:8443/pair#...`. Open it
+   on the iPhone over Wi-Fi or cellular.
+
+To keep the external `ssh` command alive across reboots, wrap it in your own
+user LaunchAgent (RunAtLoad/KeepAlive) or another supervisor; `rc install` only
+manages the rc daemon. `rc status` reports the daemon/shared sessions/devices, not
+the external `ssh` process; monitor your own LaunchAgent/SSH logs.
+
+**Deployment assumptions and limits**
+
+- You are responsible for relay, SSH service, DNS, firewall and certificate
+  renewal. The relay is trusted for availability; it is not trusted for plaintext
+  because TLS terminates on the Mac.
+- Alternatives: (A) Cloudflare Tunnel — recommended and external (Cloudflare is
+  trusted at the edge); (B) external OpenSSH reverse forwarding + TLS on Mac —
+  relay sees only TLS ciphertext, requires reachable SSH relay and your own
+  service supervision; (C) custom transparent TCP/TLS relay — rejected (more code
+  and TLS-termination/relay trust risk); (D) WireGuard — mature system VPN, not
+  built in. Web Crypto application-layer encryption on top of TLS was rejected as
+  redundant custom crypto.
+- Local HTTP (`127.0.0.1:8787`) is local-only; it accepts loopback Host names only
+  (`rc` refuses public Host values on the plain HTTP listener). Never forward it
+  through a tunnel or bind it to a LAN interface. Remote patterns target the
+  loopback HTTPS listener.
+
+## Security and trust model
+
+See [SECURITY.md](SECURITY.md) for the full threat model, credential lifecycle,
+transport assumptions, invariants, known limitations and security test matrix.
+Key points:
+
+- Authentication is required on every web/API route except the public pair/enroll
+  surface; authorization is re-checked against pinned tmux session identity
+  (tmux server PID + session ID + creation time + name) on every request/poll.
+- Remote access is optional and external: Cloudflare Tunnel (recommended, user
+  owned; Cloudflare terminates browser TLS at its edge and is trusted there) or
+  your own external OpenSSH reverse forward to rc's loopback HTTPS listener
+  terminating TLS on the Mac. `rc` runs no tunnel supervisor and creates/exposes
+  nothing automatically; it works fully without either.
+- Sessions are shared only explicitly via `rc run`, `rc attach`, or legacy
+  state; a recreated/renamed session is **not** silently granted access.
+- Input operations are serialized per session, re-authorized immediately before
+  execution, bounded in size/time and optionally deduplicated by
+  `X-RC-Request-Id`; potentially executed input is never replayed.
+- The daemon never attaches, resizes, kills or renames tmux sessions; daemon
+  crash/restart/shutdown does not terminate them. **Machine reboot** does not
+  preserve tmux sessions (tmux itself is not persistent); devices, config and
+  shares persist in `~/.rc` and the daemon restarts via launchd.
+- Session allowlisting is not an OS sandbox: an authorized interactive terminal
+  can execute arbitrary commands by design. Same-user processes are trusted.
+
+## Advanced configuration
+
+`~/.rc/config.json` keys (defaults): `listen` (`127.0.0.1:8787`), `public_url`
+(`http://127.0.0.1:8787`), `tls_listen`, `tls_cert`, `tls_key`, `public_hosts`,
+`poll_interval` (`350ms`, min 50ms), `max_lines` (`2000`, 1–10000), `max_bytes`
+(`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`90`,
+1–3650), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
+require `https` `public_url` with loopback TLS; the TLS private key must be a
+regular file owned by you with no group/world permissions. Unknown fields,
+overly open permissions or invalid values fail closed. The daemon and
+`rc install` never modify your global tmux configuration.
+
+Runtime hints: `rc daemon` runs in the foreground for debugging; `RC_DEBUG=1`
+prints redacted tmux commands; `rc status` shows daemon/shared/devices; `rc
+devices` / `rc revoke` manage devices. `rc install` is idempotent: it copies the binary to
+`~/.local/bin/rc`, writes `~/Library/LaunchAgents/dev.rc.daemon.plist`
+(`RunAtLoad`, `KeepAlive`, `Umask 077`, PATH including the discovered tmux
+directory), and bootstraps the agent. It refuses to install if tmux is missing
+and prints remediation. It does not use sudo or modify system-wide files.
+
+## Troubleshooting
+
+Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
+
+- **`tmux not found`** — install tmux (`brew install tmux`) and ensure it is in
+  PATH; `rc install` captures the directory containing tmux into the LaunchAgent
+  PATH. Daemon logs are in `~/.rc/daemon.log`.
+- **`rc run` cannot find a command** — `rc run` resolves an executable using your
+  current `PATH`; shell builtins/aliases are not executables. Use the actual
+  command name or wrap it in a script.
+- **Session exists and is not managed by rc** — choose `--name other` or use
+  `rc attach <session>`; rc never takes over unmanaged sessions.
+- **No shared sessions on phone** — use `rc list`; run `rc attach <session>` or
+  `rc run <agent>`; `rc off` clears shares by design.
+- **Phone cannot connect remotely** — verify `rc doctor` passes TLS checks,
+  your external tunnel (`cloudflared` or `ssh`) is running, the relay firewall
+  exposes only the chosen port, `cloudflared` targets `https://127.0.0.1:8788`
+  with a certificate covering `public_url` (or your SSH `-R` target does), and
+  the certificate is trusted by the iPhone. Check your tunnel service logs; `rc`
+  does not supervise external tunnels. Never disable certificate or host-key
+  verification.
+- **Locked out / lost devices** — `rc off` revokes all devices and clears shares
+  (tmux sessions remain); pair again with `rc pair`.
+- **External tunnel keeps reconnecting** — for Cloudflare inspect your
+  `cloudflared` LaunchAgent/service logs, credentials-file path, ingress
+  validation and `cloudflared tunnel info`; for SSH inspect your own `ssh`
+  process/service, key permissions (`0600`), `known_hosts` and remote port bind
+  permissions (`GatewayPorts`). `rc` does not manage these processes.
+- **After Mac reboot** — tmux sessions do not survive a reboot; launchd restarts
+  the daemon, devices/config/shares remain, inactive shares are shown as
+  `inactive` by `rc list`; start sessions again and re-attach as needed.
+
+## Uninstall
+
+```sh
+rc uninstall          # stops/removes LaunchAgent and ~/.local/bin/rc, keeps ~/.rc
+rc uninstall --purge  # also removes ~/.rc (devices, config, state, log)
+```
+
+Uninstall never terminates tmux sessions. Remove the relay config/certificate and
+DNS/firewall entries separately on the relay host.
+
+## Development
+
+```sh
+make help        # list targets
+make build       # go build -trimpath -o rc .
+make check       # gofmt check + go vet + go test + go test -race
+make test        # go test ./...
+make race        # go test -race ./...
+make coverage    # statement coverage summary
+make fuzz        # bounded fuzz targets (2s each)
+make run CMD="opencode"   # build + rc run
+```
+
+Tests use isolated disposable `TMUX_TMPDIR` servers under `/tmp` and never touch
+existing user sessions. The remote transport test starts a disposable loopback
+`sshd` with temporary host/client keys; it skips if OpenSSH server tools are not
+available. `govulncheck` is not installed by this repository; if you have it,
+run `govulncheck ./...` as an extra check.
+
+**Known limitations** (details in `STATE.md` / `SECURITY.md`): no WebAuthn/passkey
+initial implementation; remote requires your own external tunnel (Cloudflare
+Tunnel or external OpenSSH) plus DNS and a trusted TLS certificate, with no
+built-in tunnel supervisor; launchd install is macOS-only (Linux daemon/CLI works
+with manual running, systemd helper planned); snapshot-based terminal view (not a
+full emulator; alternate-screen scrollback may be unavailable); local HTTP
+loopback cookie is not `Secure` (loopback only; remote uses HTTPS); global rate
+limits can temporarily throttle legitimate users during abuse; same-user local
+processes are trusted; a hard crash can leave a transient `rc-*` tmux paste
+buffer or a `~/.rc/run/env-*` snapshot (mode `0600`, cleaned when older than an
+hour).

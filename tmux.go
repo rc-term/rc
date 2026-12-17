@@ -36,9 +36,10 @@ var (
 // Tmux is a thin, argv-only wrapper around the tmux binary. It never invokes a
 // shell and never changes session lifecycle or window dimensions.
 type Tmux struct {
-	Bin     string
-	Env     []string // nil inherits the process environment
-	Timeout time.Duration
+	Bin      string
+	Env      []string // nil inherits the process environment
+	Timeout  time.Duration
+	DebugLog func(string)
 }
 
 type SessionMeta struct {
@@ -48,15 +49,19 @@ type SessionMeta struct {
 	Width          int
 	Height         int
 	BracketedPaste bool
+	Created        int64
+	ServerPID      int
 }
 
 type RawSession struct {
-	ID       string
-	Name     string
-	Attached int
-	Windows  int
-	Width    int
-	Height   int
+	ID        string
+	Name      string
+	Attached  int
+	Windows   int
+	Created   int64
+	ServerPID int
+	Width     int
+	Height    int
 }
 
 type tmuxError struct {
@@ -169,6 +174,26 @@ func (w *tailBuffer) String() string {
 	return strings.ToValidUTF8(string(w.buf), "\uFFFD")
 }
 
+func redactDebugArgs(args []string) string {
+	out := append([]string(nil), args...)
+	for i := 0; i < len(out); i++ {
+		if out[i] == "-e" && i+1 < len(out) {
+			if k, _, ok := strings.Cut(out[i+1], "="); ok {
+				out[i+1] = k + "=***"
+			}
+		}
+		if out[i] == "__exec" {
+			if i+1 < len(out) {
+				out[i+1] = "<env-file>"
+			}
+			for j := i + 3; j < len(out); j++ {
+				out[j] = "***"
+			}
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 func (t *Tmux) newCmd(ctx context.Context, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, t.Bin, args...)
 	if t.Env != nil {
@@ -180,6 +205,9 @@ func (t *Tmux) newCmd(ctx context.Context, args []string) *exec.Cmd {
 
 // run executes one tmux command with bounded output and a timeout.
 func (t *Tmux) run(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	if t.DebugLog != nil {
+		t.DebugLog(redactDebugArgs(args))
+	}
 	ctx, cancel := context.WithTimeout(ctx, t.timeout())
 	defer cancel()
 	cmd := t.newCmd(ctx, args)
@@ -207,14 +235,14 @@ func (t *Tmux) SessionMeta(ctx context.Context, sessionID string) (SessionMeta, 
 	if !sessionIDRe.MatchString(sessionID) {
 		return SessionMeta{}, errInvalidID
 	}
-	format := "#{session_name}\t#{pane_id}\t#{pane_width}\t#{pane_height}\t#{bracket_paste_flag}"
+	format := "#{session_name}\t#{pane_id}\t#{pane_width}\t#{pane_height}\t#{bracket_paste_flag}\t#{session_created}\t#{pid}"
 	out, err := t.run(ctx, nil, "display-message", "-p", "-t", sessionID, format)
 	if err != nil {
 		return SessionMeta{}, err
 	}
 	line := strings.TrimSuffix(string(out), "\n")
 	parts := strings.Split(line, "\t")
-	if len(parts) != 5 || parts[0] == "" || !paneIDRe.MatchString(parts[1]) {
+	if len(parts) != 7 || parts[0] == "" || !paneIDRe.MatchString(parts[1]) {
 		// tmux display-message can exit 0 with empty fields for a missing target.
 		return SessionMeta{}, fmt.Errorf("%w: session metadata empty", errNotFound)
 	}
@@ -226,6 +254,14 @@ func (t *Tmux) SessionMeta(ctx context.Context, sessionID string) (SessionMeta, 
 	if err != nil || h < 1 {
 		return SessionMeta{}, errors.New("tmux: invalid pane height")
 	}
+	created, err := strconv.ParseInt(parts[5], 10, 64)
+	if err != nil || created <= 0 {
+		return SessionMeta{}, errors.New("tmux: invalid session creation time")
+	}
+	serverPID, err := strconv.Atoi(parts[6])
+	if err != nil || serverPID <= 0 {
+		return SessionMeta{}, errors.New("tmux: invalid server pid")
+	}
 	return SessionMeta{
 		SessionID:      sessionID,
 		Name:           parts[0],
@@ -233,11 +269,13 @@ func (t *Tmux) SessionMeta(ctx context.Context, sessionID string) (SessionMeta, 
 		Width:          w,
 		Height:         h,
 		BracketedPaste: parts[4] == "1",
+		Created:        created,
+		ServerPID:      serverPID,
 	}, nil
 }
 
 func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
-	out, err := t.run(ctx, nil, "list-sessions", "-F", "#{session_id}\t#{session_attached}\t#{session_windows}\t#{session_name}")
+	out, err := t.run(ctx, nil, "list-sessions", "-F", "#{session_id}\t#{session_attached}\t#{session_windows}\t#{session_created}\t#{pid}\t#{session_name}")
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return []RawSession{}, nil
@@ -250,17 +288,19 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 4)
-		if len(parts) != 4 || !sessionIDRe.MatchString(parts[0]) {
+		parts := strings.SplitN(line, "\t", 6)
+		if len(parts) != 6 || !sessionIDRe.MatchString(parts[0]) {
 			return nil, errors.New("tmux: malformed session list")
 		}
 		attached, err1 := strconv.Atoi(parts[1])
 		windows, err2 := strconv.Atoi(parts[2])
-		if err1 != nil || err2 != nil {
+		created, err3 := strconv.ParseInt(parts[3], 10, 64)
+		serverPID, err4 := strconv.Atoi(parts[4])
+		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || created <= 0 || serverPID <= 0 {
 			return nil, errors.New("tmux: malformed session list")
 		}
 		byID[parts[0]] = len(sessions)
-		sessions = append(sessions, RawSession{ID: parts[0], Name: parts[3], Attached: attached, Windows: windows})
+		sessions = append(sessions, RawSession{ID: parts[0], Name: parts[5], Attached: attached, Windows: windows, Created: created, ServerPID: serverPID})
 	}
 	if len(sessions) == 0 {
 		return []RawSession{}, nil
@@ -301,6 +341,111 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 		}
 	}
 	return sessions, nil
+}
+
+// ResolveSessionName finds an existing tmux session by exact name using
+// tmux-derived IDs; the name is never interpolated into a command argument.
+func (t *Tmux) ResolveSessionName(ctx context.Context, name string) (SessionMeta, error) {
+	if name == "" || hasControl(name) {
+		return SessionMeta{}, errNotFound
+	}
+	raw, err := t.ListSessions(ctx)
+	if err != nil {
+		return SessionMeta{}, err
+	}
+	for _, s := range raw {
+		if s.Name != name {
+			continue
+		}
+		meta, err := t.SessionMeta(ctx, s.ID)
+		if err != nil {
+			return SessionMeta{}, err
+		}
+		if meta.Name != name || meta.Created != s.Created {
+			return SessionMeta{}, errNotFound
+		}
+		return meta, nil
+	}
+	return SessionMeta{}, errNotFound
+}
+
+func (t *Tmux) ResolveSessionPID(ctx context.Context, pid int) (SessionMeta, error) {
+	if pid <= 1 {
+		return SessionMeta{}, errors.New("invalid pid")
+	}
+	out, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}\t#{pane_pid}")
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			return SessionMeta{}, errNotFound
+		}
+		return SessionMeta{}, err
+	}
+	paneSessions := make(map[int]string)
+	for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) != 2 || !sessionIDRe.MatchString(parts[0]) {
+			return SessionMeta{}, errors.New("tmux: malformed pane list")
+		}
+		panePID, err := strconv.Atoi(parts[1])
+		if err != nil || panePID <= 0 {
+			return SessionMeta{}, errors.New("tmux: malformed pane pid")
+		}
+		paneSessions[panePID] = parts[0]
+	}
+	cur := pid
+	seen := make(map[int]bool)
+	for depth := 0; depth < 128; depth++ {
+		if seen[cur] {
+			break
+		}
+		seen[cur] = true
+		if sid, ok := paneSessions[cur]; ok {
+			meta, err := t.SessionMeta(ctx, sid)
+			if err != nil {
+				return SessionMeta{}, err
+			}
+			return meta, nil
+		}
+		parent, err := processParentPID(ctx, cur)
+		if err != nil {
+			return SessionMeta{}, err
+		}
+		if parent <= 1 || parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return SessionMeta{}, errNotFound
+}
+
+func processParentPID(ctx context.Context, pid int) (int, error) {
+	psBin, err := exec.LookPath("ps")
+	if err != nil {
+		return 0, errors.New("ps not found in PATH")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, psBin, "-o", "ppid=", "-p", strconv.Itoa(pid))
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, fmt.Errorf("ps: %w", ctx.Err())
+		}
+		return 0, errors.New("process not found")
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 1 {
+		return 0, errors.New("ps: malformed output")
+	}
+	ppid, err := strconv.Atoi(fields[0])
+	if err != nil || ppid < 0 {
+		return 0, errors.New("ps: invalid ppid")
+	}
+	return ppid, nil
 }
 
 // Capture returns tmux-rendered plain text for paneID, bounded to maxLines of

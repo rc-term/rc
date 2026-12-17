@@ -1,0 +1,428 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type testCert struct {
+	certPath string
+	keyPath  string
+	pool     *x509.CertPool
+	leaf     *x509.Certificate
+}
+
+func makeTestCert(t *testing.T, dnsNames []string, ips []net.IP, notBefore, notAfter time.Time) testCert {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "rc test CA"},
+		NotBefore:             notBefore.Add(-time.Hour),
+		NotAfter:              notAfter.Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "rc server"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := shortTempDir(t)
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(certPath, append(certPEM, caPEM...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	return testCert{certPath: certPath, keyPath: keyPath, pool: pool, leaf: leaf}
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
+}
+
+func TestLoadTLSValidation(t *testing.T) {
+	now := time.Now()
+	good := makeTestCert(t, []string{"rc.test"}, []net.IP{net.ParseIP("127.0.0.1")}, now.Add(-time.Hour), now.Add(24*time.Hour))
+	base := DefaultConfig()
+	base.TLSListen = "127.0.0.1:8788"
+	base.TLSCert = good.certPath
+	base.TLSKey = good.keyPath
+	base.PublicURL = "https://rc.test"
+	base.PublicHosts = []string{"rc.test"}
+
+	tlsCfg, err := LoadTLS(base)
+	if err != nil {
+		t.Fatalf("LoadTLS valid: %v", err)
+	}
+	if tlsCfg.MinVersion != tls.VersionTLS13 || len(tlsCfg.Certificates) != 1 {
+		t.Fatalf("unexpected tls config: min=%x certs=%d", tlsCfg.MinVersion, len(tlsCfg.Certificates))
+	}
+	// Missing SAN for configured public host.
+	cfg := base
+	cfg.PublicURL = "https://other.test"
+	cfg.PublicHosts = []string{"other.test"}
+	if _, err := LoadTLS(cfg); err == nil {
+		t.Fatal("certificate missing configured host accepted")
+	}
+	// Expired certificate.
+	expired := makeTestCert(t, []string{"rc.test"}, nil, now.Add(-48*time.Hour), now.Add(-time.Hour))
+	cfg = base
+	cfg.TLSCert = expired.certPath
+	cfg.TLSKey = expired.keyPath
+	if _, err := LoadTLS(cfg); err == nil || !strings.Contains(err.Error(), "not valid") {
+		t.Fatalf("expired cert error = %v", err)
+	}
+	// Missing key/cert files.
+	cfg = base
+	cfg.TLSKey = filepath.Join(t.TempDir(), "missing.pem")
+	if _, err := LoadTLS(cfg); err == nil {
+		t.Fatal("missing key accepted")
+	}
+	// Mismatched key.
+	other := makeTestCert(t, []string{"rc.test"}, nil, now.Add(-time.Hour), now.Add(24*time.Hour))
+	cfg = base
+	cfg.TLSKey = other.keyPath
+	if _, err := LoadTLS(cfg); err == nil {
+		t.Fatal("mismatched key accepted")
+	}
+	// TLS private key permissions and symlink checks.
+	cfg = base
+	if err := os.Chmod(good.keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTLS(cfg); err == nil {
+		t.Fatal("group/world-readable TLS key accepted")
+	}
+	if err := os.Chmod(good.keyPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(filepath.Dir(good.keyPath), "key-link.pem")
+	if err := os.Symlink(good.keyPath, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TLSKey = link
+	if _, err := LoadTLS(cfg); err == nil {
+		t.Fatal("symlinked TLS key accepted")
+	}
+	cfg.TLSKey = good.keyPath
+	if _, err := LoadTLS(cfg); err != nil {
+		t.Fatalf("valid TLS key rejected: %v", err)
+	}
+}
+
+func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "tls", 80, 12, "/bin/cat")
+	dir := shortTempDir(t)
+	port := freeTCPPort(t)
+	now := time.Now()
+	cert := makeTestCert(t, []string{"rc.test"}, []net.IP{net.ParseIP("127.0.0.1")}, now.Add(-time.Hour), now.Add(24*time.Hour))
+	paths := Paths{
+		DataDir: dir,
+		Config:  filepath.Join(dir, "config.json"),
+		State:   filepath.Join(dir, "state.json"),
+		RunDir:  filepath.Join(dir, "run"),
+		Socket:  filepath.Join(dir, "rc.sock"),
+		Log:     filepath.Join(dir, "daemon.log"),
+	}
+	cfg := DefaultConfig()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", port)
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", port)
+	cfg.PublicHosts = []string{"rc.test"}
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PollInterval = "60ms"
+	cfg.MaxLines = 200
+	cfg.MaxBytes = 64 << 10
+	cfg.MaxClients = 4
+	cfg.MaxConnections = 16
+	d, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("newDaemon: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Stop(ctx)
+	}()
+	if d.TLSAddr() != fmt.Sprintf("127.0.0.1:%d", port) {
+		t.Fatalf("TLSAddr = %q", d.TLSAddr())
+	}
+
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatalf("admin client: %v", err)
+	}
+	var shareResp AdminShareResponse
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "tls"}, &shareResp); err != nil {
+		t.Fatalf("admin share: %v", err)
+	}
+	var pairResp AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pairResp); err != nil {
+		t.Fatalf("admin pair: %v", err)
+	}
+	prefix := fmt.Sprintf("https://rc.test:%d/pair#", port)
+	if !strings.HasPrefix(pairResp.URL, prefix) {
+		t.Fatalf("pair URL = %q want prefix %q", pairResp.URL, prefix)
+	}
+	code := strings.TrimPrefix(pairResp.URL, prefix)
+
+	baseURL := fmt.Sprintf("https://rc.test:%d", port)
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: cert.pool, MinVersion: tls.VersionTLS13},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		},
+	}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer transport.CloseIdleConnections()
+
+	// Certificate verification must not be disabled: default roots reject the test CA.
+	badTransport := &http.Transport{
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		},
+	}
+	badClient := &http.Client{Transport: badTransport, Timeout: 5 * time.Second}
+	if _, err := badClient.Get(baseURL + "/pair"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "certificate") {
+		t.Fatalf("untrusted certificate error = %v", err)
+	}
+	badTransport.CloseIdleConnections()
+	// Hostname mismatch also fails verification.
+	mismatchTransport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: cert.pool, MinVersion: tls.VersionTLS13, ServerName: "wrong.test"},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		},
+	}
+	if _, err := (&http.Client{Transport: mismatchTransport, Timeout: 5 * time.Second}).Get(baseURL + "/pair"); err == nil {
+		t.Fatal("hostname mismatch accepted")
+	}
+	mismatchTransport.CloseIdleConnections()
+	// TLS 1.2 must be rejected.
+	tls12Transport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: cert.pool, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		},
+	}
+	if _, err := (&http.Client{Transport: tls12Transport, Timeout: 5 * time.Second}).Get(baseURL + "/pair"); err == nil {
+		t.Fatal("TLS 1.2 connection accepted")
+	}
+	tls12Transport.CloseIdleConnections()
+
+	// Enrollment over HTTPS sets Secure, HttpOnly, SameSite=Strict cookie and HSTS.
+	enrollBody, _ := json.Marshal(map[string]string{"code": code, "name": "HTTPS Phone"})
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/enroll", strings.NewReader(string(enrollBody)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-RC-CSRF", "1")
+	req.Header.Set("Origin", baseURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HTTPS enroll: %v", err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("HTTPS enroll status=%d body=%s", resp.StatusCode, data)
+	}
+	if resp.Header.Get("Strict-Transport-Security") == "" {
+		t.Fatal("missing HSTS over TLS")
+	}
+	cookies := resp.Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("unexpected HTTPS cookie: %+v", cookies)
+	}
+	sessionCookie := cookies[0].Value
+	// HTTPS authenticated list works; plain HTTP Origin mismatches are rejected.
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(listBody), sid) {
+		t.Fatalf("HTTPS list status=%d body=%s", resp.StatusCode, listBody)
+	}
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+	req.Header.Set("Origin", "http://rc.test:"+fmt.Sprint(port))
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("http Origin over TLS status=%d want 403", resp.StatusCode)
+	}
+	// Host allowlist still applies over TLS.
+	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+	req.Host = "evil.test"
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("evil Host over TLS status=%d", resp.StatusCode)
+	}
+	// SSE over TLS works with the Secure cookie.
+	sseResp, err := func() (*http.Response, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/sessions/"+strings.ReplaceAll(sid, "$", "%24")+"/events", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+		return client.Do(req)
+	}()
+	if err != nil {
+		t.Fatalf("HTTPS SSE: %v", err)
+	}
+	if sseResp.StatusCode != 200 {
+		b, _ := io.ReadAll(sseResp.Body)
+		sseResp.Body.Close()
+		t.Fatalf("HTTPS SSE status=%d body=%s", sseResp.StatusCode, b)
+	}
+	sseResp.Body.Close()
+
+	// Stopping daemon preserves tmux session.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := d.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := e.tm.SessionMeta(context.Background(), sid); err != nil {
+		t.Fatalf("tmux session lost after daemon stop: %v", err)
+	}
+}
+
+func TestDaemonTLSRepeatedShutdown(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	dir := shortTempDir(t)
+	port := freeTCPPort(t)
+	cert := makeTestCert(t, []string{"rc.test"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	paths := Paths{
+		DataDir: dir, Config: filepath.Join(dir, "config.json"), State: filepath.Join(dir, "state.json"),
+		RunDir: filepath.Join(dir, "run"), Socket: filepath.Join(dir, "rc.sock"), Log: filepath.Join(dir, "daemon.log"),
+	}
+	cfg := DefaultConfig()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", port)
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", port)
+	cfg.PublicHosts = []string{"rc.test"}
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PollInterval = "60ms"
+	cfg.MaxLines = 100
+	cfg.MaxBytes = 32 << 10
+	cfg.MaxClients = 4
+	cfg.MaxConnections = 16
+	baseURL := fmt.Sprintf("https://rc.test:%d", port)
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: cert.pool, MinVersion: tls.VersionTLS13},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	for i := 0; i < 5; i++ {
+		d, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+		if err != nil {
+			t.Fatalf("iteration %d newDaemon: %v", i, err)
+		}
+		if err := d.Start(); err != nil {
+			t.Fatalf("iteration %d Start: %v", i, err)
+		}
+		resp, err := client.Get(baseURL + "/pair")
+		if err != nil {
+			_ = d.Stop(context.Background())
+			t.Fatalf("iteration %d GET: %v", i, err)
+		}
+		resp.Body.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		start := time.Now()
+		err = d.Stop(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d Stop: %v (elapsed %s)", i, err, time.Since(start))
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("iteration %d Stop took %s", i, elapsed)
+		}
+	}
+}

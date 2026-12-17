@@ -1,2 +1,4 @@
 /rc
 .DS_Store
+/coverage.out
+*.test

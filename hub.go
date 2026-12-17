@@ -51,7 +51,7 @@ type hub struct {
 	wake     chan struct{}
 	ctx      context.Context
 	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	done     chan struct{}
 	interval time.Duration
 	timeout  time.Duration
 	poll     func(context.Context, string) (Snapshot, error)
@@ -65,11 +65,11 @@ func newHub(interval, timeout time.Duration, poll func(context.Context, string) 
 		wake:     make(chan struct{}, 1),
 		ctx:      ctx,
 		cancel:   cancel,
+		done:     make(chan struct{}),
 		interval: interval,
 		timeout:  timeout,
 		poll:     poll,
 	}
-	h.wg.Add(1)
 	go h.run()
 	return h
 }
@@ -116,12 +116,23 @@ func (h *hub) unsubscribe(sessionID string, ch chan snapshotEvent) {
 }
 
 func (h *hub) close() {
+	_ = h.closeContext(context.Background())
+}
+
+// closeContext cancels polling and waits for the hub goroutine to exit, bounded
+// by ctx.
+func (h *hub) closeContext(ctx context.Context) error {
 	h.cancel()
-	h.wg.Wait()
+	select {
+	case <-h.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (h *hub) run() {
-	defer h.wg.Done()
+	defer close(h.done)
 	for {
 		h.mu.Lock()
 		hasSubs := len(h.subs) > 0

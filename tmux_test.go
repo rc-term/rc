@@ -63,34 +63,54 @@ func TestTrimTailLines(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
-	bin := "/bin/true"
-	tm := &Tmux{Bin: bin}
-	bad := []Config{
-		{Addr: "0.0.0.0:8787", Tmux: tm},
-		{Addr: ":8787", Tmux: tm},
-		{Addr: "localhost:8787", Tmux: tm},
-		{Addr: "127.0.0.1:99999", Tmux: tm},
-		{Addr: "127.0.0.1:8787"},
-		{Addr: "127.0.0.1:8787", Tmux: tm, Poll: 10 * time.Millisecond},
-		{Addr: "127.0.0.1:8787", Tmux: tm, Poll: 2 * time.Minute},
-		{Addr: "127.0.0.1:8787", Tmux: tm, MaxLines: -1},
-		{Addr: "127.0.0.1:8787", Tmux: tm, MaxLines: maxCaptureLines + 1},
-		{Addr: "127.0.0.1:8787", Tmux: tm, MaxBytes: 100},
-		{Addr: "127.0.0.1:8787", Tmux: tm, MaxBytes: maxCaptureBytes + 1},
-		{Addr: "127.0.0.1:8787", Tmux: tm, MaxClients: 100},
-		{Addr: "127.0.0.1:8787", Tmux: tm, Share: []string{""}},
-		{Addr: "127.0.0.1:8787", Tmux: tm, Share: []string{"bad\nname"}},
+	base := DefaultConfig()
+	bad := []func(*Config){
+		func(c *Config) { c.Listen = "0.0.0.0:8787" },
+		func(c *Config) { c.Listen = ":8787" },
+		func(c *Config) { c.Listen = "localhost:8787" },
+		func(c *Config) { c.Listen = "127.0.0.1:99999" },
+		func(c *Config) { c.PollInterval = "10ms" },
+		func(c *Config) { c.PollInterval = "2m" },
+		func(c *Config) { c.MaxLines = -1 },
+		func(c *Config) { c.MaxLines = maxCaptureLines + 1 },
+		func(c *Config) { c.MaxBytes = 100 },
+		func(c *Config) { c.MaxBytes = maxCaptureBytes + 1 },
+		func(c *Config) { c.MaxClients = 0 + 1; c.MaxConnections = 0 },
+		func(c *Config) { c.MaxClients = 100 },
+		func(c *Config) { c.PublicURL = "https://example.com" },
+		func(c *Config) { c.PublicURL = "http://example.com" },
+		func(c *Config) { c.PublicURL = "https://user@example.com" },
+		func(c *Config) { c.PublicURL = "ftp://127.0.0.1:8787" },
+		func(c *Config) { c.TLSListen = "127.0.0.1:8788" },
+		func(c *Config) { c.TLSCert = "/tmp/x"; c.TLSKey = "/tmp/y" },
+		func(c *Config) { c.PublicHosts = []string{"rc.example.com"} },
 	}
-	for i, cfg := range bad {
-		if s, err := NewServer(cfg); err == nil {
-			s.Close()
+	for i, mutate := range bad {
+		cfg := base
+		mutate(&cfg)
+		if err := ValidateConfig(cfg); err == nil {
 			t.Errorf("case %d: expected config error for %+v", i, cfg)
 		}
 	}
 	good := []string{"127.0.0.1:0", "127.0.0.1:8787", "[::1]:8787"}
 	for _, addr := range good {
-		if err := validateLoopbackAddr(addr); err != nil {
+		if err := validateLoopbackListen(addr, "listen"); err != nil {
 			t.Errorf("validateLoopbackAddr(%q): %v", addr, err)
+		}
+	}
+	cfg := base
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.PublicHosts = []string{"rc.example.com"}
+	cfg.TLSListen = "127.0.0.1:8788"
+	cfg.TLSCert = "/tmp/cert.pem"
+	cfg.TLSKey = "/tmp/key.pem"
+	if err := ValidateConfig(cfg); err != nil {
+		t.Errorf("valid TLS config rejected: %v", err)
+	}
+	hosts := AllowedHosts(cfg)
+	for _, h := range []string{"localhost", "127.0.0.1", "::1", "rc.example.com"} {
+		if _, ok := hosts[h]; !ok {
+			t.Errorf("allowed hosts missing %q", h)
 		}
 	}
 }
@@ -116,7 +136,7 @@ func TestTmuxListMetaCapture(t *testing.T) {
 	for _, s := range sessions {
 		if s.ID == sid {
 			found = true
-			if s.Name != "shared" || s.Width != 80 || s.Height != 12 || s.Windows != 1 || s.Attached != 0 {
+			if s.Name != "shared" || s.Width != 80 || s.Height != 12 || s.Windows != 1 || s.Attached != 0 || s.Created <= 0 {
 				t.Fatalf("unexpected session metadata: %+v", s)
 			}
 		}
@@ -129,7 +149,7 @@ func TestTmuxListMetaCapture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SessionMeta: %v", err)
 	}
-	if meta.Name != "shared" || meta.Width != 80 || meta.Height != 12 || !paneIDRe.MatchString(meta.PaneID) || meta.BracketedPaste {
+	if meta.Name != "shared" || meta.Width != 80 || meta.Height != 12 || !paneIDRe.MatchString(meta.PaneID) || meta.BracketedPaste || meta.Created <= 0 {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
 	text, truncated, err := e.tm.Capture(ctx, meta.PaneID, 100, 4096)
@@ -323,5 +343,26 @@ func TestTmuxPasteKeysAndInjection(t *testing.T) {
 	}
 	if out, _ := e.raw("list-buffers", "-F", "#{buffer_name}"); strings.Contains(out, "rc-") {
 		t.Fatalf("failed paste left buffer behind: %q", out)
+	}
+}
+
+func TestRedactDebugArgs(t *testing.T) {
+	got := redactDebugArgs([]string{"new-session", "-d", "-e", "API_KEY=secret", "-s", "s", "/bin/rc", "__exec", "/tmp/env-file", "/bin/tool", "--token", "supersecret"})
+	if strings.Contains(got, "secret") || strings.Contains(got, "supersecret") {
+		t.Fatalf("debug args leaked values: %s", got)
+	}
+	if !strings.Contains(got, "API_KEY=***") || !strings.Contains(got, "<env-file>") || !strings.Contains(got, "***") {
+		t.Fatalf("debug redaction missing markers: %s", got)
+	}
+	e := newTmuxTestEnv(t)
+	var logged []string
+	e.tm.DebugLog = func(s string) { logged = append(logged, s) }
+	_ = e.startSession(t, "dbg", 80, 12, "/bin/cat")
+	sid := e.sessionID(t, "dbg")
+	if _, err := e.tm.SessionMeta(context.Background(), sid); err != nil {
+		t.Fatal(err)
+	}
+	if len(logged) == 0 || !strings.Contains(strings.Join(logged, "\n"), "display-message") {
+		t.Fatalf("debug log empty: %v", logged)
 	}
 }

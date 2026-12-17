@@ -1,0 +1,402 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+type daemonDeps struct {
+	tmux   *Tmux
+	logger *log.Logger
+}
+
+type Daemon struct {
+	paths  Paths
+	cfg    Config
+	tmux   *Tmux
+	store  *Store
+	web    *WebServer
+	tlsCfg *tls.Config
+	logger *log.Logger
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu         sync.Mutex
+	startedAt  time.Time
+	adminSrv   *http.Server
+	httpSrv    *http.Server
+	tlsSrv     *http.Server
+	adminLn    net.Listener
+	httpLn     net.Listener
+	tlsLn      net.Listener
+	httpAddr   string
+	tlsAddr    string
+	stopOnce   sync.Once
+	stopErr    error
+	fatalCh    chan error
+	started    bool
+	ownsSocket bool
+	lock       *daemonLock
+}
+
+func NewDaemon(paths Paths, cfg Config) (*Daemon, error) {
+	return newDaemon(paths, cfg, nil)
+}
+
+func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
+	if err := ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	if err := ensurePrivateDir(paths.DataDir); err != nil {
+		return nil, err
+	}
+	logger := log.New(os.Stderr, "rc: ", log.LstdFlags)
+	var tm *Tmux
+	if deps != nil {
+		if deps.logger != nil {
+			logger = deps.logger
+		}
+		tm = deps.tmux
+	}
+	if tm == nil {
+		bin, err := exec.LookPath("tmux")
+		if err != nil {
+			return nil, errors.New("tmux not found in PATH; install tmux (e.g. brew install tmux) and retry")
+		}
+		tm = &Tmux{Bin: bin, Timeout: defaultTmuxTimeout}
+	}
+	if tm.Timeout <= 0 {
+		tm.Timeout = defaultTmuxTimeout
+	}
+	if tm.DebugLog == nil && os.Getenv("RC_DEBUG") == "1" {
+		tm.DebugLog = func(cmd string) { logger.Printf("tmux: %s", cmd) }
+	}
+	deviceTTL := time.Duration(cfg.DeviceTTLDays) * 24 * time.Hour
+	store, err := NewStore(paths.State, deviceTTL)
+	if err != nil {
+		return nil, err
+	}
+	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: tm, Store: store, Logger: logger})
+	if err != nil {
+		return nil, err
+	}
+	var tlsCfg *tls.Config
+	if cfg.TLSListen != "" {
+		tlsCfg, err = LoadTLS(cfg)
+		if err != nil {
+			web.Close()
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Daemon{
+		paths:   paths,
+		cfg:     cfg,
+		tmux:    tm,
+		store:   store,
+		web:     web,
+		tlsCfg:  tlsCfg,
+		logger:  logger,
+		ctx:     ctx,
+		cancel:  cancel,
+		fatalCh: make(chan error, 4),
+	}, nil
+}
+
+func (d *Daemon) Fatal() <-chan error { return d.fatalCh }
+
+func (d *Daemon) HTTPAddr() string { return d.httpAddr }
+func (d *Daemon) TLSAddr() string  { return d.tlsAddr }
+func (d *Daemon) Socket() string   { return d.paths.Socket }
+
+func prepareSocket(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("existing path %s is not a socket", path)
+	}
+	if conn, err := net.DialTimeout("unix", path, 250*time.Millisecond); err == nil {
+		conn.Close()
+		return errors.New("daemon already running for this data directory")
+	}
+	return os.Remove(path)
+}
+
+func verifyLoopbackListener(ln net.Listener) error {
+	tcp, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || !tcp.IP.IsLoopback() {
+		return fmt.Errorf("refusing non-loopback listener %s", ln.Addr())
+	}
+	return nil
+}
+
+func (d *Daemon) Start() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.started {
+		return errors.New("daemon already started")
+	}
+	if err := ensurePrivateDir(d.paths.DataDir); err != nil {
+		return err
+	}
+	lock, err := acquireDaemonLock(d.paths.DataDir)
+	if err != nil {
+		return err
+	}
+	d.lock = lock
+	if err := prepareSocket(d.paths.Socket); err != nil {
+		d.lock.Close()
+		d.lock = nil
+		return err
+	}
+	cleanup := func() {
+		if d.lock != nil {
+			d.lock.Close()
+			d.lock = nil
+		}
+		if d.adminLn != nil {
+			_ = d.adminLn.Close()
+			if d.ownsSocket {
+				_ = os.Remove(d.paths.Socket)
+				d.ownsSocket = false
+			}
+			d.adminLn = nil
+		}
+		if d.httpLn != nil {
+			_ = d.httpLn.Close()
+			d.httpLn = nil
+		}
+		if d.tlsLn != nil {
+			_ = d.tlsLn.Close()
+			d.tlsLn = nil
+		}
+	}
+
+	adminLn, err := net.Listen("unix", d.paths.Socket)
+	if err != nil {
+		return fmt.Errorf("listen unix socket: %w", err)
+	}
+	d.adminLn = adminLn
+	d.ownsSocket = true
+	if err := os.Chmod(d.paths.Socket, 0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod socket: %w", err)
+	}
+	adminLimited := newLimitListener(adminLn, make(chan struct{}, 8))
+	d.adminSrv = &http.Server{
+		Handler:           d.adminHandler(),
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		ErrorLog:          d.logger,
+		BaseContext:       func(net.Listener) context.Context { return d.ctx },
+	}
+
+	tcpLn, err := net.Listen("tcp", d.cfg.Listen)
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("listen %s: %w", d.cfg.Listen, err)
+	}
+	if err := verifyLoopbackListener(tcpLn); err != nil {
+		tcpLn.Close()
+		cleanup()
+		return err
+	}
+	d.httpLn = tcpLn
+	d.httpAddr = tcpLn.Addr().String()
+	sharedSem := make(chan struct{}, d.cfg.MaxConnections)
+	httpSrv := &http.Server{
+		Handler:           d.web,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          d.logger,
+		BaseContext:       func(net.Listener) context.Context { return d.ctx },
+	}
+	d.httpSrv = httpSrv
+
+	var tlsSrv *http.Server
+	if d.cfg.TLSListen != "" {
+		tlsRawLn, err := net.Listen("tcp", d.cfg.TLSListen)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("listen TLS %s: %w", d.cfg.TLSListen, err)
+		}
+		if err := verifyLoopbackListener(tlsRawLn); err != nil {
+			tlsRawLn.Close()
+			cleanup()
+			return err
+		}
+		d.tlsLn = tlsRawLn
+		d.tlsAddr = tlsRawLn.Addr().String()
+		cfg := d.tlsCfg.Clone()
+		cfg.NextProtos = []string{"http/1.1"}
+		tlsSrv = &http.Server{
+			Handler:           d.web,
+			TLSConfig:         cfg,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+			ErrorLog:          d.logger,
+			BaseContext:       func(net.Listener) context.Context { return d.ctx },
+		}
+		d.tlsSrv = tlsSrv
+	}
+
+	d.startedAt = time.Now()
+	d.started = true
+
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		err := d.adminSrv.Serve(adminLimited)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			d.reportFatal(fmt.Errorf("admin server: %w", err))
+		}
+	}()
+
+	httpLimited := newLimitListener(d.httpLn, sharedSem)
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		err := httpSrv.Serve(httpLimited)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			d.reportFatal(fmt.Errorf("http server: %w", err))
+		}
+	}()
+
+	if tlsSrv != nil {
+		tlsLimited := newLimitListener(d.tlsLn, sharedSem)
+		tlsListener := tls.NewListener(tlsLimited, tlsSrv.TLSConfig)
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			err := tlsSrv.Serve(tlsListener)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				d.reportFatal(fmt.Errorf("https server: %w", err))
+			}
+		}()
+	}
+
+	return nil
+}
+
+func (d *Daemon) reportFatal(err error) {
+	select {
+	case d.fatalCh <- err:
+	default:
+	}
+}
+
+// shutdownHTTPServer attempts a short graceful drain, then force-closes the
+// server so daemon shutdown is always bounded. Daemon stop never needs to keep
+// HTTP clients connected; tmux sessions are unaffected either way.
+func shutdownHTTPServer(s *http.Server, ctx context.Context) {
+	s.SetKeepAlivesEnabled(false)
+	if err := ctx.Err(); err != nil {
+		_ = s.Close()
+		return
+	}
+	grace := 750 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = s.Close()
+			return
+		}
+		if half := remaining / 2; half < grace {
+			grace = half
+		}
+	}
+	gctx, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
+	if err := s.Shutdown(gctx); err != nil {
+		_ = s.Close()
+	}
+}
+
+func (d *Daemon) Stop(ctx context.Context) error {
+	d.stopOnce.Do(func() {
+		d.cancel()
+		servers := []*http.Server{}
+		d.mu.Lock()
+		if d.adminSrv != nil {
+			servers = append(servers, d.adminSrv)
+		}
+		if d.httpSrv != nil {
+			servers = append(servers, d.httpSrv)
+		}
+		if d.tlsSrv != nil {
+			servers = append(servers, d.tlsSrv)
+		}
+		socket := d.paths.Socket
+		d.mu.Unlock()
+
+		errCh := make(chan error, len(servers)+4)
+		var shutdownWG sync.WaitGroup
+		for _, srv := range servers {
+			shutdownWG.Add(1)
+			go func(s *http.Server) {
+				defer shutdownWG.Done()
+				shutdownHTTPServer(s, ctx)
+			}(srv)
+		}
+
+		// Close the web layer/hub in parallel; it is bounded by ctx.
+		if err := d.web.CloseContext(ctx); err != nil {
+			errCh <- err
+		}
+		shutdownWG.Wait()
+
+		serveDone := make(chan struct{})
+		go func() {
+			d.wg.Wait()
+			close(serveDone)
+		}()
+		select {
+		case <-serveDone:
+		case <-ctx.Done():
+			errCh <- ctx.Err()
+		}
+
+		d.mu.Lock()
+		if d.ownsSocket {
+			_ = os.Remove(socket)
+			d.ownsSocket = false
+		}
+		if d.lock != nil {
+			d.lock.Close()
+			d.lock = nil
+		}
+		d.mu.Unlock()
+		if err := d.store.Flush(); err != nil {
+			errCh <- err
+		}
+		close(errCh)
+		for err := range errCh {
+			if err != nil && d.stopErr == nil {
+				d.stopErr = err
+			}
+		}
+	})
+	return d.stopErr
+}

@@ -1,0 +1,412 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+type AdminStatus struct {
+	Version        string    `json:"version"`
+	PID            int       `json:"pid"`
+	StartedAt      time.Time `json:"started_at"`
+	Listen         string    `json:"listen"`
+	TLSListen      string    `json:"tls_listen,omitempty"`
+	PublicURL      string    `json:"public_url"`
+	SharedSessions int       `json:"shared_sessions"`
+	Devices        int       `json:"devices"`
+}
+
+type AdminSession struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Created   int64  `json:"created"`
+	ServerPID int    `json:"tmux_server_pid"`
+	Active    bool   `json:"active"`
+	Attached  int    `json:"attached"`
+	Windows   int    `json:"windows"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+}
+
+type AdminPairResponse struct {
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type AdminShareResponse struct {
+	Share  Share `json:"share"`
+	Added  bool  `json:"added"`
+	Active bool  `json:"active"`
+}
+
+type AdminRevokeResponse struct {
+	Device DeviceView `json:"device"`
+}
+
+type AdminOffResponse struct {
+	Devices int `json:"devices"`
+	Shares  int `json:"shares"`
+}
+
+func (d *Daemon) status() AdminStatus {
+	d.mu.Lock()
+	started := d.startedAt
+	d.mu.Unlock()
+	devices := len(d.store.ListDevices())
+	shares := len(d.store.ListShares())
+	return AdminStatus{
+		Version:        Version,
+		PID:            os.Getpid(),
+		StartedAt:      started,
+		Listen:         d.cfg.Listen,
+		TLSListen:      d.cfg.TLSListen,
+		PublicURL:      d.cfg.PublicURL,
+		SharedSessions: shares,
+		Devices:        devices,
+	}
+}
+
+func (d *Daemon) adminSessions(ctx context.Context) ([]AdminSession, error) {
+	shares := d.store.ListShares()
+	raw, err := d.tmux.ListSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]RawSession, len(raw))
+	for _, rs := range raw {
+		byID[rs.ID] = rs
+	}
+	out := make([]AdminSession, 0, len(shares))
+	for _, sh := range shares {
+		row := AdminSession{ID: sh.SessionID, Name: sh.Name, Created: sh.Created, ServerPID: sh.ServerPID}
+		if rs, ok := byID[sh.SessionID]; ok && rs.Name == sh.Name && rs.Created == sh.Created && rs.ServerPID == sh.ServerPID {
+			row.Active = true
+			row.Attached = rs.Attached
+			row.Windows = rs.Windows
+			row.Width = rs.Width
+			row.Height = rs.Height
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, exact *SessionMeta) (AdminShareResponse, error) {
+	modes := 0
+	if sessionName != "" {
+		modes++
+	}
+	if pid != 0 {
+		modes++
+	}
+	if exact != nil {
+		modes++
+	}
+	if modes != 1 {
+		return AdminShareResponse{}, &adminError{http.StatusBadRequest, "provide exactly one of session, pid, or exact identity"}
+	}
+	var meta SessionMeta
+	var err error
+	switch {
+	case sessionName != "":
+		meta, err = d.tmux.ResolveSessionName(ctx, sessionName)
+	case pid != 0:
+		meta, err = d.tmux.ResolveSessionPID(ctx, pid)
+	default:
+		if !sessionIDRe.MatchString(exact.SessionID) || exact.Name == "" || exact.Created <= 0 || exact.ServerPID <= 0 {
+			return AdminShareResponse{}, &adminError{http.StatusBadRequest, "incomplete exact session identity"}
+		}
+		meta, err = d.tmux.SessionMeta(ctx, exact.SessionID)
+		if err == nil && (meta.Name != exact.Name || meta.Created != exact.Created || meta.ServerPID != exact.ServerPID) {
+			return AdminShareResponse{}, &adminError{http.StatusConflict, "session identity changed; refusing to share"}
+		}
+	}
+	if err != nil {
+		return AdminShareResponse{}, err
+	}
+	share, added, err := d.store.AddShare(meta)
+	if err != nil {
+		return AdminShareResponse{}, err
+	}
+	return AdminShareResponse{Share: share, Added: added, Active: true}, nil
+}
+
+type adminError struct {
+	status int
+	msg    string
+}
+
+func (e *adminError) Error() string { return e.msg }
+
+func writeAdminError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	msg := "internal error"
+	var ae *adminError
+	switch {
+	case errors.As(err, &ae):
+		status, msg = ae.status, ae.msg
+	case errors.Is(err, errNotFound):
+		status, msg = http.StatusNotFound, "session not found"
+	case errors.Is(err, errShareNotFound):
+		status, msg = http.StatusNotFound, "shared session not found"
+	case errors.Is(err, errDeviceNotFound):
+		status, msg = http.StatusNotFound, "device not found"
+	case errors.Is(err, errAmbiguousDevice):
+		status, msg = http.StatusConflict, "device id is ambiguous; use a longer prefix"
+	case errors.Is(err, context.DeadlineExceeded):
+		status, msg = http.StatusGatewayTimeout, "tmux timeout"
+	}
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func decodeAdminBody(r *http.Request, dst any) error {
+	data, err := io.ReadAll(io.LimitReader(r.Body, 16<<10+1))
+	if err != nil {
+		return &adminError{http.StatusBadRequest, "invalid body"}
+	}
+	if len(data) > 16<<10 {
+		return &adminError{http.StatusRequestEntityTooLarge, "request body too large"}
+	}
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return &adminError{http.StatusBadRequest, "invalid json"}
+	}
+	var extra struct{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		return &adminError{http.StatusBadRequest, "invalid json"}
+	}
+	return nil
+}
+
+func (d *Daemon) adminHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/admin/status":
+			if r.Method != http.MethodGet {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			writeJSON(w, http.StatusOK, d.status())
+		case "/admin/sessions":
+			if r.Method != http.MethodGet {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			sessions, err := d.adminSessions(ctx)
+			if err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+		case "/admin/share":
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct {
+				Session   string `json:"session"`
+				PID       int    `json:"pid"`
+				SessionID string `json:"session_id"`
+				Name      string `json:"name"`
+				Created   int64  `json:"created"`
+				ServerPID int    `json:"server_pid"`
+			}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			var exact *SessionMeta
+			if req.SessionID != "" || req.Name != "" || req.Created != 0 || req.ServerPID != 0 {
+				exact = &SessionMeta{SessionID: req.SessionID, Name: req.Name, Created: req.Created, ServerPID: req.ServerPID}
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			resp, err := d.adminShare(ctx, req.Session, req.PID, exact)
+			if err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			d.logger.Printf("session shared: %s %s", resp.Share.SessionID, resp.Share.Name)
+			writeJSON(w, http.StatusOK, resp)
+		case "/admin/unshare":
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct {
+				Session string `json:"session"`
+			}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			if req.Session == "" {
+				writeAdminError(w, &adminError{http.StatusBadRequest, "session required"})
+				return
+			}
+			n, err := d.store.RemoveShare(req.Session)
+			if err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			d.logger.Printf("session unshared: %s", req.Session)
+			writeJSON(w, http.StatusOK, map[string]int{"removed": n})
+		case "/admin/off":
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct{}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			devices, shares, err := d.web.Off()
+			if err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			d.logger.Printf("remote access off: revoked %d devices, cleared %d shares", devices, shares)
+			writeJSON(w, http.StatusOK, AdminOffResponse{Devices: devices, Shares: shares})
+		case "/admin/pair":
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct{}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			token, exp, err := d.store.CreateEnrollment()
+			if err != nil {
+				writeAdminError(w, &adminError{http.StatusConflict, err.Error()})
+				return
+			}
+			base := strings.TrimRight(d.cfg.PublicURL, "/")
+			writeJSON(w, http.StatusOK, AdminPairResponse{URL: base + "/pair#" + token, ExpiresAt: exp})
+		case "/admin/devices":
+			if r.Method != http.MethodGet {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"devices": d.store.ListDevices()})
+		case "/admin/revoke":
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct {
+				Device string `json:"device"`
+			}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			if req.Device == "" {
+				writeAdminError(w, &adminError{http.StatusBadRequest, "device required"})
+				return
+			}
+			view, err := d.web.RevokeDevice(req.Device)
+			if err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			d.logger.Printf("device revoked: %s", view.ID)
+			writeJSON(w, http.StatusOK, AdminRevokeResponse{Device: view})
+		default:
+			writeAdminError(w, &adminError{http.StatusNotFound, "not found"})
+		}
+	})
+}
+
+type adminClient struct {
+	socket string
+	client *http.Client
+}
+
+func newAdminClient(paths Paths) (*adminClient, error) {
+	info, err := os.Lstat(paths.Socket)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("daemon is not running (socket not found)")
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return nil, errors.New("socket path is not a Unix socket")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("unsafe socket permissions %o; require 0600", info.Mode().Perm())
+	}
+	if uid, ok := fileOwnerUID(info); ok && int(uid) != os.Getuid() {
+		return nil, errors.New("socket is not owned by the current user")
+	}
+	socket := paths.Socket
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 2 * time.Second}
+			return d.DialContext(ctx, "unix", socket)
+		},
+	}
+	c := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	return &adminClient{socket: socket, client: c}, nil
+}
+
+func (c *adminClient) do(method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, "http://rc.local"+path, body)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var msg struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &msg)
+		if msg.Error == "" {
+			msg.Error = fmt.Sprintf("daemon returned HTTP %d", resp.StatusCode)
+		}
+		return errors.New(msg.Error)
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode daemon response: %w", err)
+		}
+	}
+	return nil
+}

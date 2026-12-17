@@ -8,8 +8,10 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,6 +23,26 @@ type tmuxTestEnv struct {
 	dir string
 	env []string
 	tm  *Tmux
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) >= 2 && os.Args[1] == "__exec" {
+		os.Exit(cmdExecHelper(os.Args[2:], os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "rc-t-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func filterEnv(env []string, drop ...string) []string {
@@ -149,31 +171,148 @@ func waitCapture(t *testing.T, e *tmuxTestEnv, target, substring string) {
 	}, "capture containing "+substring)
 }
 
-func newTestServer(t *testing.T, e *tmuxTestEnv, shares []string, mod func(*Config)) (*Server, *httptest.Server) {
+type webFixture struct {
+	web     *WebServer
+	ts      *httptest.Server
+	store   *Store
+	tm      *Tmux
+	dir     string
+	paths   Paths
+	device  Device
+	token   string
+	client  *http.Client
+	baseURL string
+}
+
+func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*Config)) *webFixture {
 	t.Helper()
-	cfg := Config{
-		Addr:       "127.0.0.1:0",
-		Share:      shares,
-		Poll:       80 * time.Millisecond,
-		MaxLines:   200,
-		MaxBytes:   64 << 10,
-		MaxClients: 8,
-		Tmux:       e.tm,
-		Logger:     log.New(io.Discard, "", 0),
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod temp dir: %v", err)
 	}
+	paths := Paths{
+		DataDir: dir,
+		Config:  filepath.Join(dir, "config.json"),
+		State:   filepath.Join(dir, "state.json"),
+		RunDir:  filepath.Join(dir, "run"),
+		Socket:  filepath.Join(dir, "rc.sock"),
+		Log:     filepath.Join(dir, "daemon.log"),
+	}
+	cfg := DefaultConfig()
+	cfg.PollInterval = "60ms"
+	cfg.MaxLines = 200
+	cfg.MaxBytes = 64 << 10
+	cfg.MaxClients = 8
 	if mod != nil {
 		mod(&cfg)
 	}
-	app, err := NewServer(cfg)
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("test config invalid: %v", err)
 	}
-	ts := httptest.NewServer(app)
+	store, err := NewStore(paths.State, time.Duration(cfg.DeviceTTLDays)*24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	for _, name := range shareNames {
+		meta, err := e.tm.ResolveSessionName(context.Background(), name)
+		if err != nil {
+			t.Fatalf("resolve share %q: %v", name, err)
+		}
+		if _, _, err := store.AddShare(meta); err != nil {
+			t.Fatalf("add share %q: %v", name, err)
+		}
+	}
+	code, _, err := store.CreateEnrollment()
+	if err != nil {
+		t.Fatalf("CreateEnrollment: %v", err)
+	}
+	device, rawToken, err := store.ConsumeEnrollment(code, "Test Device")
+	if err != nil {
+		t.Fatalf("ConsumeEnrollment: %v", err)
+	}
+	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: e.tm, Store: store, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("NewWebServer: %v", err)
+	}
+	ts := httptest.NewServer(web)
+	f := &webFixture{
+		web: web, ts: ts, store: store, tm: e.tm, dir: dir, paths: paths,
+		device: device, token: rawToken, client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, baseURL: ts.URL,
+	}
 	t.Cleanup(func() {
-		app.Close()
+		web.Close()
 		ts.Close()
 	})
-	return app, ts
+	return f
+}
+
+func (f *webFixture) url(path string) string { return f.baseURL + path }
+
+func (f *webFixture) addCommonHeaders(req *http.Request) {
+	if f.token != "" {
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: f.token})
+	}
+}
+
+func (f *webFixture) get(path string, extra map[string]string) (int, http.Header, []byte) {
+	return f.request(http.MethodGet, path, "", nil, extra)
+}
+
+func (f *webFixture) post(path, body string, extra map[string]string) (int, http.Header, []byte) {
+	headers := map[string]string{
+		"Content-Type": "application/json",
+		"X-RC-CSRF":    "1",
+		"Origin":       f.baseURL,
+	}
+	for k, v := range extra {
+		headers[k] = v
+	}
+	return f.request(http.MethodPost, path, body, nil, headers)
+}
+
+// request sends a request with auth cookie injection unless rawCookie is true.
+// If extra contains "Cookie", it replaces the fixture cookie.
+func (f *webFixture) request(method, path, body string, rawHeaders http.Header, extra map[string]string) (int, http.Header, []byte) {
+	var rdr io.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, f.url(path), rdr)
+	if err != nil {
+		panic(err)
+	}
+	if extra != nil && extra["Cookie"] != "" {
+		req.Header.Set("Cookie", extra["Cookie"])
+	} else if extra == nil || extra["NoCookie"] != "1" {
+		f.addCommonHeaders(req)
+	}
+	for k, v := range extra {
+		if k == "NoCookie" || k == "Cookie" {
+			continue
+		}
+		if k == "Host" {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return 0, nil, []byte(err.Error())
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, data
+}
+
+func (f *webFixture) sessionURL(id, action string) string {
+	return f.baseURL + "/api/sessions/" + url.PathEscape(id) + "/" + action
+}
+
+func newTestServer(t *testing.T, e *tmuxTestEnv, shares []string, mod func(*Config)) (*WebServer, *httptest.Server) {
+	t.Helper()
+	f := newWebFixture(t, e, shares, mod)
+	return f.web, f.ts
 }
 
 func httpRequest(t *testing.T, client *http.Client, method, url, body string, headers map[string]string) (int, http.Header, []byte) {
@@ -240,11 +379,19 @@ func (s *sseStream) close() {
 
 func openSSE(t *testing.T, url string) *sseStream {
 	t.Helper()
+	return openSSEHeaders(t, url, nil)
+}
+
+func openSSEHeaders(t *testing.T, url string, headers map[string]string) *sseStream {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		cancel()
 		t.Fatalf("new sse request: %v", err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	client := &http.Client{}
 	resp, err := client.Do(req)

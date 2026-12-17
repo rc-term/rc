@@ -1,0 +1,412 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	s, err := NewStore(statePath, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	code, exp, err := s.CreateEnrollment()
+	if err != nil || len(code) < 40 || time.Until(exp) > enrollmentTTL+time.Second {
+		t.Fatalf("CreateEnrollment code=%q exp=%v err=%v", code, exp, err)
+	}
+	device, raw, err := s.ConsumeEnrollment(code, "  My iPhone  ")
+	if err != nil {
+		t.Fatalf("ConsumeEnrollment: %v", err)
+	}
+	if device.Name != "My iPhone" || raw == "" || len(raw) < 40 || device.TokenHash == raw || device.TokenHash != hashToken(raw) {
+		t.Fatalf("unexpected device: %+v rawLen=%d", device, len(raw))
+	}
+	info, err := os.Stat(statePath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("state mode = %v err=%v", info.Mode().Perm(), err)
+	}
+	data, _ := os.ReadFile(statePath)
+	if strings.Contains(string(data), raw) || strings.Contains(string(data), code) {
+		t.Fatal("raw token or enrollment code persisted in state")
+	}
+	// Enrollment replay fails.
+	if _, _, err := s.ConsumeEnrollment(code, "Replay"); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("replay error = %v", err)
+	}
+	// Device persists across store reload.
+	s2, err := NewStore(statePath, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	auth, err := s2.Authenticate(raw)
+	if err != nil || auth.ID != device.ID {
+		t.Fatalf("authenticate after reload: %+v err=%v", auth, err)
+	}
+	if _, err := s2.Authenticate(raw + "x"); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("bad token error = %v", err)
+	}
+	if _, err := s2.Authenticate(""); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("empty token error = %v", err)
+	}
+
+	// Enrollment expiry.
+	oldNow := s2.now
+	base := oldNow()
+	var code2 string
+	s2.now = func() time.Time { return base }
+	code2, _, err = s2.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.now = func() time.Time { return base.Add(enrollmentTTL + time.Second) }
+	if _, _, err := s2.ConsumeEnrollment(code2, "Late"); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("expired enrollment error = %v", err)
+	}
+	// Expired device is listed as expired and rejected by Authenticate.
+	s2.now = func() time.Time { return base.Add(31 * 24 * time.Hour) }
+	if _, err := s2.Authenticate(raw); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("expired device auth error = %v", err)
+	}
+	views := s2.ListDevices()
+	if len(views) != 1 || !views[0].Expired {
+		t.Fatalf("expired view: %+v", views)
+	}
+	// Revoke prefix (ambiguous/not found/unique).
+	s2.now = oldNow
+	code3, _, _ := s2.CreateEnrollment()
+	d2, raw2, err := s2.ConsumeEnrollment(code3, "Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Revoke("dev-"); !errors.Is(err, errAmbiguousDevice) {
+		t.Fatalf("ambiguous revoke error = %v", err)
+	}
+	if _, err := s2.Revoke("nope"); !errors.Is(err, errDeviceNotFound) {
+		t.Fatalf("missing revoke error = %v", err)
+	}
+	if _, err := s2.Revoke(device.ID[:12]); err != nil {
+		t.Fatalf("prefix revoke: %v", err)
+	}
+	if _, err := s2.Authenticate(raw); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("revoked device still authenticates")
+	}
+	if _, err := s2.RevokeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Authenticate(raw2); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("revokeAll left device: %s", d2.ID)
+	}
+}
+
+func TestStoreEnrollmentLimitsAndNames(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700)
+	s, err := NewStore(filepath.Join(dir, "state.json"), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxPendingEnroll; i++ {
+		if _, _, err := s.CreateEnrollment(); err != nil {
+			t.Fatalf("enrollment %d: %v", i, err)
+		}
+	}
+	if _, _, err := s.CreateEnrollment(); err == nil {
+		t.Fatal("expected pending enrollment limit")
+	}
+	s.ClearPendingEnrollments()
+	code, _, _ := s.CreateEnrollment()
+	for _, name := range []string{strings.Repeat("x", 65), "bad\x00name", "line\nbreak"} {
+		if _, _, err := s.ConsumeEnrollment(code, name); err == nil {
+			t.Errorf("name %q accepted", name)
+		}
+	}
+	// Token wasn't consumed by invalid names; valid name works.
+	if _, _, err := s.ConsumeEnrollment(code, ""); err != nil {
+		t.Fatalf("consume with default name: %v", err)
+	}
+}
+
+func TestStoreShareIdentityPin(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700)
+	path := filepath.Join(dir, "state.json")
+	s, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := SessionMeta{SessionID: "$0", Name: "work", PaneID: "%0", Width: 80, Height: 24, Created: 1234, ServerPID: 555}
+	sh, added, err := s.AddShare(meta)
+	if err != nil || !added || sh.SessionID != "$0" || sh.ServerPID != 555 {
+		t.Fatalf("AddShare: %+v added=%v err=%v", sh, added, err)
+	}
+	if _, added, err := s.AddShare(meta); err != nil || added {
+		t.Fatalf("duplicate AddShare added=%v err=%v", added, err)
+	}
+	if !s.MatchShare(meta) {
+		t.Fatal("exact meta did not match")
+	}
+	renamed := meta
+	renamed.Name = "other"
+	if s.MatchShare(renamed) {
+		t.Fatal("renamed session matched share")
+	}
+	reused := meta
+	reused.ServerPID++
+	if s.MatchShare(reused) {
+		t.Fatal("different tmux server matched share")
+	}
+	recreated := meta
+	recreated.Created++
+	if s.MatchShare(recreated) {
+		t.Fatal("recreated session matched share")
+	}
+	// Reload persistence.
+	s2, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.MatchShare(meta) {
+		t.Fatal("share not persisted")
+	}
+	if _, _, err := s2.AddShare(renamed); err != nil {
+		t.Fatal(err)
+	}
+	if s2.MatchShare(meta) || !s2.MatchShare(SessionMeta{SessionID: renamed.SessionID, Name: renamed.Name, Created: renamed.Created, ServerPID: renamed.ServerPID}) {
+		t.Fatal("replaced share identity mismatch")
+	}
+	// Add another name, remove by name/id.
+	m2 := SessionMeta{SessionID: "$1", Name: "two", Created: 44, ServerPID: 555}
+	if _, _, err := s2.AddShare(m2); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s2.RemoveShare("$1"); err != nil || n != 1 {
+		t.Fatalf("RemoveShare id n=%d err=%v", n, err)
+	}
+	if n, err := s2.RemoveShare(renamed.Name); err != nil || n != 1 {
+		t.Fatalf("RemoveShare name n=%d err=%v", n, err)
+	}
+	if _, err := s2.RemoveShare("missing"); !errors.Is(err, errShareNotFound) {
+		t.Fatalf("missing RemoveShare error = %v", err)
+	}
+	if n, err := s2.ClearShares(); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
+		t.Fatalf("ClearShares after removals n=%d", n)
+	}
+}
+
+func TestStoreStateValidationAndPermissions(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Open directory fails closed.
+	openDir := filepath.Join(base, "open")
+	if err := os.Mkdir(openDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(filepath.Join(openDir, "state.json"), time.Hour); err == nil {
+		t.Fatal("store accepted 0755 data dir")
+	}
+
+	statePath := filepath.Join(base, "state.json")
+	s, err := NewStore(statePath, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ := s.CreateEnrollment()
+	_, _, _ = s.ConsumeEnrollment(code, "dev")
+
+	// Open state permissions fail closed.
+	if err := os.Chmod(statePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(statePath, time.Hour); err == nil {
+		t.Fatal("store accepted 0644 state file")
+	}
+	if err := os.Chmod(statePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	badStates := []string{
+		`{"version":2,"devices":[],"shares":[]}`,
+		`{"version":1,"devices":[{"id":"d1","name":"x","token_hash":"bad","created_at":"2026-01-01T00:00:00Z","last_seen_at":"2026-01-01T00:00:00Z","expires_at":"2026-02-01T00:00:00Z"}],"shares":[]}`,
+		`{"version":1,"devices":[],"shares":[{"session_id":"bad","name":"x","session_created":1,"tmux_server_pid":1,"added_at":"2026-01-01T00:00:00Z"}]}`,
+		`{"version":1,"devices":[],"shares":[{"session_id":"$0","name":"x","session_created":1,"tmux_server_pid":0,"added_at":"2026-01-01T00:00:00Z"}]}`,
+		`{"version":1,"devices":[],"unknown":true}`,
+		`{"version":1,"devices":[],"shares":[]} trailing`,
+		`{"version":1,"devices":[],"shares":[]}{"extra":true}`,
+		`not-json`,
+	}
+	for i, st := range badStates {
+		if err := os.WriteFile(statePath, []byte(st), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewStore(statePath, time.Hour); err == nil {
+			t.Errorf("bad state %d accepted", i)
+		}
+	}
+	// Oversized state rejected.
+	if err := os.WriteFile(statePath, []byte(strings.Repeat(" ", maxStateSize+10)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(statePath, time.Hour); err == nil {
+		t.Fatal("oversized state accepted")
+	}
+	// Validate state JSON encoding for valid state.
+	if err := os.WriteFile(statePath, []byte(`{"version":1,"devices":[],"shares":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"version":1}`), &persistedState{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrivateDirAndAtomicFile(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "private")
+	if err := ensurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(dir)
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("private dir mode = %o", info.Mode().Perm())
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDir(dir); err == nil {
+		t.Fatal("ensurePrivateDir accepted 0755")
+	}
+	path := filepath.Join(base, "file")
+	if err := writeFileAtomic(path, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(path)
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %o", fi.Mode().Perm())
+	}
+	if err := writeFileAtomic(path, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if string(b) != "new" {
+		t.Fatalf("file content = %q", b)
+	}
+}
+
+func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "state.json")
+	s, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, _ := s.CreateEnrollment()
+	dev, raw, err := s.ConsumeEnrollment(code, "Phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := SessionMeta{SessionID: "$0", Name: "work", Created: 100, ServerPID: 200}
+	if _, _, err := s.AddShare(meta); err != nil {
+		t.Fatal(err)
+	}
+	// Make the state directory read-only so atomic persistence fails.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+
+	if _, err := s.Revoke(dev.ID); err == nil {
+		t.Fatal("Revoke succeeded on unwritable state")
+	}
+	if got, err := s.Authenticate(raw); err != nil || got.ID != dev.ID {
+		t.Fatalf("failed Revoke changed live auth: %+v err=%v", got, err)
+	}
+	if _, err := s.RevokeAll(); err == nil {
+		t.Fatal("RevokeAll succeeded on unwritable state")
+	}
+	if _, err := s.Authenticate(raw); err != nil {
+		t.Fatalf("failed RevokeAll changed live auth: %v", err)
+	}
+	newMeta := SessionMeta{SessionID: "$1", Name: "new", Created: 101, ServerPID: 200}
+	if _, added, err := s.AddShare(newMeta); err == nil || added {
+		t.Fatalf("AddShare on unwritable state added=%v err=%v", added, err)
+	}
+	if s.MatchShare(newMeta) {
+		t.Fatal("failed AddShare became active in memory")
+	}
+	if !s.MatchShare(meta) {
+		t.Fatal("failed AddShare removed the prior share")
+	}
+	if _, err := s.RemoveShare("work"); err == nil {
+		t.Fatal("RemoveShare succeeded on unwritable state")
+	}
+	if !s.MatchShare(meta) {
+		t.Fatal("failed RemoveShare removed the share in memory")
+	}
+	if _, err := s.ClearShares(); err == nil {
+		t.Fatal("ClearShares succeeded on unwritable state")
+	}
+	if !s.MatchShare(meta) {
+		t.Fatal("failed ClearShares removed the share in memory")
+	}
+	if _, _, err := s.Off(); err == nil {
+		t.Fatal("Off succeeded on unwritable state")
+	}
+	if _, err := s.Authenticate(raw); err != nil {
+		t.Fatalf("failed Off changed live auth: %v", err)
+	}
+	if !s.MatchShare(meta) {
+		t.Fatal("failed Off changed shares in memory")
+	}
+	// On-disk state still contains both device and share.
+	reloaded, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.Authenticate(raw); err != nil {
+		t.Fatalf("on-disk state diverged after failed mutations: %v", err)
+	}
+	if !reloaded.MatchShare(meta) {
+		t.Fatal("on-disk share missing after failed mutations")
+	}
+
+	// Restore writability and verify successful transactional operations.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	devices, shares, err := s.Off()
+	if err != nil || devices != 1 || shares != 1 {
+		t.Fatalf("Off success: devices=%d shares=%d err=%v", devices, shares, err)
+	}
+	if _, err := s.Authenticate(raw); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("device still authenticates after Off: %v", err)
+	}
+	if s.MatchShare(meta) {
+		t.Fatal("share still matches after Off")
+	}
+	reloaded2, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded2.Authenticate(raw); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("device resurrected after persisted Off: %v", err)
+	}
+	if reloaded2.MatchShare(meta) {
+		t.Fatal("share resurrected after persisted Off")
+	}
+}

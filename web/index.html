@@ -3,8 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="rc">
   <title>rc</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="icon" href="/icon-180.png">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -24,6 +33,9 @@
     <section class="terminal-wrap">
       <div class="terminal-bar">
         <span id="terminalMeta" class="meta">No session</span>
+        <span id="staleBadge" class="badge hidden">stale</span>
+        <span class="spacer"></span>
+        <button id="follow" type="button" class="small-btn toggle" aria-pressed="true" title="Follow incoming output">Follow: on</button>
         <button id="copy" type="button" class="small-btn">Copy snapshot</button>
       </div>
       <pre id="terminal" class="terminal" tabindex="0" aria-label="Terminal output"></pre>
@@ -33,7 +45,7 @@
         <label for="prompt">Message</label>
         <span id="pasteMode" class="meta"></span>
       </div>
-      <textarea id="prompt" rows="3" placeholder="Type a multiline prompt…" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      <textarea id="prompt" rows="3" placeholder="Type a multiline prompt…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
       <div class="buttons">
         <button id="paste" type="button" class="primary">Paste</button>
         <button id="enter" type="button" class="submit">Enter</button>
@@ -45,6 +57,7 @@
         <button id="right" type="button" aria-label="Right">→</button>
         <button id="tab" type="button">Tab</button>
       </div>
+      <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
       <div id="error" class="error" role="alert"></div>
     </section>
   </main>

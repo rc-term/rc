@@ -1,0 +1,585 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	stateVersion        = 1
+	enrollmentTTL       = 5 * time.Minute
+	maxPendingEnroll    = 8
+	maxStateSize        = 1 << 20
+	lastSeenPersistGate = 5 * time.Minute
+)
+
+var (
+	errInvalidEnrollment = errors.New("invalid or expired enrollment")
+	errUnauthorized      = errors.New("unauthorized")
+	errDeviceNotFound    = errors.New("device not found")
+	errAmbiguousDevice   = errors.New("device id is ambiguous")
+	errShareNotFound     = errors.New("shared session not found")
+)
+
+type Device struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	TokenHash  string    `json:"token_hash"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+type DeviceView struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Expired    bool      `json:"expired"`
+}
+
+type Share struct {
+	SessionID string    `json:"session_id"`
+	Name      string    `json:"name"`
+	Created   int64     `json:"session_created"`
+	ServerPID int       `json:"tmux_server_pid"`
+	AddedAt   time.Time `json:"added_at"`
+}
+
+type persistedState struct {
+	Version int      `json:"version"`
+	Devices []Device `json:"devices"`
+	Shares  []Share  `json:"shares"`
+}
+
+type enrollment struct {
+	expires time.Time
+}
+
+type Store struct {
+	mu          sync.Mutex
+	path        string
+	state       persistedState
+	enrollments map[[32]byte]enrollment
+	deviceTTL   time.Duration
+	now         func() time.Time
+	dirty       bool
+	lastPersist time.Time
+}
+
+func NewStore(path string, deviceTTL time.Duration) (*Store, error) {
+	if deviceTTL <= 0 {
+		deviceTTL = defaultDeviceTTL
+	}
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	s := &Store{
+		path:        path,
+		enrollments: make(map[[32]byte]enrollment),
+		deviceTTL:   deviceTTL,
+		now:         time.Now,
+		state:       persistedState{Version: stateVersion},
+	}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) load() error {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat state: %w", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("state %s has permissions %o; require 0600 (run: chmod 600 %s)", s.path, info.Mode().Perm(), s.path)
+	}
+	if info.Size() > maxStateSize {
+		return errors.New("state file too large")
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return fmt.Errorf("read state: %w", err)
+	}
+	var st persistedState
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&st); err != nil {
+		return fmt.Errorf("parse state: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("state file contains trailing data")
+	}
+	if st.Version != stateVersion {
+		return fmt.Errorf("unsupported state version %d", st.Version)
+	}
+	seenID := make(map[string]bool)
+	seenHash := make(map[string]bool)
+	for i := range st.Devices {
+		d := &st.Devices[i]
+		if d.ID == "" || hasControl(d.ID) || seenID[d.ID] {
+			return errors.New("invalid or duplicate device id in state")
+		}
+		seenID[d.ID] = true
+		if !isHexSHA256(d.TokenHash) || seenHash[d.TokenHash] {
+			return errors.New("invalid or duplicate device token hash in state")
+		}
+		seenHash[d.TokenHash] = true
+		name, err := validateDeviceName(d.Name)
+		if err != nil {
+			return fmt.Errorf("invalid device name in state: %w", err)
+		}
+		d.Name = name
+		if d.CreatedAt.IsZero() || d.ExpiresAt.IsZero() || d.ExpiresAt.Before(d.CreatedAt) {
+			return errors.New("invalid device timestamps in state")
+		}
+	}
+	seenSession := make(map[string]bool)
+	for _, sh := range st.Shares {
+		if !sessionIDRe.MatchString(sh.SessionID) || sh.Created <= 0 || sh.ServerPID <= 0 || sh.Name == "" || hasControl(sh.Name) {
+			return errors.New("invalid shared session in state")
+		}
+		if seenSession[sh.SessionID] {
+			return errors.New("duplicate shared session in state")
+		}
+		seenSession[sh.SessionID] = true
+	}
+	s.state = st
+	return nil
+}
+
+func clonePersistedState(st persistedState) persistedState {
+	out := persistedState{Version: st.Version}
+	if st.Devices != nil {
+		out.Devices = append([]Device(nil), st.Devices...)
+	}
+	if st.Shares != nil {
+		out.Shares = append([]Share(nil), st.Shares...)
+	}
+	return out
+}
+
+// commitMutation saves the current in-memory state and rolls back to the prior
+// snapshot on any persistence error so callers never observe a half-committed
+// authorization change.
+func (s *Store) commitMutation(old persistedState, oldDirty bool) error {
+	if err := s.saveLocked(); err != nil {
+		s.state = old
+		s.dirty = oldDirty
+		return err
+	}
+	return nil
+}
+
+func (s *Store) saveLocked() error {
+	if s.state.Devices == nil {
+		s.state.Devices = []Device{}
+	}
+	if s.state.Shares == nil {
+		s.state.Shares = []Share{}
+	}
+	b, err := json.MarshalIndent(s.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if err := writeFileAtomic(s.path, b, 0o600); err != nil {
+		return fmt.Errorf("persist state: %w", err)
+	}
+	s.dirty = false
+	s.lastPersist = s.now()
+	return nil
+}
+
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty {
+		return nil
+	}
+	return s.saveLocked()
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashTokenBytes(token string) [32]byte {
+	return sha256.Sum256([]byte(token))
+}
+
+func randomToken(n int) (string, error) {
+	if n < 16 {
+		return "", errors.New("token entropy too low")
+	}
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("secure random: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func validateDeviceName(name string) (string, error) {
+	if !utf8.ValidString(name) {
+		return "", errors.New("invalid utf-8")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "Device"
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return "", errors.New("device name too long (max 64 characters)")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return "", errors.New("device name contains control characters")
+		}
+	}
+	return name, nil
+}
+
+// CreateEnrollment creates a short-lived single-use pairing code in memory.
+func (s *Store) CreateEnrollment() (string, time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for h, e := range s.enrollments {
+		if !now.Before(e.expires) {
+			delete(s.enrollments, h)
+		}
+	}
+	if len(s.enrollments) >= maxPendingEnroll {
+		return "", time.Time{}, errors.New("too many pending pairings; wait for an existing code to expire")
+	}
+	token, err := randomToken(32)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	exp := now.Add(enrollmentTTL)
+	s.enrollments[hashTokenBytes(token)] = enrollment{expires: exp}
+	return token, exp, nil
+}
+
+// ConsumeEnrollment redeems a single-use code and creates an independent device
+// with a persistent opaque session token. Only the token hash is stored.
+func (s *Store) ConsumeEnrollment(token, name string) (Device, string, error) {
+	name, err := validateDeviceName(name)
+	if err != nil {
+		return Device{}, "", err
+	}
+	if token == "" || len(token) > 256 {
+		return Device{}, "", errInvalidEnrollment
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	h := hashTokenBytes(token)
+	e, ok := s.enrollments[h]
+	if !ok || !now.Before(e.expires) {
+		delete(s.enrollments, h)
+		return Device{}, "", errInvalidEnrollment
+	}
+	// Single-use: consume before any further work.
+	delete(s.enrollments, h)
+
+	idBytes := make([]byte, 9)
+	if _, err := rand.Read(idBytes); err != nil {
+		return Device{}, "", fmt.Errorf("secure random: %w", err)
+	}
+	deviceID := "dev-" + hex.EncodeToString(idBytes)
+	rawToken, err := randomToken(32)
+	if err != nil {
+		return Device{}, "", err
+	}
+	d := Device{
+		ID:         deviceID,
+		Name:       name,
+		TokenHash:  hashToken(rawToken),
+		CreatedAt:  now,
+		LastSeenAt: now,
+		ExpiresAt:  now.Add(s.deviceTTL),
+	}
+	s.state.Devices = append(s.state.Devices, d)
+	s.dirty = true
+	if err := s.saveLocked(); err != nil {
+		// Remove the in-memory device so a failed persistence never grants access.
+		s.state.Devices = s.state.Devices[:len(s.state.Devices)-1]
+		s.dirty = true
+		return Device{}, "", err
+	}
+	return d, rawToken, nil
+}
+
+// Authenticate resolves a device session token. It fails closed for missing,
+// unknown, expired or malformed tokens and persists last-seen throttled.
+func (s *Store) Authenticate(token string) (Device, error) {
+	if token == "" || len(token) > 256 {
+		return Device{}, errUnauthorized
+	}
+	hash := hashToken(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for i := range s.state.Devices {
+		d := &s.state.Devices[i]
+		if subtle.ConstantTimeCompare([]byte(d.TokenHash), []byte(hash)) != 1 {
+			continue
+		}
+		if !now.Before(d.ExpiresAt) {
+			return Device{}, errUnauthorized
+		}
+		if now.Sub(d.LastSeenAt) > time.Minute {
+			d.LastSeenAt = now
+			s.dirty = true
+			if now.Sub(s.lastPersist) > lastSeenPersistGate {
+				if err := s.saveLocked(); err != nil {
+					return Device{}, err
+				}
+			}
+		}
+		return *d, nil
+	}
+	return Device{}, errUnauthorized
+}
+
+func (s *Store) ListDevices() []DeviceView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	out := make([]DeviceView, 0, len(s.state.Devices))
+	for _, d := range s.state.Devices {
+		out = append(out, DeviceView{
+			ID:         d.ID,
+			Name:       d.Name,
+			CreatedAt:  d.CreatedAt,
+			LastSeenAt: d.LastSeenAt,
+			ExpiresAt:  d.ExpiresAt,
+			Expired:    !now.Before(d.ExpiresAt),
+		})
+	}
+	return out
+}
+
+func (s *Store) Revoke(idOrPrefix string) (DeviceView, error) {
+	idOrPrefix = strings.TrimSpace(idOrPrefix)
+	if idOrPrefix == "" || len(idOrPrefix) > 128 {
+		return DeviceView{}, errDeviceNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	match := -1
+	for i, d := range s.state.Devices {
+		if d.ID == idOrPrefix {
+			match = i
+			break
+		}
+		if strings.HasPrefix(d.ID, idOrPrefix) {
+			if match >= 0 {
+				return DeviceView{}, errAmbiguousDevice
+			}
+			match = i
+		}
+	}
+	if match < 0 {
+		return DeviceView{}, errDeviceNotFound
+	}
+	d := s.state.Devices[match]
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	s.state.Devices = append(s.state.Devices[:match], s.state.Devices[match+1:]...)
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		return DeviceView{}, err
+	}
+	return DeviceView{
+		ID:         d.ID,
+		Name:       d.Name,
+		CreatedAt:  d.CreatedAt,
+		LastSeenAt: d.LastSeenAt,
+		ExpiresAt:  d.ExpiresAt,
+		Expired:    !now.Before(d.ExpiresAt),
+	}, nil
+}
+
+func (s *Store) RevokeAll() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.state.Devices)
+	if n == 0 {
+		return 0, nil
+	}
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	s.state.Devices = []Device{}
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// Off atomically revokes all devices and clears all shared sessions in one
+// state-file update. On failure nothing changes.
+func (s *Store) Off() (devices int, shares int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	devices = len(s.state.Devices)
+	shares = len(s.state.Shares)
+	if devices == 0 && shares == 0 {
+		return 0, 0, nil
+	}
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	s.state.Devices = []Device{}
+	s.state.Shares = []Share{}
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		return 0, 0, err
+	}
+	return devices, shares, nil
+}
+
+func (s *Store) ClearPendingEnrollments() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enrollments = make(map[[32]byte]enrollment)
+}
+
+func (s *Store) AddShare(meta SessionMeta) (Share, bool, error) {
+	if !sessionIDRe.MatchString(meta.SessionID) || meta.Created <= 0 || meta.ServerPID <= 0 || meta.Name == "" || hasControl(meta.Name) {
+		return Share{}, false, errors.New("invalid session metadata")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, existing := range s.state.Shares {
+		if existing.SessionID == meta.SessionID &&
+			existing.Name == meta.Name &&
+			existing.Created == meta.Created &&
+			existing.ServerPID == meta.ServerPID {
+			return existing, false, nil
+		}
+		_ = i
+	}
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	// Drop stale records with the same name or id before pinning the new identity.
+	filtered := s.state.Shares[:0]
+	for _, existing := range s.state.Shares {
+		if existing.SessionID == meta.SessionID || existing.Name == meta.Name {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	share := Share{
+		SessionID: meta.SessionID,
+		Name:      meta.Name,
+		Created:   meta.Created,
+		ServerPID: meta.ServerPID,
+		AddedAt:   s.now(),
+	}
+	s.state.Shares = append(filtered, share)
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		return Share{}, false, err
+	}
+	return share, true, nil
+}
+
+func (s *Store) MatchShare(meta SessionMeta) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sh := range s.state.Shares {
+		if sh.SessionID == meta.SessionID && sh.Name == meta.Name && sh.Created == meta.Created && sh.ServerPID == meta.ServerPID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) ListShares() []Share {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Share, len(s.state.Shares))
+	copy(out, s.state.Shares)
+	return out
+}
+
+func (s *Store) RemoveShare(query string) (int, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || hasControl(query) {
+		return 0, errShareNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	filtered := make([]Share, 0, len(s.state.Shares))
+	removed := 0
+	for _, sh := range s.state.Shares {
+		if sh.SessionID == query || sh.Name == query {
+			removed++
+			continue
+		}
+		filtered = append(filtered, sh)
+	}
+	if removed == 0 {
+		return 0, errShareNotFound
+	}
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	s.state.Shares = filtered
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+func (s *Store) ClearShares() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.state.Shares)
+	if n == 0 {
+		return 0, nil
+	}
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	s.state.Shares = []Share{}
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
