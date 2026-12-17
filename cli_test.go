@@ -384,7 +384,7 @@ func TestWaitHelpersBoundedWithHangingSocket(t *testing.T) {
 	if _, err := waitForDaemon(paths, 150*time.Millisecond); err == nil {
 		t.Fatal("waitForDaemon succeeded against hanging socket")
 	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
 		t.Fatalf("waitForDaemon exceeded outer deadline: %s", elapsed)
 	}
 	// Held lock + hanging socket must also honor the outer wait deadline.
@@ -397,7 +397,7 @@ func TestWaitHelpersBoundedWithHangingSocket(t *testing.T) {
 	if err := waitForDaemonGone(paths, 150*time.Millisecond); err == nil {
 		t.Fatal("waitForDaemonGone succeeded with held lock and hanging socket")
 	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
 		t.Fatalf("waitForDaemonGone exceeded outer deadline: %s", elapsed)
 	}
 }

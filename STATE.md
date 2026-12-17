@@ -44,9 +44,20 @@
     transport-validation claim).
   - Cycle-3 review artifacts are preserved locally under
     `rc-reviews/c1f679d/{muse,luna}/` (outside repo, not tracked).
-- **Cycle-3 remediation implemented in this candidate** (all confirmed findings
-  plus Muse F-final-1..4 notes; table below) with regression tests. Final
-  focused confirmation pending; nothing has been pushed or published.
+- **Cycle-3 remediation implemented in commit
+  `84502c7685306886e571da1abdc04a1924c517bd`** (all confirmed findings plus
+  Muse F-final-1..4 notes; table below) with regression tests. A final narrow
+  confirmation cycle 4 then ran independently on `84502c7`:
+  - Muse cycle-4: **PASS**, no remaining blocker; F-delta-1 Info (symlink-variant
+    fixture did not discriminate the Clean fix) fixed in the follow-up test/doc
+    commit; F-delta-2 Info (same-user unlink of daemon.lock) accepted/documented.
+  - Luna cycle-4: **CONDITIONAL PASS**, F-11 release blocker cleared, F-12/F-13/
+    F-14 and prior D-01/D-02/D-07 confirmed resolved; no release-blocking code
+    defect; N-01 Low test-evidence note (hanging-wait timing bound too broad)
+    fixed in the follow-up test/doc commit; public deployment conditional on the
+    external manual Mac + Cloudflare/OpenSSH + iPhone/Safari gate.
+  - Cycle-4 artifacts are preserved locally under `rc-reviews/84502c7/`.
+- Nothing has been pushed or published.
 - Existing default tmux sessions were never modified or terminated. All tests and
   reproductions use disposable isolated `TMUX_TMPDIR` servers under `/tmp` with
   `TMUX`/`TMUX_PANE` removed; cleanup kills only isolated servers/directories.
@@ -105,6 +116,9 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
 | F-14/F-final-3 | Luna/Muse | PLAN still claimed removed disposable loopback sshd validation; SECURITY stale pending/purge descriptions | Fixed: PLAN separates TLS/mock tests from manual external Cloudflare/OpenSSH checks; SECURITY/STATE aligned; documentation audit test pins no stale sshd/cloudflared test claim | `TestDocsDoNotClaimRemovedSSHIntegration` |
 | F-final-1 | Muse | `safeRemoveDataDir` symlink refusal bypass via trailing `/` or `/.` for direct callers (production `RC_HOME` was already cleaned) | Fixed: `validatePurgePath` applies `filepath.Clean` before `Lstat` symlink check; test covers `link`, `link/`, `link/.` and target survival | `TestSafeRemoveDataDirRefusesUnsafePaths` |
 | F-final-4 | Muse | Test-strength claims: attach env unasserted, `MarkManaged` failure subcase missing, TLS error body not asserted, N2 ordering untested | Fixed: fake attach logs/asserts `TMUX` propagation; added `MarkManaged`-failure cleanup subcase; TLS 403 tests assert `invalid origin` body; added blocked-flush ordering test | `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonStopFlushesBeforeUnlock` |
+| F-delta-1 | Muse cycle 4 | Symlink purge test fixture pointed at `/private/tmp`, so it passed even if Clean-before-Lstat was removed | Fixed: added approved-leaf `rc-victim` fixture behind symlink; verifies refusal for `link`, `link/`, `link/.` and target marker survival | `TestSafeRemoveDataDirRefusesUnsafePaths` |
+| F-delta-2 | Muse cycle 4 | Same-user unlink of daemon.lock can hide live daemon from wait helper | Accepted same-user tamper residual (no new boundary vs killing daemon/reading state); documented in SECURITY | Documentation only |
+| N-01 | Luna cycle 4 | Hanging-wait timing assertion allowed 1500ms for 150ms outer deadline | Tightened both wait assertions to 750ms; still catches old 1s/10s regressions | `TestWaitHelpersBoundedWithHangingSocket` |
 
 
 ## Environment
@@ -184,7 +198,7 @@ go test -count=1 ./...              # PASS (~16.3s; TestResolveSessionNameAndPID
 go test -count=1 -race ./...        # PASS (~18.3s)
 go vet ./...                        # clean
 go test -count=1 -coverprofile=/tmp/rc-cover.out ./...
-go tool cover -func=/tmp/rc-cover.out | tail -1      # 78.6% statements
+go tool cover -func=/tmp/rc-cover.out | tail -1      # 78.4% statements
 go build -trimpath -o /tmp/rc-final . # 11,899,106 bytes, Mach-O arm64
 go list -m all                      # rc only
 go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./... | sort -u  # rc
@@ -213,7 +227,7 @@ go test -run='^$' -fuzz='^FuzzDecodeEnv$' -fuzztime=2s .
 
 - Source LOC: **6,535** (`5,734` Go non-test + `801` frontend HTML/CSS/JS/manifest;
   `wc -l`).
-- Test LOC: **5,666**.
+- Test LOC: **5,684**.
 - Binary: **11,899,106 bytes** (~11.35 MiB), darwin/arm64, `go build -trimpath`.
 - Repository size: measured after final commit and reported in handoff.
 
@@ -241,9 +255,10 @@ sampled separately):
 
 ## Known limitations / remainders
 
-- Independent Muse/Luna review cycles 1-3 are complete through the final delta
-  candidate; final focused confirmation and manual Mac + Cloudflare Tunnel +
-  iPhone end-to-end acceptance pending; public deployment not approved.
+- Independent Muse/Luna review cycles 1-4 are complete: Muse final **PASS**;
+  Luna final **CONDITIONAL PASS** with no release-blocking code defect. Manual
+  Mac + Cloudflare Tunnel + iPhone end-to-end acceptance remains the external
+  deployment gate; public deployment not approved.
 - No WebAuthn/passkeys or built-in QR encoder; persistent HttpOnly cookie
   protected by Safari/phone passcode/biometrics.
 - No built-in tunnel supervisor: Cloudflare Tunnel and external OpenSSH services
@@ -270,15 +285,15 @@ sampled separately):
   suite; manual Safari matrix required. Terminal is not an aria-live region by
   design (avoids noisy announcements).
 
-## Reviewer handoff (final confirmation)
+## Reviewer handoff (ready for manual acceptance)
 
-- Final-delta candidate is on local `main`; review artifacts for cycles 1-3 are
-  preserved outside the repo under `rc-reviews/`. No push/public deployment.
-- Final focus: verify F-11 lock-aware wait (including absent socket + held lock
-  and uninstall purge preservation), F-12 bounded admin wait deadlines, F-13
-  purge preflight before any removal, F-14 docs truthfulness, Muse F-final-1
-  cleaned symlink refusal and F-final-4 strengthened tests, plus prior resolved
-  D/N findings and no regressions. D-09 in-flight SSE write remains an explicit
-  documented residual, not strict no-write-after-return.
-- Manual Mac + Cloudflare Tunnel + iPhone acceptance remains the user's final
-  gate; external `cloudflared`/`sshd` are not installed or supervised by rc.
+- Candidate is on local `main`; review artifacts for cycles 1-4 are preserved
+  outside the repo under `rc-reviews/`. No push/public deployment.
+- Cycle-4 Muse verdict **PASS**; Luna verdict **CONDITIONAL PASS** with no
+  release-blocking code defect. F-delta-1 and N-01 were fixed in the final
+  test/doc commit; F-delta-2 is an accepted same-user tamper residual documented
+  in SECURITY. D-09 in-flight SSE write remains an explicit documented residual,
+  not strict no-write-after-return.
+- Manual Mac + Cloudflare Tunnel + iPhone/Safari acceptance remains the user's
+  final gate; external `cloudflared`/`sshd` are not installed or supervised by
+  rc.

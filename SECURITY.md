@@ -225,6 +225,9 @@ history. Machine-specific configuration and credentials live outside the repo.
   to per-device/per-token limits.
 - Same-user processes are trusted; local admin socket/filesystem boundary does not
   defend against same-user malware/root. Session allowlisting is not an OS sandbox.
+  In particular, a same-user process that unlinks `daemon.lock` while a daemon is
+  alive can make lifecycle wait helpers treat it as gone; such a process can
+  already kill the daemon or read its 0600 state, so this adds no boundary.
 - Relay/SSH host is trusted for availability; it can observe connection metadata
   and block traffic, though not decrypt TLS. Certificate/DNS/relay operations are
   external user responsibilities; expired certs fail closed (doctor helps).

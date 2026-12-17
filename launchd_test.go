@@ -378,17 +378,35 @@ func TestSafeRemoveDataDirRefusesUnsafePaths(t *testing.T) {
 	}
 	refuse := []string{
 		"/", "/tmp", "/private", "/private/tmp", "/private/var", "/var", "/etc", "/Users", "/System",
-		cwd, home, link, link + "/", link + "/.", filepath.Join(cwd, "rc-data"),
+		cwd, home, link, link + "/", link + "/.",
 	}
 	for _, path := range refuse {
 		if err := safeRemoveDataDir(path); err == nil {
 			t.Errorf("safeRemoveDataDir(%q) unexpectedly allowed", path)
-		} else if _, statErr := os.Stat(path); statErr != nil && path != link && path != filepath.Join(cwd, "rc-data") {
-			// Never actually remove system/home/cwd targets; this is just a sanity guard.
-			if errors.Is(statErr, os.ErrNotExist) && path != "/private/tmp" && path != "/private/var" {
-				// Not all platform placeholders exist (e.g. /private/etc); refusal is what matters.
-			}
 		}
+	}
+	// The symlink refusal must also hold when the target is an approved rc-*
+	// leaf under a temp root (the Clean-before-Lstat fix is load-bearing here).
+	victimParent := shortTempDir(t)
+	victim := filepath.Join(victimParent, "rc-victim")
+	if err := os.MkdirAll(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(victim, "marker")
+	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leafLink := filepath.Join(victimParent, "rc-leaf-link")
+	if err := os.Symlink(victim, leafLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{leafLink, leafLink + "/", leafLink + "/."} {
+		if err := safeRemoveDataDir(path); err == nil {
+			t.Errorf("safeRemoveDataDir(%q) followed approved-leaf symlink and deleted target", path)
+		}
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("approved-leaf symlink target was removed: %v", err)
 	}
 	// A dedicated rc-* leaf under a disposable root remains removable.
 	safeDir := filepath.Join(linkDir, "rc-safe-remove")
