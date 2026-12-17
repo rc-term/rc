@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>rc</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <div class="brand">rc</div>
+    <div class="session-picker">
+      <label for="session" class="sr-only">Session</label>
+      <select id="session" aria-label="Session"></select>
+      <button id="refresh" type="button" class="icon-btn" title="Refresh sessions" aria-label="Refresh sessions">&#8635;</button>
+    </div>
+    <div id="status" class="status" role="status">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">connecting…</span>
+    </div>
+  </header>
+  <main>
+    <section class="terminal-wrap">
+      <div class="terminal-bar">
+        <span id="terminalMeta" class="meta">No session</span>
+        <button id="copy" type="button" class="small-btn">Copy snapshot</button>
+      </div>
+      <pre id="terminal" class="terminal" tabindex="0" aria-label="Terminal output"></pre>
+    </section>
+    <section class="composer">
+      <div class="composer-head">
+        <label for="prompt">Message</label>
+        <span id="pasteMode" class="meta"></span>
+      </div>
+      <textarea id="prompt" rows="3" placeholder="Type a multiline prompt…" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      <div class="buttons">
+        <button id="paste" type="button" class="primary">Paste</button>
+        <button id="enter" type="button" class="submit">Enter</button>
+        <button id="escape" type="button">Esc</button>
+        <button id="ctrlc" type="button">Ctrl+C</button>
+        <button id="up" type="button" aria-label="Up">↑</button>
+        <button id="down" type="button" aria-label="Down">↓</button>
+        <button id="left" type="button" aria-label="Left">←</button>
+        <button id="right" type="button" aria-label="Right">→</button>
+        <button id="tab" type="button">Tab</button>
+      </div>
+      <div id="error" class="error" role="alert"></div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
