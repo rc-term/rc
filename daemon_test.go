@@ -662,3 +662,28 @@ func TestDaemonStopFlushesBeforeUnlock(t *testing.T) {
 		t.Fatalf("socket still exists after Stop: %v", err)
 	}
 }
+
+func TestAdminErrorDetailNotOpaque(t *testing.T) {
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	d, err := newDaemon(paths, cfg, &daemonDeps{tmux: &Tmux{Bin: "/bin/false"}, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Stop(ctx)
+	})
+	var out, errOut bytes.Buffer
+	if code := cmdAttach(paths, []string{"whatever"}, &out, &errOut); code != 1 {
+		t.Fatalf("attach with broken tmux code=%d want 1 out=%q err=%q", code, out.String(), errOut.String())
+	}
+	s := errOut.String()
+	if !strings.Contains(s, "internal error:") || strings.TrimSpace(s) == "rc: internal error" {
+		t.Fatalf("opaque error: %q", s)
+	}
+}

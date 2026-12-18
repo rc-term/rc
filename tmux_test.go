@@ -452,3 +452,42 @@ func TestTmuxCopyModeGuard(t *testing.T) {
 		return err == nil && string(b) == "key-ok"
 	}, "guard enter delivered")
 }
+
+func TestTmuxFormatsMinimalEnv(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "minimal", 80, 12, "/bin/cat")
+	// Minimal environment like a launchd agent: no LANG/LC_*, no TERM, no
+	// TMUX. Under the C locale tmux replaces tab characters in format
+	// output with underscores, which must not corrupt parsing.
+	tm := &Tmux{Bin: e.tm.Bin, Env: []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.Getenv("HOME"),
+		"TMUX_TMPDIR=" + e.dir,
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := tm.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions minimal env: %v", err)
+	}
+	found := false
+	for _, r := range raw {
+		if r.ID == sid {
+			found = true
+			if r.CurrentCommand != "cat" {
+				t.Fatalf("command = %q, want cat", r.CurrentCommand)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("session not listed")
+	}
+	meta, err := tm.SessionMeta(ctx, sid)
+	if err != nil || meta.Name != "minimal" {
+		t.Fatalf("SessionMeta: %+v err=%v", meta, err)
+	}
+	byName, err := tm.ResolveSessionName(ctx, "minimal")
+	if err != nil || byName.SessionID != sid {
+		t.Fatalf("ResolveSessionName: %+v err=%v", byName, err)
+	}
+}

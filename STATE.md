@@ -231,7 +231,8 @@ go test -run='^$' -fuzz='^FuzzDecodeEnv$' -fuzztime=2s .
   (config fail-closed cases, public-host accept, unknown-host/spoofed-Origin
   rejection, Secure-cookie semantics, proxy-off rejection) and the tmux
   copy-mode input guard (exit without selection, refusal preserving an
-  active selection, server `409`).
+  active selection, server `409`), launchd C-locale tmux format regression
+  (minimal-env parsing) and admin error detail.
 - Manual smoke in isolated env performed earlier; no default session touched.
 
 ## Sizes (final delta candidate)

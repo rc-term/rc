@@ -151,7 +151,7 @@ func (e *adminError) Error() string { return e.msg }
 
 func writeAdminError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
-	msg := "internal error"
+	msg := ""
 	var ae *adminError
 	switch {
 	case errors.As(err, &ae):
@@ -167,7 +167,30 @@ func writeAdminError(w http.ResponseWriter, err error) {
 	case errors.Is(err, context.DeadlineExceeded):
 		status, msg = http.StatusGatewayTimeout, "tmux timeout"
 	}
+	if msg == "" {
+		// The admin API is a same-user Unix socket, so a sanitized detail
+		// is safe here and prevents opaque operational failures. Public
+		// HTTP responses never include it.
+		msg = "internal error: " + sanitizeAdminError(err)
+	}
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func sanitizeAdminError(err error) string {
+	s := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, err.Error())
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > 240 {
+		s = string(r[:240])
+	}
+	if s == "" {
+		s = "unknown error"
+	}
+	return s
 }
 
 func decodeAdminBody(r *http.Request, dst any) error {
@@ -210,6 +233,7 @@ func (d *Daemon) adminHandler() http.Handler {
 			defer cancel()
 			sessions, err := d.adminSessions(ctx)
 			if err != nil {
+				d.logger.Printf("admin sessions failed: %v", err)
 				writeAdminError(w, err)
 				return
 			}
@@ -239,6 +263,7 @@ func (d *Daemon) adminHandler() http.Handler {
 			defer cancel()
 			resp, err := d.adminShare(ctx, req.Session, req.PID, exact)
 			if err != nil {
+				d.logger.Printf("admin share failed: %v", err)
 				writeAdminError(w, err)
 				return
 			}

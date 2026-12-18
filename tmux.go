@@ -237,47 +237,51 @@ func (t *Tmux) SessionMeta(ctx context.Context, sessionID string) (SessionMeta, 
 	if !sessionIDRe.MatchString(sessionID) {
 		return SessionMeta{}, errInvalidID
 	}
-	format := "#{session_name}\t#{pane_id}\t#{pane_width}\t#{pane_height}\t#{bracket_paste_flag}\t#{session_created}\t#{pid}"
+	// Fields are pipe-separated with the session name last: tmux replaces
+	// control characters such as tab in format output under the C locale
+	// (for example a launchd daemon without LANG), which would corrupt
+	// tab-separated parsing, and names may themselves contain pipes.
+	format := "#{pane_id}|#{pane_width}|#{pane_height}|#{bracket_paste_flag}|#{session_created}|#{pid}|#{session_name}"
 	out, err := t.run(ctx, nil, "display-message", "-p", "-t", sessionID, format)
 	if err != nil {
 		return SessionMeta{}, err
 	}
 	line := strings.TrimSuffix(string(out), "\n")
-	parts := strings.Split(line, "\t")
-	if len(parts) != 7 || parts[0] == "" || !paneIDRe.MatchString(parts[1]) {
+	parts := strings.SplitN(line, "|", 7)
+	if len(parts) != 7 || parts[6] == "" || !paneIDRe.MatchString(parts[0]) {
 		// tmux display-message can exit 0 with empty fields for a missing target.
 		return SessionMeta{}, fmt.Errorf("%w: session metadata empty", errNotFound)
 	}
-	w, err := strconv.Atoi(parts[2])
+	w, err := strconv.Atoi(parts[1])
 	if err != nil || w < 1 {
 		return SessionMeta{}, errors.New("tmux: invalid pane width")
 	}
-	h, err := strconv.Atoi(parts[3])
+	h, err := strconv.Atoi(parts[2])
 	if err != nil || h < 1 {
 		return SessionMeta{}, errors.New("tmux: invalid pane height")
 	}
-	created, err := strconv.ParseInt(parts[5], 10, 64)
+	created, err := strconv.ParseInt(parts[4], 10, 64)
 	if err != nil || created <= 0 {
 		return SessionMeta{}, errors.New("tmux: invalid session creation time")
 	}
-	serverPID, err := strconv.Atoi(parts[6])
+	serverPID, err := strconv.Atoi(parts[5])
 	if err != nil || serverPID <= 0 {
 		return SessionMeta{}, errors.New("tmux: invalid server pid")
 	}
 	return SessionMeta{
 		SessionID:      sessionID,
-		Name:           parts[0],
-		PaneID:         parts[1],
+		Name:           parts[6],
+		PaneID:         parts[0],
 		Width:          w,
 		Height:         h,
-		BracketedPaste: parts[4] == "1",
+		BracketedPaste: parts[3] == "1",
 		Created:        created,
 		ServerPID:      serverPID,
 	}, nil
 }
 
 func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
-	out, err := t.run(ctx, nil, "list-sessions", "-F", "#{session_id}\t#{session_attached}\t#{session_windows}\t#{session_created}\t#{pid}\t#{session_name}")
+	out, err := t.run(ctx, nil, "list-sessions", "-F", "#{session_id}|#{session_attached}|#{session_windows}|#{session_created}|#{pid}|#{session_name}")
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return []RawSession{}, nil
@@ -290,7 +294,7 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 6)
+		parts := strings.SplitN(line, "|", 6)
 		if len(parts) != 6 || !sessionIDRe.MatchString(parts[0]) {
 			return nil, errors.New("tmux: malformed session list")
 		}
@@ -307,7 +311,7 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 	if len(sessions) == 0 {
 		return []RawSession{}, nil
 	}
-	pout, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}")
+	pout, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}|#{window_active}|#{pane_active}|#{pane_width}|#{pane_height}|#{pane_current_command}")
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return sessions, nil
@@ -322,7 +326,7 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
+		parts := strings.SplitN(line, "|", 6)
 		if len(parts) != 6 || !sessionIDRe.MatchString(parts[0]) {
 			return nil, errors.New("tmux: malformed pane list")
 		}
@@ -385,7 +389,7 @@ func (t *Tmux) ResolveSessionPID(ctx context.Context, pid int) (SessionMeta, err
 	if pid <= 1 {
 		return SessionMeta{}, errors.New("invalid pid")
 	}
-	out, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}\t#{pane_pid}")
+	out, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}|#{pane_pid}")
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return SessionMeta{}, errNotFound
@@ -397,7 +401,7 @@ func (t *Tmux) ResolveSessionPID(ctx context.Context, pid int) (SessionMeta, err
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
+		parts := strings.SplitN(line, "|", 2)
 		if len(parts) != 2 || !sessionIDRe.MatchString(parts[0]) {
 			return SessionMeta{}, errors.New("tmux: malformed pane list")
 		}
@@ -519,11 +523,11 @@ func nextBufferName() string {
 // with an active local selection the input is refused instead of being
 // interpreted as copy-mode keystrokes or destroying the selection.
 func (t *Tmux) guardCopyModeInput(ctx context.Context, paneID string) error {
-	out, err := t.run(ctx, nil, "display-message", "-p", "-t", paneID, "#{pane_in_mode}\t#{selection_active}")
+	out, err := t.run(ctx, nil, "display-message", "-p", "-t", paneID, "#{pane_in_mode}|#{selection_active}")
 	if err != nil {
 		return err
 	}
-	parts := strings.Split(strings.TrimSuffix(string(out), "\n"), "\t")
+	parts := strings.Split(strings.TrimSuffix(string(out), "\n"), "|")
 	if len(parts) != 2 {
 		return errors.New("tmux: malformed pane mode")
 	}
