@@ -134,10 +134,18 @@ The web API never exposes device/pair/share administration endpoints.
   updates until you return to the bottom; **Wrap: on/off** switches soft-wrapping
   off to restore exact terminal columns (with horizontal scrolling). The copy
   button copies the current terminal selection when there is one, otherwise the
-  whole snapshot. A **stale** badge and dimmed terminal appear on disconnect.
-- Multiline composer supports long pasted reports. **Paste** sends literal text
-  without Enter; **Enter** is a separate button. Esc, Ctrl+C, Tab and arrow keys
-  are explicit buttons. Multiline paste requires the target application to enable
+  whole snapshot. Very long separator lines are shortened for display only;
+  copied output always stays verbatim. A **stale** badge and dimmed terminal
+  appear on disconnect.
+- The **Sessions** dashboard lists explicitly shared sessions with name,
+  current command and recent-activity indicators (recent output activity only;
+  inactivity never implies completion) and auto-refreshes as sessions are
+  shared or unshared. Opening a session preserves its draft, scroll position
+  and viewing preferences (wrap, font size via **A−/A+**) in memory.
+- Multiline composer supports long pasted reports and auto-expands. **Send**
+  pastes then submits as one ordered action with partial-failure reporting;
+  **Paste** sends literal text without Enter and **Enter** submits separately.
+  Esc, Ctrl+C, Tab and arrow keys live in the expandable **Keys** toolbar. Multiline paste requires the target application to enable
   bracketed paste; otherwise it is refused (`409`) rather than risking accidental
   submission. CR and NUL are rejected. If the pane is in tmux copy mode,
   Paste/keys exit it only when no local selection is active; with an active

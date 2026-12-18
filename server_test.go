@@ -1339,3 +1339,29 @@ func TestListCommandAndActivity(t *testing.T) {
 		t.Fatalf("second list should report activity: %d %s", status, body)
 	}
 }
+
+func TestDashboardAssets(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	html := string(f.web.indexHTML)
+	for _, needle := range []string{`id="dashboardView"`, `id="sessionList"`, `id="backBtn"`, `id="send"`, `id="advKeys"`, `id="keysToggle"`, `id="fontDown"`} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("index missing %s", needle)
+		}
+	}
+	if strings.Contains(html, `id="session"`) {
+		t.Fatal("index still has session select")
+	}
+	js := string(f.web.appJS)
+	for _, needle := range []string{"renderDashboard", "openSession", "closeSession", "Enter was not sent", "displayText", "autoGrow"} {
+		if !strings.Contains(js, needle) {
+			t.Fatalf("app.js missing %s", needle)
+		}
+	}
+	css := string(f.web.appCSS)
+	for _, needle := range []string{".session-row", ".act-dot", ".send-btn"} {
+		if !strings.Contains(css, needle) {
+			t.Fatalf("app.css missing %s", needle)
+		}
+	}
+}

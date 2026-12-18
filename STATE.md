@@ -170,11 +170,16 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
   (interactive TTY selection), `attach --pid PID` (ps ancestry; advanced),
   `unshare`, `list` (shared + discoverable sections), `pair`, `devices`, `revoke`, `off`, `version`; `RC_DEBUG=1`
   redacted tmux invocation logging.
-- **PWA/UI**: responsive portrait/landscape, native light/dark, manifest/icons/
-  Home Screen meta, no service worker, selectable `<pre>`, copy snapshot, Follow
-  toggle, selection-pauses updates, scroll preservation, stale badge/dim,
-  composer preserved across reconnect, separate Paste/Enter/Esc/Ctrl+C/Tab/arrows,
-  accepted/rejected/uncertain feedback (no auto-retry), strict CSP/textContent-only.
+- **PWA/UI**: mobile-first responsive portrait/landscape (320px+), native
+  light/dark, manifest/icons/Home Screen meta, no service worker, selectable
+  `<pre>`, copy selection-or-snapshot, Follow toggle with scroll/selection
+  hold, stale badge/dim, per-session drafts/scroll/view prefs in memory,
+  Sessions dashboard (current command + recent-activity dot, never a
+  completion claim), ordered Send (Paste+Enter with partial-failure
+  reporting) beside standalone Paste/Enter, expandable Keys toolbar,
+  adjustable font size, separator-clamped soft-wrap display with verbatim
+  copied output, accepted/rejected/uncertain feedback (no auto-retry),
+  strict CSP/textContent-only.
 - **Docs**: README (Quick Start, Mac deps, local usage, Cloudflare Tunnel Quick
   Start, external OpenSSH alternative, security model, advanced config,
   troubleshooting, uninstall, development), PLAN, SECURITY, STATE, Makefile.
