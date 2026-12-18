@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,16 +76,25 @@ type WebServer struct {
 	inputLocks  *keyedMutex
 	authGate    sync.RWMutex
 	revocations *revocationHub
+	activityMu  sync.Mutex
+	activity    map[string]sessionActivity
+}
+
+type sessionActivity struct {
+	hash string
+	at   int64
 }
 
 type apiSession struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Attached int    `json:"attached"`
-	Windows  int    `json:"windows"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	Active   bool   `json:"active"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Attached       int    `json:"attached"`
+	Windows        int    `json:"windows"`
+	Width          int    `json:"width"`
+	Height         int    `json:"height"`
+	Active         bool   `json:"active"`
+	CurrentCommand string `json:"currentCommand"`
+	LastActivity   int64  `json:"lastActivity"`
 }
 
 var errForbidden = errors.New("session not shared")
@@ -158,6 +169,7 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		deduper:     newRequestDeduper(),
 		inputLocks:  newKeyedMutex(),
 		revocations: newRevocationHub(),
+		activity:    make(map[string]sessionActivity),
 	}
 	s.hub = newHub(poll, opt.Tmux.Timeout, s.captureShared)
 	return s, nil
@@ -613,6 +625,7 @@ func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, err
 	if err != nil {
 		return Snapshot{}, err
 	}
+	s.noteActivity(id, text)
 	return Snapshot{
 		SessionID:      id,
 		SessionName:    meta.Name,
@@ -623,6 +636,50 @@ func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, err
 		Text:           text,
 		Truncated:      truncated,
 	}, nil
+}
+
+// noteActivity records a content change for a session and returns the
+// last-change time in unix milliseconds (0 until a change is observed).
+// Only the tail is hashed so full and small captures agree when output
+// bursts are small. Absence of recent activity never implies completion.
+func (s *WebServer) noteActivity(id, text string) int64 {
+	if len(text) > 4096 {
+		text = text[len(text)-4096:]
+	}
+	sum := sha256.Sum256([]byte(text))
+	h := hex.EncodeToString(sum[:])
+	s.activityMu.Lock()
+	defer s.activityMu.Unlock()
+	if s.activity == nil {
+		s.activity = make(map[string]sessionActivity)
+	}
+	rec, ok := s.activity[id]
+	if !ok {
+		s.activity[id] = sessionActivity{hash: h}
+		return 0
+	}
+	if rec.hash != h {
+		rec.hash = h
+		rec.at = time.Now().UnixMilli()
+		s.activity[id] = rec
+	}
+	return rec.at
+}
+
+func (s *WebServer) lastActivityOf(id string) int64 {
+	s.activityMu.Lock()
+	defer s.activityMu.Unlock()
+	return s.activity[id].at
+}
+
+func (s *WebServer) pruneActivity(alive map[string]bool) {
+	s.activityMu.Lock()
+	defer s.activityMu.Unlock()
+	for id := range s.activity {
+		if !alive[id] {
+			delete(s.activity, id)
+		}
+	}
 }
 
 func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
@@ -640,21 +697,32 @@ func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 		byID[sh.SessionID] = sh
 	}
 	out := make([]apiSession, 0)
+	alive := make(map[string]bool)
 	for _, rs := range raw {
 		sh, ok := byID[rs.ID]
 		if !ok || sh.Name != rs.Name || sh.Created != rs.Created || sh.ServerPID != rs.ServerPID {
 			continue
 		}
-		out = append(out, apiSession{
-			ID:       rs.ID,
-			Name:     rs.Name,
-			Attached: rs.Attached,
-			Windows:  rs.Windows,
-			Width:    rs.Width,
-			Height:   rs.Height,
-			Active:   true,
-		})
+		entry := apiSession{
+			ID:             rs.ID,
+			Name:           rs.Name,
+			Attached:       rs.Attached,
+			Windows:        rs.Windows,
+			Width:          rs.Width,
+			Height:         rs.Height,
+			Active:         true,
+			CurrentCommand: rs.CurrentCommand,
+			LastActivity:   s.lastActivityOf(rs.ID),
+		}
+		if meta, merr := s.authorizeMeta(ctx, rs.ID); merr == nil {
+			if small, _, cerr := s.tmux.Capture(ctx, meta.PaneID, 50, 16<<10); cerr == nil {
+				entry.LastActivity = s.noteActivity(rs.ID, small)
+			}
+		}
+		alive[rs.ID] = true
+		out = append(out, entry)
 	}
+	s.pruneActivity(alive)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name == out[j].Name {
 			return out[i].ID < out[j].ID

@@ -1311,3 +1311,31 @@ func TestMobileUXAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestListCommandAndActivity(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "act", 80, 12, "/bin/cat")
+	e.startSession(t, "hidden", 80, 12, "/bin/cat")
+	f := newWebFixture(t, e, []string{"act"}, nil)
+
+	status, _, body := f.get("/api/sessions", nil)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d %s", status, body)
+	}
+	s := string(body)
+	if !strings.Contains(s, `"currentCommand":"cat"`) {
+		t.Fatalf("list missing currentCommand: %s", s)
+	}
+	if strings.Contains(s, "hidden") {
+		t.Fatalf("unshared session leaked: %s", s)
+	}
+	if !strings.Contains(s, `"lastActivity":0`) {
+		t.Fatalf("first list lastActivity should be 0: %s", s)
+	}
+	e.sendLiteral(t, sid, "hello-activity")
+	waitCapture(t, e, sid, "hello-activity")
+	status, _, body = f.get("/api/sessions", nil)
+	if status != http.StatusOK || strings.Contains(string(body), `"lastActivity":0`) {
+		t.Fatalf("second list should report activity: %d %s", status, body)
+	}
+}
