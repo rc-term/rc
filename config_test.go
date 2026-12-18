@@ -163,3 +163,33 @@ func TestConfigJSONRoundTrip(t *testing.T) {
 		t.Fatalf("parsePollInterval = %v err=%v", d, err)
 	}
 }
+
+func TestValidateConfigReverseProxy(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ReverseProxy = true
+	cfg.PublicURL = "https://rc.example.com"
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("reverse_proxy https config rejected: %v", err)
+	}
+	invalid := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"with tls fields", func(c *Config) {
+			c.ReverseProxy = true
+			c.PublicURL = "https://rc.example.com"
+			c.TLSListen, c.TLSCert, c.TLSKey = "127.0.0.1:8788", "/tmp/cert.pem", "/tmp/key.pem"
+		}},
+		{"http public", func(c *Config) { c.ReverseProxy = true; c.PublicURL = "http://rc.example.com" }},
+		{"loopback http public", func(c *Config) { c.ReverseProxy = true; c.PublicURL = "http://127.0.0.1:8787" }},
+		{"loopback https public", func(c *Config) { c.ReverseProxy = true; c.PublicURL = "https://127.0.0.1:8787" }},
+		{"off https without tls", func(c *Config) { c.PublicURL = "https://rc.example.com" }},
+	}
+	for _, tc := range invalid {
+		c := DefaultConfig()
+		tc.mod(&c)
+		if err := ValidateConfig(c); err == nil {
+			t.Errorf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+}

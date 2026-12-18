@@ -263,21 +263,39 @@ func hostPart(hostport string) (string, bool) {
 }
 
 // validHost applies a per-listener host policy: the plain HTTP loopback
-// listener accepts loopback host names only; configured public hosts are only
-// accepted when the request arrived over TLS.
+// listener accepts loopback host names only, unless reverse_proxy mode is
+// enabled, in which case it accepts the exact allowlist (loopback names
+// plus configured public hosts). The TLS listener always accepts only the
+// allowlist.
 func (s *WebServer) validHost(hostport string, tlsConn bool) bool {
 	h, ok := hostPart(hostport)
 	if !ok {
 		return false
 	}
-	if !tlsConn {
-		return isLoopbackHostname(h)
+	if tlsConn || s.cfg.ReverseProxy {
+		_, allowed := s.allowed[h]
+		return allowed
+	}
+	return isLoopbackHostname(h)
+}
+
+// viaPublicProxy reports whether the request arrived on the plain listener
+// with an allowlisted public (non-loopback) Host while reverse_proxy mode
+// is enabled. HTTPS-ness is derived from configuration only; forwarded
+// headers are never consulted.
+func (s *WebServer) viaPublicProxy(r *http.Request) bool {
+	if r.TLS != nil || !s.cfg.ReverseProxy {
+		return false
+	}
+	h, ok := hostPart(r.Host)
+	if !ok || isLoopbackHostname(h) {
+		return false
 	}
 	_, allowed := s.allowed[h]
 	return allowed
 }
 
-func validOrigin(r *http.Request) bool {
+func (s *WebServer) validOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
@@ -289,6 +307,8 @@ func validOrigin(r *http.Request) bool {
 	wantScheme := "http"
 	if r.TLS != nil {
 		wantScheme = "https"
+	} else if s.viaPublicProxy(r) {
+		wantScheme = s.publicURL.Scheme
 	}
 	if !strings.EqualFold(u.Scheme, wantScheme) || !strings.EqualFold(u.Host, r.Host) || u.User != nil {
 		return false
@@ -297,12 +317,12 @@ func validOrigin(r *http.Request) bool {
 }
 
 func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w, r.TLS != nil)
+	setSecurityHeaders(w, r.TLS != nil || s.viaPublicProxy(r))
 	if !s.validHost(r.Host, r.TLS != nil) {
 		writeError(w, http.StatusForbidden, "invalid host")
 		return
 	}
-	if !validOrigin(r) {
+	if !s.validOrigin(r) {
 		writeError(w, http.StatusForbidden, "invalid origin")
 		return
 	}
@@ -468,7 +488,7 @@ func (s *WebServer) serveStatic(w http.ResponseWriter, r *http.Request, ct strin
 }
 
 func (s *WebServer) checkMutation(w http.ResponseWriter, r *http.Request) bool {
-	if r.Header.Get("Origin") == "" || !validOrigin(r) {
+	if r.Header.Get("Origin") == "" || !s.validOrigin(r) {
 		writeError(w, http.StatusForbidden, "missing or invalid origin")
 		return false
 	}
@@ -524,7 +544,7 @@ func (s *WebServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok
 		MaxAge:   maxAge,
 		Expires:  expires,
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   r.TLS != nil || s.viaPublicProxy(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 }

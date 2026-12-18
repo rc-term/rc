@@ -90,6 +90,10 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if cfgValid && cfg.ReverseProxy {
+		r.line("OK", "reverse-proxy", "plain loopback listener accepts allowlisted public hosts; keep it reachable only through a trusted loopback proxy")
+	}
+
 	if dirErr == nil && dirInfo.IsDir() && dirInfo.Mode().Perm()&0o077 == 0 {
 		if _, err := os.Stat(paths.State); err != nil {
 			if errors.Is(err, os.ErrNotExist) {

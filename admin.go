@@ -20,6 +20,7 @@ type AdminStatus struct {
 	StartedAt      time.Time `json:"started_at"`
 	Listen         string    `json:"listen"`
 	TLSListen      string    `json:"tls_listen,omitempty"`
+	ReverseProxy   bool      `json:"reverse_proxy,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -69,6 +70,7 @@ func (d *Daemon) status() AdminStatus {
 		StartedAt:      started,
 		Listen:         d.cfg.Listen,
 		TLSListen:      d.cfg.TLSListen,
+		ReverseProxy:   d.cfg.ReverseProxy,
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
 		Devices:        devices,

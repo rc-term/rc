@@ -262,6 +262,9 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	if st.TLSListen != "" {
 		fmt.Fprintf(stdout, "https:    https://%s (origin target)\n", st.TLSListen)
 	}
+	if st.ReverseProxy {
+		fmt.Fprintf(stdout, "proxy:    loopback reverse-proxy mode (no local TLS)\n")
+	}
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)

@@ -90,6 +90,7 @@ type Config struct {
 	TLSCert        string   `json:"tls_cert,omitempty"`
 	TLSKey         string   `json:"tls_key,omitempty"`
 	PublicHosts    []string `json:"public_hosts,omitempty"`
+	ReverseProxy   bool     `json:"reverse_proxy,omitempty"`
 	PollInterval   string   `json:"poll_interval,omitempty"`
 	MaxLines       int      `json:"max_lines,omitempty"`
 	MaxBytes       int      `json:"max_bytes,omitempty"`
@@ -314,7 +315,15 @@ func ValidateConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if u.Scheme == "https" {
+	if cfg.ReverseProxy {
+		if cfg.TLSListen != "" || cfg.TLSCert != "" || cfg.TLSKey != "" {
+			return errors.New("reverse_proxy must not be combined with tls_listen, tls_cert or tls_key")
+		}
+		if u.Scheme != "https" || isLoopbackHostname(hostFromURL(u)) {
+			return errors.New("reverse_proxy requires a non-loopback https public_url")
+		}
+	}
+	if u.Scheme == "https" && !cfg.ReverseProxy {
 		if cfg.TLSListen == "" || cfg.TLSCert == "" || cfg.TLSKey == "" {
 			return errors.New("https public_url requires tls_listen, tls_cert and tls_key")
 		}

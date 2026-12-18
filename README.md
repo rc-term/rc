@@ -223,14 +223,23 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    Do not use `noTLSVerify`; configure `caPool` or a publicly trusted certificate
    instead. Browser requests reach rc via HTTPS, so rc sets `Secure` cookies and
    HSTS and validates `Origin: https://rc.example.com` and the Host allowlist.
-   Pointing `cloudflared` at rc's plain HTTP listener is **not supported** and fails
-   closed on Origin/scheme validation; verified HTTPS to the loopback origin is
-   required so `Secure` cookies/HSTS/Origin checks stay sound without trusting
+   Pointing `cloudflared` at rc's plain HTTP listener fails closed on
+   Origin/scheme validation unless the opt-in `reverse_proxy` mode below is
+   enabled; otherwise verified HTTPS to the loopback origin is required so
+   `Secure` cookies/HSTS/Origin checks stay sound without trusting
    forwarded headers. The `cloudflared`↔Mac hop is local but TLS certificate
    validation remains mandatory; see [SECURITY.md](SECURITY.md) for the trust
    rationale. After connecting, verify `https://rc.example.com/pair` loads over
    valid TLS with no warnings and, on the origin, that TLS, `Host`, `Origin` and
    the certificate SAN all agree.
+   **Certificate-free alternative (opt-in):** if your tunnel daemon runs on the
+   same machine, set `"reverse_proxy": true` with an `https` `public_url` and no
+   `tls_*` fields, and point the ingress at the plain loopback listener
+   (`service: http://127.0.0.1:8787`). rc then derives HTTPS-ness from this
+   explicit configuration plus the exact Host allowlist — forwarded headers are
+   never trusted — and sets `Secure` cookies/HSTS for public-host requests.
+   The listener must stay loopback-only and reachable only through that proxy;
+   never expose it directly.
 7. **Validate** before exposing anything widely:
    ```sh
    cloudflared tunnel ingress validate
@@ -386,9 +395,11 @@ the external `ssh` process; monitor your own LaunchAgent/SSH logs.
   built in. Web Crypto application-layer encryption on top of TLS was rejected as
   redundant custom crypto.
 - Local HTTP (`127.0.0.1:8787`) is local-only; it accepts loopback Host names only
-  (`rc` refuses public Host values on the plain HTTP listener). Never forward it
-  through a tunnel or bind it to a LAN interface. Remote patterns target the
-  loopback HTTPS listener.
+  (`rc` refuses public Host values on the plain HTTP listener), except when
+  opt-in `reverse_proxy` mode explicitly allows the configured public hosts
+  behind a same-machine loopback proxy. Never forward it through a tunnel or
+  bind it to a LAN interface. Remote patterns target the loopback HTTPS
+  listener, or the plain listener only in that explicit proxy mode.
 
 ## Security and trust model
 
@@ -420,10 +431,12 @@ Key points:
 
 `~/.rc/config.json` keys (defaults): `listen` (`127.0.0.1:8787`), `public_url`
 (`http://127.0.0.1:8787`), `tls_listen`, `tls_cert`, `tls_key`, `public_hosts`,
+`reverse_proxy` (`false`; opt-in loopback-proxy mode: requires a non-loopback
+`https` `public_url`, no `tls_*` fields, and a loopback `listen`),
 `poll_interval` (`350ms`, min 50ms), `max_lines` (`2000`, 1–10000), `max_bytes`
 (`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`90`,
 1–3650), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
-require `https` `public_url` with loopback TLS; the TLS private key must be a
+require `https` `public_url` with loopback TLS or `reverse_proxy` mode; the TLS private key must be a
 regular file owned by you with no group/world permissions. Unknown fields,
 overly open permissions or invalid values fail closed. The daemon and
 `rc install` never modify your global tmux configuration.
