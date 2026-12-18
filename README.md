@@ -53,10 +53,11 @@ rc daemon                      run daemon in foreground (debug/development)
 
 rc run [--name NAME] [--detach] -- <command> [args...]
                                run command in a managed tmux session, share it, attach
-rc attach <session>            share an existing tmux session (no resize/restart)
-rc attach --pid <pid>          share the tmux session containing a process (ancestry)
+rc discover                    list local tmux sessions with commands and shared status
+rc attach [<session>]          share an existing tmux session by name (interactive selection in a terminal)
+rc attach --pid <pid>          share the tmux session containing a process (ancestry; advanced)
 rc unshare <session>           stop sharing a session
-rc list                        list shared sessions and active state
+rc list                        list shared sessions, then locally discoverable ones
 rc off                         revoke all devices, clear shares and close streams
                                (tmux sessions keep running)
 
@@ -73,7 +74,9 @@ non-rc session is never modified (use `--name` or `rc attach`). `--detach` creat
 and shares the session without attaching. `rc attach` only reads tmux metadata;
 it never attaches, resizes, restarts or terminates the target session. `rc attach
 --pid` walks process ancestry to find a tmux pane; it does not use debuggers,
-process injection or PTY hijacking and reports unsupported cases.
+process injection or PTY hijacking and reports unsupported cases. `rc discover`
+lists local tmux sessions with their current commands and shared status without
+sharing anything; sessions reach the phone only after an explicit `rc attach`.
 
 Underlying tmux invocations are documented in `PLAN.md`; set `RC_DEBUG=1` to
 print redacted tmux commands to stderr/daemon log (environment values and `rc

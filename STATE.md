@@ -165,8 +165,10 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
   (fail-closed launchctl verification), `start/stop/restart/status/doctor/daemon`,
   `run [--name] [--detach]` (private env snapshot + `__exec` helper with
   private-dir/owner/mode checks, cwd/env/args preservation, managed session reuse,
-  nested-tmux `switch-client`), `attach SESSION`, `attach --pid PID` (ps ancestry),
-  `unshare`, `list`, `pair`, `devices`, `revoke`, `off`, `version`; `RC_DEBUG=1`
+  nested-tmux `switch-client`), `discover` (local tmux list with current
+  commands and shared status, never auto-sharing), `attach [SESSION]`
+  (interactive TTY selection), `attach --pid PID` (ps ancestry; advanced),
+  `unshare`, `list` (shared + discoverable sections), `pair`, `devices`, `revoke`, `off`, `version`; `RC_DEBUG=1`
   redacted tmux invocation logging.
 - **PWA/UI**: responsive portrait/landscape, native light/dark, manifest/icons/
   Home Screen meta, no service worker, selectable `<pre>`, copy snapshot, Follow

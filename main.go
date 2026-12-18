@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -27,7 +30,8 @@ USAGE
 
 DAILY USE
   rc run [--name NAME] [--detach] -- <command> [args...]
-  rc attach <session> | rc attach --pid <pid>
+  rc discover
+  rc attach [<session>] | rc attach --pid <pid>
   rc unshare <session>
   rc list
   rc pair
@@ -47,6 +51,22 @@ SERVICE / LIFECYCLE (macOS launchd)
 Setup:  go build -trimpath -o rc . && ./rc install
 Then:   rc run <agent>   &&   rc pair
 `
+
+// cliStdin, stdinIsTTY and newLocalTmux are overridable in tests.
+var cliStdin io.Reader = os.Stdin
+
+var stdinIsTTY = func() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+var newLocalTmux = func() (*Tmux, error) {
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		return nil, errors.New("tmux not found in PATH; install tmux (e.g. brew install tmux)")
+	}
+	return &Tmux{Bin: bin, Timeout: defaultTmuxTimeout}, nil
+}
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
@@ -86,6 +106,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdRevoke(paths, args[1:], stdout, stderr)
 	case "off":
 		return cmdOff(paths, args[1:], stdout, stderr)
+	case "discover":
+		return cmdDiscover(paths, args[1:], stdout, stderr)
 	case "list":
 		return cmdList(paths, args[1:], stdout, stderr)
 	case "attach":
@@ -396,21 +418,196 @@ func cmdList(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
+	fmt.Fprintln(stdout, "Shared sessions:")
 	if len(resp.Sessions) == 0 {
 		fmt.Fprintln(stdout, "No shared sessions. Use 'rc run <command>' or 'rc attach <session>'.")
+	} else {
+		fmt.Fprintf(stdout, "%-28s  %-6s  %-10s  %-10s  %s\n", "NAME", "ID", "STATUS", "SIZE", "WINDOWS")
+		for _, s := range resp.Sessions {
+			status := "inactive"
+			size := "-"
+			if s.Active {
+				status = "active"
+				size = fmt.Sprintf("%dx%d", s.Width, s.Height)
+			}
+			fmt.Fprintf(stdout, "%-28s  %-6s  %-10s  %-10s  %d\n", truncateDisplay(s.Name, 28), s.ID, status, size, s.Windows)
+		}
+	}
+	rows, _, derr := discoverRows(paths)
+	fmt.Fprintln(stdout, "\nDiscoverable tmux sessions (not shared):")
+	if derr != nil {
+		fmt.Fprintf(stdout, "local discovery unavailable: %v\n", derr)
 		return 0
 	}
-	fmt.Fprintf(stdout, "%-28s  %-6s  %-10s  %-10s  %s\n", "NAME", "ID", "STATUS", "SIZE", "WINDOWS")
-	for _, s := range resp.Sessions {
-		status := "inactive"
-		size := "-"
-		if s.Active {
-			status = "active"
-			size = fmt.Sprintf("%dx%d", s.Width, s.Height)
+	var extra []discoverRow
+	for _, r := range rows {
+		if r.mark != "shared" {
+			extra = append(extra, r)
 		}
-		fmt.Fprintf(stdout, "%-28s  %-6s  %-10s  %-10s  %d\n", truncateDisplay(s.Name, 28), s.ID, status, size, s.Windows)
+	}
+	if len(extra) == 0 {
+		fmt.Fprintln(stdout, "None.")
+	} else {
+		printDiscoverRows(stdout, extra)
+		fmt.Fprintln(stdout, "Share one with: rc attach <session-name>")
 	}
 	return 0
+}
+
+type discoverRow struct {
+	raw  RawSession
+	mark string
+}
+
+func sortRawSessions(sessions []RawSession) {
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].Name == sessions[j].Name {
+			return sessions[i].ID < sessions[j].ID
+		}
+		return sessions[i].Name < sessions[j].Name
+	})
+}
+
+func shareMark(raw RawSession, shares []AdminSession) string {
+	for _, sh := range shares {
+		if sh.ID == raw.ID && sh.Created == raw.Created && sh.ServerPID == raw.ServerPID {
+			return "shared"
+		}
+	}
+	for _, sh := range shares {
+		if sh.ID == raw.ID {
+			return "stale share"
+		}
+	}
+	return "not shared"
+}
+
+func fetchShares(paths Paths) ([]AdminSession, error) {
+	client, err := newAdminClient(paths)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Sessions []AdminSession `json:"sessions"`
+	}
+	if err := client.do(http.MethodGet, "/admin/sessions", nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Sessions, nil
+}
+
+// discoverRows lists local tmux sessions and marks each against the
+// daemon's shared set when the daemon is reachable. The boolean reports
+// whether shared status is authoritative (daemon reachable).
+func discoverRows(paths Paths) ([]discoverRow, bool, error) {
+	tm, err := newLocalTmux()
+	if err != nil {
+		return nil, false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sessions, err := tm.ListSessions(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	sortRawSessions(sessions)
+	shares, serr := fetchShares(paths)
+	rows := make([]discoverRow, 0, len(sessions))
+	for _, s := range sessions {
+		mark := "unknown"
+		if serr == nil {
+			mark = shareMark(s, shares)
+		}
+		rows = append(rows, discoverRow{raw: s, mark: mark})
+	}
+	return rows, serr == nil, nil
+}
+
+func printDiscoverRows(w io.Writer, rows []discoverRow) {
+	fmt.Fprintf(w, "%-28s  %-6s  %-24s  %-12s  %-10s  %s\n", "NAME", "ID", "COMMAND", "SHARED", "SIZE", "WINDOWS")
+	for _, r := range rows {
+		size := "-"
+		if r.raw.Width > 0 {
+			size = fmt.Sprintf("%dx%d", r.raw.Width, r.raw.Height)
+		}
+		fmt.Fprintf(w, "%-28s  %-6s  %-24s  %-12s  %-10s  %d\n",
+			truncateDisplay(r.raw.Name, 28), r.raw.ID, truncateDisplay(r.raw.CurrentCommand, 24), r.mark, size, r.raw.Windows)
+	}
+}
+
+func cmdDiscover(paths Paths, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		fmt.Fprintf(stderr, "rc: discover takes no arguments\n")
+		return 2
+	}
+	rows, daemonOK, err := discoverRows(paths)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(stdout, "No tmux sessions found.")
+		return 0
+	}
+	printDiscoverRows(stdout, rows)
+	if !daemonOK {
+		fmt.Fprintln(stdout, "note: daemon not running, shared status unknown (run: rc start)")
+	}
+	return 0
+}
+
+func selectSessionInteractive(paths Paths, stdout, stderr io.Writer) (string, int) {
+	shares, err := fetchShares(paths)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\nrun 'rc install' or start the daemon first\n", err)
+		return "", 1
+	}
+	tm, err := newLocalTmux()
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return "", 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sessions, err := tm.ListSessions(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return "", 1
+	}
+	if len(sessions) == 0 {
+		fmt.Fprintln(stdout, "No tmux sessions found. Start one with 'rc run <command>'.")
+		return "", 1
+	}
+	sortRawSessions(sessions)
+	fmt.Fprintln(stdout, "Available tmux sessions:")
+	for i, s := range sessions {
+		size := "-"
+		if s.Width > 0 {
+			size = fmt.Sprintf("%dx%d", s.Width, s.Height)
+		}
+		fmt.Fprintf(stdout, " %2d. %s (%s, %s, %s) [%s]\n", i+1, s.Name, s.ID, truncateDisplay(s.CurrentCommand, 24), size, shareMark(s, shares))
+	}
+	fmt.Fprint(stdout, "Select a session by number or name (Enter to cancel): ")
+	line, _ := bufio.NewReader(cliStdin).ReadString('\n')
+	choice := strings.TrimSpace(line)
+	if choice == "" {
+		fmt.Fprintln(stderr, "rc: no session selected")
+		return "", 2
+	}
+	if n, aerr := strconv.Atoi(choice); aerr == nil {
+		if n < 1 || n > len(sessions) {
+			fmt.Fprintf(stderr, "rc: invalid selection %q\n", choice)
+			return "", 2
+		}
+		return sessions[n-1].Name, 0
+	}
+	for _, s := range sessions {
+		if s.Name == choice {
+			return choice, 0
+		}
+	}
+	fmt.Fprintf(stderr, "rc: unknown session %q\n", choice)
+	return "", 2
 }
 
 func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
@@ -440,9 +637,29 @@ func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
 			session = args[i]
 		}
 	}
-	if (session == "") == (pid == 0) {
-		fmt.Fprintf(stderr, "rc: usage: rc attach <session> | rc attach --pid <pid>\n")
+	if session != "" && pid != 0 {
+		fmt.Fprintf(stderr, "rc: usage: rc attach [<session>] | rc attach --pid <pid>\n")
 		return 2
+	}
+	if session == "" && pid == 0 {
+		if !stdinIsTTY() {
+			rows, _, derr := discoverRows(paths)
+			switch {
+			case derr != nil:
+				fmt.Fprintf(stdout, "local discovery unavailable: %v\n", derr)
+			case len(rows) == 0:
+				fmt.Fprintln(stdout, "No tmux sessions found.")
+			default:
+				printDiscoverRows(stdout, rows)
+			}
+			fmt.Fprintln(stderr, "rc: usage: rc attach <session> | rc attach --pid <pid> (run in a terminal for interactive selection)")
+			return 2
+		}
+		name, code := selectSessionInteractive(paths, stdout, stderr)
+		if code != 0 {
+			return code
+		}
+		session = name
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
@@ -531,9 +748,9 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\nrun 'rc install' or start the daemon first\n", err)
 		return 1
 	}
-	tmuxBin, err := exec.LookPath("tmux")
+	tm, err := newLocalTmux()
 	if err != nil {
-		fmt.Fprintf(stderr, "rc: tmux not found in PATH; install tmux (e.g. brew install tmux)\n")
+		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
 	cmdPath, err := exec.LookPath(command)
@@ -561,7 +778,6 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: resolve rc executable: %v\n", err)
 		return 1
 	}
-	tm := &Tmux{Bin: tmuxBin, Timeout: defaultTmuxTimeout}
 	if os.Getenv("RC_DEBUG") == "1" {
 		tm.DebugLog = func(cmd string) { fmt.Fprintf(stderr, "rc: tmux %s\n", cmd) }
 	}

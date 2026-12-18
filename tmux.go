@@ -55,14 +55,15 @@ type SessionMeta struct {
 }
 
 type RawSession struct {
-	ID        string
-	Name      string
-	Attached  int
-	Windows   int
-	Created   int64
-	ServerPID int
-	Width     int
-	Height    int
+	ID             string
+	Name           string
+	Attached       int
+	Windows        int
+	Created        int64
+	ServerPID      int
+	Width          int
+	Height         int
+	CurrentCommand string
 }
 
 type tmuxError struct {
@@ -306,7 +307,7 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 	if len(sessions) == 0 {
 		return []RawSession{}, nil
 	}
-	pout, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_width}\t#{pane_height}")
+	pout, err := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}")
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			return sessions, nil
@@ -315,12 +316,14 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 	}
 	gotActive := make(map[string]bool)
 	gotAny := make(map[string]bool)
+	gotCmdActive := make(map[string]bool)
+	gotCmdAny := make(map[string]bool)
 	for _, line := range strings.Split(strings.TrimSuffix(string(pout), "\n"), "\n") {
 		if line == "" {
 			continue
 		}
 		parts := strings.Split(line, "\t")
-		if len(parts) != 5 || !sessionIDRe.MatchString(parts[0]) {
+		if len(parts) != 6 || !sessionIDRe.MatchString(parts[0]) {
 			return nil, errors.New("tmux: malformed pane list")
 		}
 		idx, ok := byID[parts[0]]
@@ -339,6 +342,14 @@ func (t *Tmux) ListSessions(ctx context.Context) ([]RawSession, error) {
 		if !gotAny[parts[0]] && sessions[idx].Width == 0 {
 			sessions[idx].Width, sessions[idx].Height = w, h
 			gotAny[parts[0]] = true
+		}
+		if parts[1] == "1" && parts[2] == "1" && !gotCmdActive[parts[0]] {
+			sessions[idx].CurrentCommand = parts[5]
+			gotCmdActive[parts[0]] = true
+		}
+		if !gotCmdAny[parts[0]] && sessions[idx].CurrentCommand == "" {
+			sessions[idx].CurrentCommand = parts[5]
+			gotCmdAny[parts[0]] = true
 		}
 	}
 	return sessions, nil

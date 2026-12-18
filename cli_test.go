@@ -65,6 +65,12 @@ func TestResolvePathsEnvOverrides(t *testing.T) {
 }
 
 func TestCLICommandsWithoutDaemon(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	oldTTY, oldStdin, oldTmux := stdinIsTTY, cliStdin, newLocalTmux
+	stdinIsTTY = func() bool { return false }
+	cliStdin = strings.NewReader("")
+	newLocalTmux = func() (*Tmux, error) { return e.tm, nil }
+	defer func() { stdinIsTTY, cliStdin, newLocalTmux = oldTTY, oldStdin, oldTmux }()
 	paths := testDaemonPaths(t)
 	var out, errOut bytes.Buffer
 	if code := cmdStatus(paths, &out, &errOut); code != 1 {
@@ -399,5 +405,146 @@ func TestWaitHelpersBoundedWithHangingSocket(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
 		t.Fatalf("waitForDaemonGone exceeded outer deadline: %s", elapsed)
+	}
+}
+
+func stubCLIEnv(t *testing.T, e *tmuxTestEnv, tty bool, stdin string) {
+	t.Helper()
+	oldTTY, oldStdin, oldTmux := stdinIsTTY, cliStdin, newLocalTmux
+	stdinIsTTY = func() bool { return tty }
+	cliStdin = strings.NewReader(stdin)
+	newLocalTmux = func() (*Tmux, error) { return e.tm, nil }
+	t.Cleanup(func() { stdinIsTTY, cliStdin, newLocalTmux = oldTTY, oldStdin, oldTmux })
+}
+
+func TestDiscoverAndListDistinguishShared(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	alphaID := e.startSession(t, "alpha", 80, 12, "/bin/cat")
+	e.startSession(t, "beta", 80, 12, "/bin/sleep", "30")
+	paths := testDaemonPaths(t)
+	stubCLIEnv(t, e, false, "")
+	var out, errOut bytes.Buffer
+
+	// Without a daemon, discovery works locally with unknown status.
+	if code := cmdDiscover(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("discover without daemon code=%d err=%q", code, errOut.String())
+	}
+	if s := out.String(); !strings.Contains(s, "alpha") || !strings.Contains(s, "unknown") || !strings.Contains(s, "daemon not running") {
+		t.Fatalf("discover without daemon out=%q", s)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw, err := e.tm.ListSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range raw {
+		if r.ID == alphaID {
+			found = true
+			if r.CurrentCommand != "cat" {
+				t.Fatalf("alpha command = %q, want cat", r.CurrentCommand)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("alpha not in ListSessions")
+	}
+
+	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, []string{"alpha"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared alpha") {
+		t.Fatalf("attach by name code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := cmdDiscover(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("discover code=%d err=%q", code, errOut.String())
+	}
+	s := out.String()
+	for _, want := range []string{"alpha", alphaID, "cat", "beta", "sleep", "not shared"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("discover missing %q in %q", want, s)
+		}
+	}
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, "alpha") && !strings.Contains(line, "shared") {
+			t.Fatalf("alpha row not marked shared: %q", line)
+		}
+		if strings.Contains(line, "beta") && !strings.Contains(line, "not shared") {
+			t.Fatalf("beta row not marked not shared: %q", line)
+		}
+	}
+	out.Reset()
+	if code := cmdList(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("list code=%d err=%q", code, errOut.String())
+	}
+	sharedPart, discoverPart, ok := strings.Cut(out.String(), "Discoverable tmux sessions")
+	if !ok {
+		t.Fatalf("list missing discoverable section: %q", out.String())
+	}
+	if !strings.Contains(sharedPart, "alpha") {
+		t.Fatalf("shared section missing alpha: %q", sharedPart)
+	}
+	if strings.Contains(discoverPart, "alpha") {
+		t.Fatalf("alpha leaked into discoverable: %q", discoverPart)
+	}
+	if !strings.Contains(discoverPart, "beta") {
+		t.Fatalf("discoverable missing beta: %q", discoverPart)
+	}
+}
+
+func TestAttachInteractiveSelection(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	e.startSession(t, "alpha", 80, 12, "/bin/cat")
+	e.startSession(t, "beta", 80, 12, "/bin/sleep", "30")
+	paths := testDaemonPaths(t)
+	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	var out, errOut bytes.Buffer
+
+	stubCLIEnv(t, e, true, "2\n")
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared beta") {
+		t.Fatalf("interactive by number code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	stubCLIEnv(t, e, true, "alpha\n")
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared alpha") {
+		t.Fatalf("interactive by name code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	stubCLIEnv(t, e, true, "alpha\n")
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already shared") {
+		t.Fatalf("interactive already shared code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	stubCLIEnv(t, e, true, "9\n")
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 2 {
+		t.Fatalf("interactive invalid code=%d want 2 out=%q err=%q", code, out.String(), errOut.String())
+	}
+	stubCLIEnv(t, e, true, "\n")
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 2 {
+		t.Fatalf("interactive cancel code=%d want 2", code)
+	}
+	stubCLIEnv(t, e, false, "")
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 2 || !strings.Contains(out.String(), "alpha") || !strings.Contains(errOut.String(), "usage") {
+		t.Fatalf("non-tty attach code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestAttachInteractiveNoSessions(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	stubCLIEnv(t, e, true, "1\n")
+	var out, errOut bytes.Buffer
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 1 || !strings.Contains(out.String(), "No tmux sessions found") {
+		t.Fatalf("empty interactive code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
