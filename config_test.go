@@ -168,6 +168,7 @@ func TestValidateConfigReverseProxy(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ReverseProxy = true
 	cfg.PublicURL = "https://rc.example.com"
+	cfg.PublicHosts = []string{"rc.example.com"}
 	if err := ValidateConfig(cfg); err != nil {
 		t.Fatalf("reverse_proxy https config rejected: %v", err)
 	}

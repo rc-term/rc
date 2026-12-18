@@ -340,7 +340,7 @@ func ValidateConfig(cfg Config) error {
 		if strings.ContainsAny(norm, ":") && net.ParseIP(norm) == nil {
 			return fmt.Errorf("invalid public_hosts entry %q", h)
 		}
-		if !isLoopbackHostname(norm) && (u.Scheme != "https" || cfg.TLSListen == "") {
+		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && !cfg.ReverseProxy)) {
 			return errors.New("non-loopback public_hosts require an https public_url with local TLS")
 		}
 		hosts[norm] = struct{}{}
