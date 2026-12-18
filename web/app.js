@@ -13,6 +13,7 @@
   const pasteMode = $('pasteMode');
   const staleBadge = $('staleBadge');
   const followBtn = $('follow');
+  const wrapBtn = $('wrap');
   const actionButtons = Array.from(document.querySelectorAll('.composer button'));
 
   let sessions = [];
@@ -26,6 +27,8 @@
   let firstSnapshot = true;
   let followOutput = true;
   let pendingSnapshot = null;
+  let selecting = false;
+  let wrapOn = window.matchMedia('(max-width: 699px), (orientation: landscape) and (max-height: 520px)').matches;
   let recentRequestIds = [];
 
   function setStatus(text, kind) {
@@ -56,6 +59,16 @@
   function updateFollowButton() {
     followBtn.setAttribute('aria-pressed', followOutput ? 'true' : 'false');
     followBtn.textContent = followOutput ? 'Follow: on' : 'Follow: off';
+  }
+
+  function applyWrap() {
+    terminal.classList.toggle('nowrap', !wrapOn);
+    wrapBtn.textContent = wrapOn ? 'Wrap: on' : 'Wrap: off';
+    wrapBtn.setAttribute('aria-pressed', wrapOn ? 'true' : 'false');
+  }
+
+  function isAtBottom() {
+    return terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight < 48;
   }
 
   function newRequestId() {
@@ -129,7 +142,7 @@
 
   function applySnapshotNow(snap) {
     const text = typeof snap.text === 'string' ? snap.text : '';
-    const atBottom = terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight < 48;
+    const atBottom = isAtBottom();
     const oldTop = terminal.scrollTop;
     snapshotText = text;
     terminal.textContent = text;
@@ -149,23 +162,47 @@
     setStale(false);
   }
 
+  function flushPending() {
+    if (!pendingSnapshot || selecting || hasTerminalSelection()) return;
+    if (!followOutput && !isAtBottom()) return;
+    const snap = pendingSnapshot;
+    pendingSnapshot = null;
+    setFeedback('');
+    applySnapshotNow(snap);
+  }
+
   function applySnapshot(snap) {
-    if (hasTerminalSelection()) {
+    if (selecting || hasTerminalSelection()) {
       pendingSnapshot = snap;
       setFeedback('New output paused while text is selected.', 'warn');
+      return;
+    }
+    if (!followOutput && !isAtBottom()) {
+      pendingSnapshot = snap;
+      setFeedback('New output paused while reading history. Scroll to the bottom or turn Follow on.', 'warn');
       return;
     }
     applySnapshotNow(snap);
   }
 
   document.addEventListener('selectionchange', () => {
-    if (!hasTerminalSelection() && pendingSnapshot) {
-      const snap = pendingSnapshot;
-      pendingSnapshot = null;
-      applySnapshotNow(snap);
-      setFeedback('');
-    }
+    if (!hasTerminalSelection()) flushPending();
   });
+
+  terminal.addEventListener('pointerdown', () => { selecting = true; });
+  window.addEventListener('pointerup', () => { selecting = false; });
+  window.addEventListener('pointercancel', () => { selecting = false; });
+
+  terminal.addEventListener('scroll', () => {
+    if (!isAtBottom()) {
+      if (followOutput) {
+        followOutput = false;
+        updateFollowButton();
+      }
+      return;
+    }
+    flushPending();
+  }, { passive: true });
 
   function connect(id) {
     teardown();
@@ -272,7 +309,13 @@
     updateFollowButton();
     if (followOutput) {
       terminal.scrollTop = terminal.scrollHeight;
+      flushPending();
     }
+  });
+
+  wrapBtn.addEventListener('click', () => {
+    wrapOn = !wrapOn;
+    applyWrap();
   });
 
   document.addEventListener('visibilitychange', () => {
@@ -280,23 +323,28 @@
   });
 
   $('copy').addEventListener('click', async () => {
-    if (!snapshotText) {
+    const sel = window.getSelection ? window.getSelection() : null;
+    const selected = sel && !sel.isCollapsed &&
+      (terminal.contains(sel.anchorNode) || terminal.contains(sel.focusNode)) ? sel.toString() : '';
+    const text = selected || snapshotText;
+    if (!text) {
       setError('Nothing to copy');
       return;
     }
+    const doneMsg = selected ? 'Selected text copied.' : 'Snapshot copied.';
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(snapshotText);
+        await navigator.clipboard.writeText(text);
       } else {
-        fallbackCopy(snapshotText);
+        fallbackCopy(text);
       }
       setError('');
-      setFeedback('Snapshot copied.', 'ok');
+      setFeedback(doneMsg, 'ok');
     } catch (_) {
       try {
-        fallbackCopy(snapshotText);
+        fallbackCopy(text);
         setError('');
-        setFeedback('Snapshot copied.', 'ok');
+        setFeedback(doneMsg, 'ok');
       } catch (__) {
         setError('Copy failed');
       }
@@ -403,5 +451,6 @@
   $('right').addEventListener('click', () => sendKey('right'));
 
   updateFollowButton();
+  applyWrap();
   refresh(false);
 })();

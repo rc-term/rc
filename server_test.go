@@ -1293,3 +1293,21 @@ func TestPasteRefusedInCopyModeWithSelection(t *testing.T) {
 		t.Fatalf("paste after clearing selection = %d %s, want 200", status, body)
 	}
 }
+
+func TestMobileUXAssets(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	if !strings.Contains(string(f.web.indexHTML), `id="wrap"`) {
+		t.Fatal("index missing wrap toggle")
+	}
+	css := string(f.web.appCSS)
+	if !strings.Contains(css, "pre-wrap") || !strings.Contains(css, ".terminal.nowrap") {
+		t.Fatal("css missing wrap rules")
+	}
+	js := string(f.web.appJS)
+	for _, needle := range []string{"flushPending", "isAtBottom", "Selected text copied.", "pointerdown", "reading history"} {
+		if !strings.Contains(js, needle) {
+			t.Fatalf("app.js missing %q", needle)
+		}
+	}
+}

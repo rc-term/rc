@@ -288,8 +288,8 @@ sampled separately):
   snapshot until cleanup; machine reboot kills tmux sessions (launchd restarts
   daemon; devices/shares/config persist).
 - Snapshot rendering is not a terminal emulator; alternate-screen/TUI scrollback
-  limitations; phone-width viewports soft-wrap snapshot lines while wider
-  viewports keep exact columns; local input concurrent with remote input is not atomic; uncertain
+  limitations; phone-width viewports soft-wrap snapshot lines (Wrap toggle
+  restores exact columns) while wider viewports keep exact columns; local input concurrent with remote input is not atomic; uncertain
   lost-response manual retry with a new id can duplicate (UI warns/no auto-retry).
 - launchd install macOS-only; Linux daemon/CLI best-effort without systemd helper.
   `govulncheck` unavailable/not installed. No real browser/Safari automation in Go

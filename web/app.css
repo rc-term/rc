@@ -203,6 +203,7 @@ textarea {
 @media (max-width: 699px), (orientation: landscape) and (max-height: 520px) {
   .terminal { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
+.terminal.nowrap { white-space: pre; overflow-wrap: normal; }
 @media (min-width: 700px) {
   main { max-width: 980px; width: 100%; margin: 0 auto; }
   .terminal { font-size: 14px; }

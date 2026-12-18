@@ -127,7 +127,11 @@ The web API never exposes device/pair/share administration endpoints.
 - **Follow: on/off** controls auto-scrolling. If you scroll up or select text,
   output updates preserve your position; while a text selection is active, new
   snapshots are held and applied when the selection collapses, so reading/copying
-  is not disrupted. A **stale** badge and dimmed terminal appear on disconnect.
+  is not disrupted. Scrolling away from the bottom turns Follow off and holds
+  updates until you return to the bottom; **Wrap: on/off** switches soft-wrapping
+  off to restore exact terminal columns (with horizontal scrolling). The copy
+  button copies the current terminal selection when there is one, otherwise the
+  whole snapshot. A **stale** badge and dimmed terminal appear on disconnect.
 - Multiline composer supports long pasted reports. **Paste** sends literal text
   without Enter; **Enter** is a separate button. Esc, Ctrl+C, Tab and arrow keys
   are explicit buttons. Multiline paste requires the target application to enable
