@@ -1264,3 +1264,32 @@ func TestReverseProxyMode(t *testing.T) {
 		t.Fatalf("proxy off public host = %d, want 403", status)
 	}
 }
+
+func TestPasteRefusedInCopyModeWithSelection(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "copymode", 80, 12, "/bin/sh", "-c", `printf "alpha beta\n"; exec cat`)
+	f := newWebFixture(t, e, []string{"copymode"}, nil)
+	meta, err := f.tm.SessionMeta(context.Background(), sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustRaw(t, "copy-mode", "-t", meta.PaneID)
+	e.mustRaw(t, "send-keys", "-t", meta.PaneID, "-X", "begin-selection")
+	e.mustRaw(t, "send-keys", "-t", meta.PaneID, "-X", "next-word-end")
+
+	pastePath := "/api/sessions/" + url.PathEscape(sid) + "/paste"
+	status, _, body := f.post(pastePath, `{"text":"nope"}`, nil)
+	if status != http.StatusConflict || !strings.Contains(string(body), "copy mode") {
+		t.Fatalf("paste with selection = %d %s, want 409 copy mode", status, body)
+	}
+	out := e.mustRaw(t, "display-message", "-p", "-t", meta.PaneID, "#{pane_in_mode}\t#{selection_active}")
+	if !strings.HasPrefix(out, "1\t1") {
+		t.Fatalf("selection not preserved: %q", out)
+	}
+
+	e.mustRaw(t, "send-keys", "-t", meta.PaneID, "-X", "clear-selection")
+	status, _, body = f.post(pastePath, `{"text":"yes"}`, nil)
+	if status != http.StatusOK {
+		t.Fatalf("paste after clearing selection = %d %s, want 200", status, body)
+	}
+}

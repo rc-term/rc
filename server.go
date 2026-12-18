@@ -666,6 +666,8 @@ func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (s *WebServer) writeSessionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errCopyModeSelection):
+		writeError(w, http.StatusConflict, "pane is in tmux copy mode with an active selection")
 	case errors.Is(err, errForbidden), errors.Is(err, errNotFound):
 		writeError(w, http.StatusNotFound, "session not found")
 	case errors.Is(err, errInvalidID):

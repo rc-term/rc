@@ -200,6 +200,9 @@ textarea {
 .pair-card form { display: flex; flex-direction: column; gap: 8px; }
 .pair-card label { font-size: 13px; color: var(--muted); }
 .pair-card input { min-height: 44px; padding: 8px 10px; font-size: 16px; }
+@media (max-width: 699px), (orientation: landscape) and (max-height: 520px) {
+  .terminal { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
 @media (min-width: 700px) {
   main { max-width: 980px; width: 100%; margin: 0 auto; }
   .terminal { font-size: 14px; }

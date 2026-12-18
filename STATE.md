@@ -145,16 +145,21 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
   Tunnel Free recommended external Quick Start (user-owned account/domain/tunnel/
   credentials/DNS/ingress/Access/persistent `cloudflared` LaunchAgent) with
   generic placeholders; external OpenSSH reverse-forward command/LaunchAgent
-  alternative; mandatory loopback HTTPS/TLS 1.3 origin (validated cert/hosts,
-  regular owned 0600 key, no `InsecureSkipVerify`); plain HTTP loopback accepts
-  loopback Host names only; rc never creates tunnels/exposes itself/DNS.
+  alternative; loopback HTTPS/TLS 1.3 origin by default (validated cert/hosts,
+  regular owned 0600 key, no `InsecureSkipVerify`); opt-in `reverse_proxy`
+  mode for same-machine proxies (explicit config, loopback listener, exact
+  host allowlist, configuration-derived scheme/`Secure` cookies, forwarded
+  headers never trusted); plain HTTP loopback accepts loopback Host names
+  only when proxy mode is off; rc never creates tunnels/exposes itself/DNS.
 - **Terminal safety**: pinned session identity (tmux server PID + session ID +
   creation time + name), live revalidation per request/poll/pre-input, exact
   identity share for `rc run`, per-session input mutex, auth gate, transactional
   state mutations, bounded request-id dedupe with fingerprint/conflict, paste via
   stdin `load-buffer` + `paste-buffer -p -r -d` with default tmux sanitization,
   no Enter appended, CR/NUL rejected, multiline only with bracketed paste,
-  whitelisted keys, bounded output/body/timeouts, fixed tmux command surface.
+  whitelisted keys, bounded output/body/timeouts, fixed tmux command surface;
+  remote input exits tmux copy mode only without an active local selection
+  and is refused (`409`) with one.
 - **CLI/lifecycle**: `install` (sudo-free, user-local bin, LaunchAgent
   RunAtLoad/KeepAlive/Umask 077/minimal PATH, tmux check), `uninstall [--purge]`
   (fail-closed launchctl verification), `start/stop/restart/status/doctor/daemon`,
@@ -194,12 +199,12 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
 
 ```sh
 gofmt -l .                         # clean
-go test -count=1 ./...              # PASS (~16.3s; TestResolveSessionNameAndPID skips only if ps unavailable)
-go test -count=1 -race ./...        # PASS (~18.3s)
+go test -count=1 ./...              # PASS (~17.5s; TestResolveSessionNameAndPID skips only if ps unavailable)
+go test -count=1 -race ./...        # PASS (~19.9s)
 go vet ./...                        # clean
 go test -count=1 -coverprofile=/tmp/rc-cover.out ./...
-go tool cover -func=/tmp/rc-cover.out | tail -1      # 78.4% statements
-go build -trimpath -o /tmp/rc-final . # 11,899,106 bytes, Mach-O arm64
+go tool cover -func=/tmp/rc-cover.out | tail -1      # 78.6% statements
+go build -trimpath -o /tmp/rc-final . # 11,899,282 bytes, Mach-O arm64
 go list -m all                      # rc only
 go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./... | sort -u  # rc
 # bounded fuzz (each 2s, all PASS):
@@ -220,15 +225,19 @@ go test -run='^$' -fuzz='^FuzzDecodeEnv$' -fuzztime=2s .
   Host mismatch body, loopback-only HTTP Host policy, trailing JSON, private-dir
   `__exec`, daemon lock lifecycle, post-create tmux cleanup (including
   `MarkManaged` failure), plus prior auth/enrollment/CSRF/injection/XSS/limits/
-  TLS/concurrency/store tests and docs audit.
+  TLS/concurrency/store tests and docs audit, plus reverse-proxy matrix
+  (config fail-closed cases, public-host accept, unknown-host/spoofed-Origin
+  rejection, Secure-cookie semantics, proxy-off rejection) and the tmux
+  copy-mode input guard (exit without selection, refusal preserving an
+  active selection, server `409`).
 - Manual smoke in isolated env performed earlier; no default session touched.
 
 ## Sizes (final delta candidate)
 
-- Source LOC: **6,535** (`5,734` Go non-test + `801` frontend HTML/CSS/JS/manifest;
+- Source LOC: **6,608** (`5,804` Go non-test + `804` frontend HTML/CSS/JS/manifest;
   `wc -l`).
-- Test LOC: **5,684**.
-- Binary: **11,899,106 bytes** (~11.35 MiB), darwin/arm64, `go build -trimpath`.
+- Test LOC: **5,888**.
+- Binary: **11,899,282 bytes** (~11.35 MiB), darwin/arm64, `go build -trimpath`.
 - Repository size: measured after final commit and reported in handoff.
 
 ## Measured resource usage (post-remediation, isolated tmux, 8-core arm64)
@@ -264,8 +273,9 @@ sampled separately):
 - No built-in tunnel supervisor: Cloudflare Tunnel and external OpenSSH services
   are user-managed/external; rc status/doctor do not monitor them. Cloudflare edge
   is trusted for browser TLS termination/plaintext/metadata in that mode; external
-  OpenSSH+TLS keeps relay to ciphertext. Mandatory loopback HTTPS origin is kept;
-  loopback HTTP behind a proxy is unsupported/fails Origin validation. Relay/DNS/
+  OpenSSH+TLS keeps relay to ciphertext. Loopback HTTPS origin remains the
+  default; opt-in `reverse_proxy` mode supports a same-machine loopback
+  proxy without local certificates. Relay/DNS/
   certificate/Cloudflare credentials are deployment responsibilities outside repo.
 - Local loopback HTTP cookie is not `Secure` (loopback only); remote uses HTTPS.
 - Global rate limits can temporarily throttle legitimate users during abuse; no
@@ -278,7 +288,8 @@ sampled separately):
   snapshot until cleanup; machine reboot kills tmux sessions (launchd restarts
   daemon; devices/shares/config persist).
 - Snapshot rendering is not a terminal emulator; alternate-screen/TUI scrollback
-  limitations; local input concurrent with remote input is not atomic; uncertain
+  limitations; phone-width viewports soft-wrap snapshot lines while wider
+  viewports keep exact columns; local input concurrent with remote input is not atomic; uncertain
   lost-response manual retry with a new id can duplicate (UI warns/no auto-retry).
 - launchd install macOS-only; Linux daemon/CLI best-effort without systemd helper.
   `govulncheck` unavailable/not installed. No real browser/Safari automation in Go

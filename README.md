@@ -121,7 +121,9 @@ The web API never exposes device/pair/share administration endpoints.
 - Mobile-first layout for iPhone portrait and landscape; native light/dark CSS
   (`prefers-color-scheme`); installable Home Screen metadata/manifest/icons.
 - Terminal output is tmux-rendered plain text (`<pre>`), selectable/copyable;
-  **Copy snapshot** copies the whole snapshot.
+  **Copy snapshot** copies the whole snapshot. On phone-width viewports
+  snapshot lines soft-wrap instead of requiring horizontal scrolling; wider
+  viewports keep exact pane columns.
 - **Follow: on/off** controls auto-scrolling. If you scroll up or select text,
   output updates preserve your position; while a text selection is active, new
   snapshots are held and applied when the selection collapses, so reading/copying
@@ -130,7 +132,10 @@ The web API never exposes device/pair/share administration endpoints.
   without Enter; **Enter** is a separate button. Esc, Ctrl+C, Tab and arrow keys
   are explicit buttons. Multiline paste requires the target application to enable
   bracketed paste; otherwise it is refused (`409`) rather than risking accidental
-  submission. CR and NUL are rejected.
+  submission. CR and NUL are rejected. If the pane is in tmux copy mode,
+  Paste/keys exit it only when no local selection is active; with an active
+  selection input is refused (`409`) so remote text never becomes copy-mode
+  keystrokes and the selection survives.
 - Feedback distinguishes accepted (`Pasted without submitting`), rejected (server
   error message) and uncertain delivery (network failure: *check the terminal
   before retrying; input was not auto-retried*). The composer text is preserved

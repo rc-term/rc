@@ -28,9 +28,10 @@ var (
 )
 
 var (
-	errNotFound   = errors.New("tmux target not found")
-	errInvalidID  = errors.New("invalid tmux id")
-	errInvalidKey = errors.New("invalid key")
+	errNotFound          = errors.New("tmux target not found")
+	errInvalidID         = errors.New("invalid tmux id")
+	errInvalidKey        = errors.New("invalid key")
+	errCopyModeSelection = errors.New("tmux copy mode with active selection")
 )
 
 // Tmux is a thin, argv-only wrapper around the tmux binary. It never invokes a
@@ -502,12 +503,38 @@ func nextBufferName() string {
 	return fmt.Sprintf("rc-%d-%d", os.Getpid(), bufferSeq.Add(1))
 }
 
+// guardCopyModeInput keeps remote input out of tmux copy mode. A pane in
+// copy mode without a selection is exited so input reaches the program;
+// with an active local selection the input is refused instead of being
+// interpreted as copy-mode keystrokes or destroying the selection.
+func (t *Tmux) guardCopyModeInput(ctx context.Context, paneID string) error {
+	out, err := t.run(ctx, nil, "display-message", "-p", "-t", paneID, "#{pane_in_mode}\t#{selection_active}")
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(strings.TrimSuffix(string(out), "\n"), "\t")
+	if len(parts) != 2 {
+		return errors.New("tmux: malformed pane mode")
+	}
+	if parts[0] != "1" {
+		return nil
+	}
+	if parts[1] == "1" {
+		return errCopyModeSelection
+	}
+	_, err = t.run(ctx, nil, "copy-mode", "-t", paneID, "-q")
+	return err
+}
+
 // Paste loads text through stdin into a uniquely named tmux buffer and pastes
 // it literally with bracketed paste semantics when supported, preserving LF.
 // No Enter is appended and tmux control-character sanitization is kept enabled.
 func (t *Tmux) Paste(ctx context.Context, paneID, text string) error {
 	if !paneIDRe.MatchString(paneID) {
 		return errInvalidID
+	}
+	if err := t.guardCopyModeInput(ctx, paneID); err != nil {
+		return err
 	}
 	name := nextBufferName()
 	if _, err := t.run(ctx, []byte(text), "load-buffer", "-b", name, "-"); err != nil {
@@ -546,6 +573,9 @@ func (t *Tmux) SendKey(ctx context.Context, paneID, key string) error {
 	name, ok := keyNames[key]
 	if !ok {
 		return errInvalidKey
+	}
+	if err := t.guardCopyModeInput(ctx, paneID); err != nil {
+		return err
 	}
 	_, err := t.run(ctx, nil, "send-keys", "-t", paneID, name)
 	return err

@@ -366,3 +366,89 @@ func TestRedactDebugArgs(t *testing.T) {
 		t.Fatalf("debug log empty: %v", logged)
 	}
 }
+
+func TestTmuxCopyModeGuard(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	paneModes := func(paneID string) (string, string) {
+		out := e.mustRaw(t, "display-message", "-p", "-t", paneID, "#{pane_in_mode}\t#{selection_active}")
+		inMode, sel, ok := strings.Cut(strings.TrimSuffix(out, "\n"), "\t")
+		if !ok {
+			t.Fatalf("pane mode = %q", out)
+		}
+		return inMode, sel
+	}
+
+	// Copy mode without a selection: paste exits the mode and is delivered.
+	fileA := filepath.Join(e.dir, "guard-a.txt")
+	sidA := e.startSession(t, "guard-a", 80, 12, "/bin/sh", "-c", `cat > "$1"`, "sh", fileA)
+	metaA, err := e.tm.SessionMeta(ctx, sidA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustRaw(t, "copy-mode", "-t", metaA.PaneID)
+	if inMode, _ := paneModes(metaA.PaneID); inMode != "1" {
+		t.Fatal("setup: not in copy mode")
+	}
+	if err := e.tm.Paste(ctx, metaA.PaneID, "guard-ok"); err != nil {
+		t.Fatalf("Paste in copy mode: %v", err)
+	}
+	if inMode, _ := paneModes(metaA.PaneID); inMode != "0" {
+		t.Fatal("paste did not exit copy mode")
+	}
+	e.sendKey(t, metaA.PaneID, "C-d")
+	waitFor(t, 3*time.Second, func() bool {
+		b, err := os.ReadFile(fileA)
+		return err == nil && string(b) == "guard-ok"
+	}, "guard paste delivered")
+
+	// Copy mode with an active selection: paste and keys are refused and
+	// the selection (and mode) survive untouched.
+	fileB := filepath.Join(e.dir, "guard-b.txt")
+	sidB := e.startSession(t, "guard-b", 80, 12, "/bin/sh", "-c", `printf "alpha beta\n"; cat > "$1"`, "sh", fileB)
+	metaB, err := e.tm.SessionMeta(ctx, sidB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustRaw(t, "copy-mode", "-t", metaB.PaneID)
+	e.mustRaw(t, "send-keys", "-t", metaB.PaneID, "-X", "begin-selection")
+	e.mustRaw(t, "send-keys", "-t", metaB.PaneID, "-X", "next-word-end")
+	if inMode, sel := paneModes(metaB.PaneID); inMode != "1" || sel != "1" {
+		t.Fatalf("setup: mode=%s sel=%s", inMode, sel)
+	}
+	if err := e.tm.Paste(ctx, metaB.PaneID, "must-not-arrive"); !errors.Is(err, errCopyModeSelection) {
+		t.Fatalf("Paste with selection err = %v", err)
+	}
+	if err := e.tm.SendKey(ctx, metaB.PaneID, "enter"); !errors.Is(err, errCopyModeSelection) {
+		t.Fatalf("SendKey with selection err = %v", err)
+	}
+	if inMode, sel := paneModes(metaB.PaneID); inMode != "1" || sel != "1" {
+		t.Fatalf("selection destroyed: mode=%s sel=%s", inMode, sel)
+	}
+	e.mustRaw(t, "copy-mode", "-t", metaB.PaneID, "-q")
+	e.sendKey(t, metaB.PaneID, "C-d")
+	time.Sleep(150 * time.Millisecond)
+	if b, err := os.ReadFile(fileB); err == nil && len(b) != 0 {
+		t.Fatalf("refused paste reached program: %q", b)
+	}
+
+	// SendKey in copy mode without a selection exits the mode and delivers.
+	fileC := filepath.Join(e.dir, "guard-c.txt")
+	sidC := e.startSession(t, "guard-c", 80, 12, "/bin/sh", "-c", `IFS= read -r x; printf "%s" "$x" > "$1"`, "sh", fileC)
+	metaC, err := e.tm.SessionMeta(ctx, sidC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.tm.Paste(ctx, metaC.PaneID, "key-ok"); err != nil {
+		t.Fatal(err)
+	}
+	e.mustRaw(t, "copy-mode", "-t", metaC.PaneID)
+	if err := e.tm.SendKey(ctx, metaC.PaneID, "enter"); err != nil {
+		t.Fatalf("SendKey in copy mode: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		b, err := os.ReadFile(fileC)
+		return err == nil && string(b) == "key-ok"
+	}, "guard enter delivered")
+}
