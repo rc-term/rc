@@ -623,14 +623,13 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     check("select: mode freezes snapshot as tappable lines",
           frozen["barVisible"] and frozen["count"] > 200 and frozen["maxNum"] >= 260, frozen)
 
-    # Tap start/end lines and copy the range.
+    # One tap selects from that line to the end of the frozen buffer.
     picked = ws.evaluate(r"""
 (() => {
   const lines = window.__frozenLines;
   const idxs = lines.map((l, i) => l.startsWith('STREAM-LINE-') ? i : -1).filter((i) => i >= 0);
   const a = idxs[10], b = idxs[14];
   document.querySelector('.select-line[data-line="' + a + '"]').click();
-  document.querySelector('.select-line[data-line="' + b + '"]').click();
   document.getElementById('selectCopyRange').click();
   window.__rangeAB = [a, b];
   return { a: a, b: b };
@@ -638,14 +637,35 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     time.sleep(0.5)
     res = ws.evaluate(r"""
 (() => {
-  const a = window.__rangeAB[0], b = window.__rangeAB[1];
-  const expected = window.__frozenLines.slice(a, b + 1).join('\n');
+  const a = window.__rangeAB[0];
+  const expected = window.__frozenLines.slice(a).join('\n');
   const got = window.__copied.length > 2 ? window.__copied[2] : '';
   return { exact: got === expected, gotHead: got.split('\n')[0] || '',
            fb: document.getElementById('feedback').textContent,
            info: document.getElementById('selectInfo').textContent };
 })()""")
-    check("select: range copy is exact plain lines with feedback",
+    check("select: one tap copies from tapped line to end of buffer",
+          res["exact"] and "Copied lines" in res["fb"] and "end" in res["info"], res)
+
+    # A second tap at/after the start shortens the end.
+    ws.evaluate(r"""
+(() => {
+  const b = window.__rangeAB[1];
+  document.querySelector('.select-line[data-line="' + b + '"]').click();
+  document.getElementById('selectCopyRange').click();
+  return true;
+})()""")
+    time.sleep(0.5)
+    res = ws.evaluate(r"""
+(() => {
+  const a = window.__rangeAB[0], b = window.__rangeAB[1];
+  const expected = window.__frozenLines.slice(a, b + 1).join('\n');
+  const got = window.__copied.length > 3 ? window.__copied[3] : '';
+  return { exact: got === expected,
+           fb: document.getElementById('feedback').textContent,
+           info: document.getElementById('selectInfo').textContent };
+})()""")
+    check("select: second tap sets a shorter exact range",
           res["exact"] and "Copied lines" in res["fb"] and "selected" in res["info"], res)
 
     time.sleep(2.0)  # streaming must continue server-side while DOM stays frozen
@@ -671,7 +691,7 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     res = ws.evaluate(r"""
 (() => {
   const expected = window.__frozenLines.join('\n');
-  const got = window.__copied.length > 3 ? window.__copied[3] : '';
+  const got = window.__copied.length > 4 ? window.__copied[4] : '';
   return { exact: got === expected,
            fb: document.getElementById('feedback').textContent };
 })()""")
@@ -728,12 +748,31 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     check("layout: no horizontal overflow at 320/375/390/430 + landscape",
           not overflow_bad, overflow_bad)
 
+    # Fixed bars: header and composer stay anchored/visible even after a
+    # programmatic scroll attempt (the iOS rubber-band failure mode).
+    ws.evaluate("window.scrollTo(0, 400); true")
+    time.sleep(0.4)
+    geo = ws.evaluate(r"""
+(() => {
+  const h = document.querySelector('header').getBoundingClientRect();
+  const c = document.getElementById('composer').getBoundingClientRect();
+  return { hTop: h.top, hHeight: h.height, cTop: c.top, cBottom: c.bottom,
+           ih: window.innerHeight, scrollY: window.scrollY };
+})()""")
+    check("bars: header and composer fixed and visible in session view",
+          geo["hTop"] >= 0 and geo["hHeight"] > 0 and geo["cTop"] < geo["ih"]
+          and geo["cBottom"] <= geo["ih"] + 1, geo)
+
     # Session switch clears frozen selection state.
     menu_click("selectCopy")
     time.sleep(0.3)
     ws.evaluate("document.getElementById('backBtn').click()")
     time.sleep(0.5)
-    res = ws.evaluate("(() => ({ barHidden: document.getElementById('selectBar').classList.contains('hidden') }))()")
+    res = ws.evaluate(r"""(() => {
+  const h = document.querySelector('header').getBoundingClientRect();
+  return { barHidden: document.getElementById('selectBar').classList.contains('hidden'),
+           hTop: h.top, hHeight: h.height };
+})()""")
     reopened = wait_until(ws, """
 (() => {
   const rows = Array.from(document.querySelectorAll('.session-row'));
@@ -751,7 +790,7 @@ def run_stream_checks(ws, port, token, env, rc_bin):
            draft: document.getElementById('prompt').value };
 })()""")
     check("select: session switch clears frozen state, no cross-session leak",
-          res["barHidden"] and reopened is not None and res2["barHidden"]
+          res["barHidden"] and res["hTop"] >= 0 and res["hHeight"] > 0 and reopened is not None and res2["barHidden"]
           and res2["selectLines"] == 0 and res2["live"] and res2["draft"] == "draft-keep-me",
           (res, res2))
 
