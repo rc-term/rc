@@ -2,6 +2,26 @@
 
 ## Status
 
+- **P0 relay-confidentiality implementation on local branch
+  `impl/relay-confidentiality` (V1 `main` baseline preserved; nothing
+  merged, pushed, tagged or published):** device-bound proof of possession
+  (WebCrypto P-256 key in IndexedDB, server-issued single-use challenges,
+  per-request signatures on every `/api/*` read and mutation including the
+  live stream, which moved from cookie-only `EventSource` to authenticated
+  `fetch` streaming), Ed25519 Mac identity pinned at pair time via the QR
+  fragment (`rc pair` prints the fingerprint), fail-closed `require_pop`
+  config with no legacy downgrade, and doctor warnings for
+  TLS-terminating + `require_pop` and legacy cookie-only devices.
+  Adversarial opaque-relay Go test (recording/tampering proxy sees only
+  ciphertext) and a browser-harness PoP enrollment/stolen-cookie scenario
+  pass; full `make check` + `make browser-test` green (see Verification).
+  **Unverified pending real iPhone:** iOS IndexedDB/WebCrypto key
+  persistence and eviction (Safari tab vs Home Screen vs Brave), enlarged
+  QR scan, long-lived fetch streaming over sleep/network changes.
+  Confidential deployment = opaque TLS to the Mac (`ssh -R` or WireGuard)
+  + `require_pop`; Cloudflare Tunnel/`reverse_proxy` modes remain
+  explicitly not approved for confidential sessions. Independent dual
+  review of this branch is the next gate before any merge decision.
 - Feature-frozen release candidate. Independent adversarial reviews (multiple
   cycles, including a final dual review at freeze) and real-device
   Mac + Cloudflare Tunnel + iPhone acceptance are complete. Publication is

@@ -140,13 +140,17 @@ directories for testing or advanced setups.
 ## Device pairing and authentication
 
 1. On the Mac run `rc pair`. It prints a high-entropy, single-use enrollment link
-   valid for **5 minutes**, of the form `/pair/<capability>#<secret>`: the
+   valid for **5 minutes**, of the form `/pair/<capability>#<secret>.<macPub>`: the
    capability in the path lets the server gate the enrollment page, and the
    enrollment secret in the URL fragment never appears in a URL path, query
    string or log: the pair page reads it from the fragment, removes it from
    the address bar/history, and sends it exactly once in the enrollment POST
    body over the configured TLS transport — the same trust boundary as every
-   later authenticated request. Redeeming the link (or its expiry) permanently
+   later authenticated request. The fragment also carries this Mac's Ed25519
+   identity public key: `rc pair` prints its fingerprint on the terminal, and
+   the pair page verifies the server's enrollment signature against it before
+   accepting the session (endpoint substitution at pairing time is detected).
+   Redeeming the link (or its expiry) permanently
    invalidates both parts, and every invalid, expired, fabricated or consumed
    link produces the same generic `404 Not Found` page.
    `rc pair --qr` additionally prints a scannable QR code when the optional
@@ -195,6 +199,24 @@ enrollment links expire in 5 minutes, and devices are managed with
    bookmark of the permanent address works the same, or pair once in Safari
    if you want the Home Screen icon (each browser keeps its own pairing
    cookie, and multiple devices are supported).
+
+**Device-bound proof of possession (`require_pop`):** during enrollment the
+pair page also generates a WebCrypto P-256 key pair (private key
+non-extractable, kept only in the browser's IndexedDB) and registers the
+public key with the device. From then on, every API request — session list,
+snapshots, the live stream, paste/keys — is signed with that key over a
+server-issued single-use challenge, so a stolen cookie alone grants nothing.
+This is enforced automatically for devices that registered a key, and for
+**all** devices when `require_pop: true` is set in `~/.rc/config.json` (then
+enrollment without a key is rejected; there is no cookie-only fallback and
+no silent downgrade). Legacy V1 devices have no registered key: with
+`require_pop` on they stop working until revoked and re-paired — that is
+intentional and fail-closed; `rc doctor` reports both the mode and the
+number of legacy cookie-only devices. If you clear browser storage (or the
+browser evicts it), the device key is gone and cannot be recovered: revoke
+the device on the Mac (`rc devices`, `rc revoke`) and pair again. PoP proves
+key possession; it does not encrypt payloads — see the trust-model notes
+under Remote connectivity for what each transport does and does not protect.
 
 Multiple independent devices are supported. `rc devices` shows paired devices,
 last-seen time and expiry; `rc revoke <id-or-prefix>` removes one device and
@@ -465,9 +487,14 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
 browser's public TLS at the Cloudflare edge and can observe HTTP traffic and
 connection metadata. Cloudflare is therefore trusted for the edge in this mode;
 `cloudflared`↔Mac HTTPS origin traffic is additionally TLS-protected with
-certificate verification. If you require a transport where the forwarding relay
-cannot see plaintext, use the OpenSSH pattern below (the relay forwards only
-end-to-end TLS ciphertext). `rc` remains fully functional without Cloudflare.
+certificate verification. Setting `require_pop` (see Device pairing) stops a
+stolen cookie from being replayed and binds pairing to this Mac's identity,
+but it does **not** hide payloads from the terminating edge and cannot stop
+the edge from tampering with the delivered JavaScript: do not carry
+confidential sessions over a TLS-terminating relay. If you require a
+transport where the forwarding relay cannot see plaintext, use the OpenSSH
+pattern below (the relay forwards only end-to-end TLS ciphertext).
+`rc` remains fully functional without Cloudflare.
 
 ### B. External OpenSSH reverse forwarding (self-hosted alternative)
 
@@ -536,9 +563,14 @@ the relay account/key and firewall, and expose only the chosen relay port.
      "max_bytes": 262144,
      "max_clients": 8,
      "device_ttl_days": 10,
+     "require_pop": true,
      "max_connections": 64
    }
    ```
+
+   With `require_pop: true` every API request must be signed by the paired
+   device's key (see Device pairing); pair devices **after** enabling it (or
+   revoke and re-pair older ones). `rc doctor` confirms the mode.
    Every non-loopback `public_hosts` entry requires an `https` `public_url` with
    local `tls_listen`/cert/key. Unknown config fields fail closed.
 5. Run `rc pair`; the link uses `https://rc.example.com:8443/pair/<capability>#<secret>`.
@@ -554,13 +586,16 @@ the external `ssh` process; monitor your own LaunchAgent/SSH logs.
 - You are responsible for relay, SSH service, DNS, firewall and certificate
   renewal. The relay is trusted for availability; it is not trusted for plaintext
   because TLS terminates on the Mac.
-- Alternatives: (A) Cloudflare Tunnel — recommended and external (Cloudflare is
-  trusted at the edge); (B) external OpenSSH reverse forwarding + TLS on Mac —
+- Alternatives: (A) Cloudflare Tunnel — external and convenient, but the edge
+  terminates TLS, so it is trusted with plaintext and delivered JS; not for
+  confidential sessions; (B) external OpenSSH reverse forwarding + TLS on Mac —
   relay sees only TLS ciphertext, requires reachable SSH relay and your own
-  service supervision; (C) custom transparent TCP/TLS relay — rejected (more code
-  and TLS-termination/relay trust risk); (D) WireGuard — mature system VPN, not
-  built in. Web Crypto application-layer encryption on top of TLS was rejected as
-  redundant custom crypto.
+  service supervision; this is the recommended confidential deployment,
+  especially combined with `require_pop`; (C) custom transparent TCP/TLS relay
+  — rejected (more code and TLS-termination/relay trust risk); (D) WireGuard —
+  mature system VPN, not built in. Web Crypto application-layer *encryption*
+  on top of TLS was rejected as custom-protocol risk; device-bound PoP
+  *signing* (no payload encryption) is implemented instead — see Device pairing.
 - Local HTTP (`127.0.0.1:8787`) is local-only; it accepts loopback Host names only
   (`rc` refuses public Host values on the plain HTTP listener), except when
   opt-in `reverse_proxy` mode explicitly allows the configured public hosts
@@ -603,6 +638,12 @@ Key points:
   its assets; the only exception is the capability-gated enrollment surface
   (a live single-use capability in the path plus the fragment secret), and
   everything else unauthenticated receives an identical generic `404`.
+  Devices that registered a key at pairing (or all devices with
+  `require_pop`) must additionally **sign every API request** with that
+  device key (WebCrypto P-256, server-issued single-use challenges), so a
+  stolen cookie alone cannot read or control sessions; there is no
+  cookie-only fallback, no downgrade, and losing the browser key means
+  revoke + re-pair.
   Authorization is re-checked against pinned tmux session identity
   (tmux server PID + session ID + creation time + name) on every request/poll.
 - Remote access is optional and external: Cloudflare Tunnel (recommended, user
@@ -628,6 +669,9 @@ Key points:
 (`http://127.0.0.1:8787`), `tls_listen`, `tls_cert`, `tls_key`, `public_hosts`,
 `reverse_proxy` (`false`; opt-in loopback-proxy mode: requires a non-loopback
 `https` `public_url`, no `tls_*` fields, and a loopback `listen`),
+`require_pop` (`false`; when true, every device must register a WebCrypto
+public key at enrollment and sign every API request — no cookie-only
+fallback; devices paired before enabling it must be revoked and re-paired),
 `poll_interval` (`350ms`, min 50ms), `max_lines` (`2000`, 1–10000), `max_bytes`
 (`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`10`,
 1–3650), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
@@ -658,6 +702,10 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
   `rc attach <session>`; rc never takes over unmanaged sessions.
 - **No shared sessions on phone** — use `rc list`; run `rc attach <session>` or
   `rc run <agent>`; `rc off` clears shares by design.
+- **Browser says the device key is missing / requests fail after clearing
+  browser data** — the paired device key lives in the browser's IndexedDB;
+  if it was cleared there is intentionally no recovery: run `rc devices`,
+  `rc revoke <device>` on the Mac, then `rc pair --qr` and enroll again.
 - **Phone cannot connect remotely** — verify `rc doctor` passes TLS checks,
   your external tunnel (`cloudflared` or `ssh`) is running, the relay firewall
   exposes only the chosen port, `cloudflared` targets `https://127.0.0.1:8788`

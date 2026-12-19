@@ -36,7 +36,7 @@ updates exist.
 | Threat | Actor / vector | Controls in RC | Residual / notes |
 | --- | --- | --- | --- |
 | Unauthenticated remote/local API access | Local process / LAN / Internet | Auth required for the app shell, all frontend assets and every web/API route; the only exception is the capability-gated enrollment surface; every other unauthenticated route returns one identical generic 404 (no redirect, no identifying metadata); `/api/` keeps generic 401 JSON; no listeners on non-loopback; tests disclosure matrix over all routes | Discoverability reduction is not authentication: security rests on the enrollment secret/capability, device cookie, expiry and revocation; any local same-user process can read cookie? Cookie is in browser only; state has only token hash; same-user can use admin socket/files by design |
-| Enrollment theft/replay | Network observer / local user / browser history | Two independent 256-bit `crypto/rand` values: a path capability (server-verifiable gate for the enrollment page/assets, never consumed by GET/HEAD/prefetch) and a fragment secret (never sent in a URL); 5-minute TTL; atomic single-use under mutex; pair page scrubs capability+fragment from address bar/history immediately; enrollment rate limit 10/min; max 8 pending; only hashes stored (no capability/secret persisted); invalid/expired/fabricated/consumed/mismatched all return the identical generic 404; tests replay/expiry/race | Terminal output of `rc pair` includes the link by necessity; protect terminal/log screenshots; capability is visible in same-machine proxy/tunnel request-path logs (single-use, 5-minute, useless after enrollment/expiry); the fragment secret is sent once in the enrollment POST body over the configured TLS transport, so the TLS-terminating edge (or the same-machine loopback hop in certificate-free proxy mode) sees that one body — rc never logs it and it never appears in a URL, but external proxy/edge body logging is outside rc's control and the terminating edge is trusted for that single request |
+| Enrollment theft/replay | Network observer / local user / browser history | Two independent 256-bit `crypto/rand` values: a path capability (server-verifiable gate for the enrollment page/assets, never consumed by GET/HEAD/prefetch) and a fragment secret (never sent in a URL); 5-minute TTL; atomic single-use under mutex; pair page scrubs capability+fragment from address bar/history immediately; enrollment rate limit 10/min; max 8 pending; only hashes stored (no capability/secret persisted); invalid/expired/fabricated/consumed/mismatched all return the identical generic 404; tests replay/expiry/race | Terminal output of `rc pair` includes the link by necessity; protect terminal/log screenshots; capability is visible in same-machine proxy/tunnel request-path logs (single-use, 5-minute, useless after enrollment/expiry); the fragment secret is sent once in the enrollment POST body over the configured TLS transport, so the TLS-terminating edge (or the same-machine loopback hop in certificate-free proxy mode) sees that one body — rc never logs it and it never appears in a URL, but external proxy/edge body logging is outside rc's control and the terminating edge is trusted for that single request; the fragment additionally carries the Mac Ed25519 identity public key and the pair page verifies the server's enrollment signature, so endpoint substitution at pairing time is detected (fingerprint also printed by `rc pair`) |
 | Enrollment brute force | Remote client / local process | 256-bit capability and secret + 5m TTL + 10/min global rate + 429; failed JSON/mutation headers folded into the same generic 404 before consume | Global limit can temporarily deny legitimate pairing during abuse (availability tradeoff); no per-IP due loopback tunnel source |
 | Device credential theft | Filesystem reader / log reader / XSS | Only SHA-256(token) in state.json 0600 in 0700 dir; raw token only in `HttpOnly; SameSite=Strict` cookie (Secure on TLS); no JS/localStorage/sessionStorage/service worker; no token in URLs/logs; strict CSP/no innerHTML; tests raw-token-not-in-state and log-secret scan | Same-user filesystem/browser compromise can read cookie/process memory; TLS terminates on Mac so relay cannot read cookie |
 | CSRF / cross-origin / DNS rebinding | Malicious website / malicious page / rebinding DNS | Host allowlist (loopback + configured public hosts, exact); Origin header required and exact on mutations; missing/mismatched Origin rejected; `X-RC-CSRF: 1` custom header forces CORS preflight; JSON Content-Type required; no CORS headers/OPTIONS; SameSite=Strict; tests Host/Origin/CSRF/CORS | P0-style local HTTP has no TLS; browser cross-origin protections still apply; local same-user curl can call API with stolen cookie only |
@@ -48,7 +48,7 @@ updates exist.
 | Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); `authGate` write lock ensures revoke waits for in-flight input, then removes device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
 | Input replay / duplicate execution | Reconnect, retry, browser/network ambiguity | No persisted queues or automatic replay; UI never auto-retries; composer preserved; explicit feedback distinguishes rejected vs uncertain; optional `X-RC-Request-Id` bounded TTL deduper waits on concurrent duplicate and records only success; per-session input mutex; tests duplicate concurrent same-id executes once | If client loses response after execution and manually retries with a new id, text can duplicate; UI warns to check terminal; local input is not atomic with remote input |
 | Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon never attaches/resizes/kills/renames tmux sessions; only short-lived read/paste/key commands; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; no built-in tunnel supervisor; tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve tmux sessions; hard crash mid-paste can leave one `rc-*` tmux paste buffer or one `~/.rc/run/env-*` 0600 snapshot until cleanup (>1h opportunistic) |
-| Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only; plain HTTP listener accepts loopback Host names only; public Host names require the loopback HTTPS TLS 1.3 listener (or explicit opt-in `reverse_proxy` mode: loopback listener, `https` public URL, exact allowlist, configuration-derived scheme/`Secure` cookies, no forwarded-header trust) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`; `X-Forwarded-*`/`Cf-*` headers are never trusted. **Cloudflare Tunnel (recommended, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
+| Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only; plain HTTP listener accepts loopback Host names only; public Host names require the loopback HTTPS TLS 1.3 listener (or explicit opt-in `reverse_proxy` mode: loopback listener, `https` public URL, exact allowlist, configuration-derived scheme/`Secure` cookies, no forwarded-header trust) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`; `X-Forwarded-*`/`Cf-*` headers are never trusted. **Cloudflare Tunnel (recommended, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection. With `require_pop`, every API request (reads and streaming included) additionally requires a signature from the device's WebCrypto key, so a stolen cookie alone grants nothing; PoP does not encrypt payloads, so confidentiality against a terminating relay still requires the opaque-TLS (SSH/WireGuard) transports | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
 | Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; tmux command timeout 5s; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
 | Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug tmux logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
 | Lifecycle/install abuse | Local user / installer | Install no sudo/root; only `~/.local/bin/rc`, `~/Library/LaunchAgents/dev.rc.daemon.plist`, `~/.rc`; atomic binary copy; launchd runs user label with Umask 077; uninstall default preserves state; `--purge` preflights canonical path and refuses `/`, system roots, home/cwd ancestors, symlinks, unapproved names, and partial removal before validation; tmux config untouched; fake launchctl tests | User launching `rc install` trusts repo/binary and current PATH/Go toolchain; relay/DNS/cert setup external |
@@ -84,6 +84,12 @@ updates exist.
    secret or invalid name does not consume it either. Every failure before
    successful redemption — invalid, expired, fabricated, consumed, mismatched
    secret, malformed body — returns the identical generic `404 Not Found`.
+   The pair page also generates a non-extractable P-256 WebCrypto key pair
+   (point 10), submits the public key with enrollment, and verifies the
+   server's Ed25519 enrollment signature against the pinned Mac identity
+   in the fragment before accepting the session; the device record then
+   stores the public key. In `require_pop` mode an enrollment without a
+   valid public key is rejected (fail closed, generic 404).
    New device gets `dev-<random>` ID and 32-byte session token; only SHA-256
    token hash persists; cookie `rc_session` Value=raw token, Path=/,
    HttpOnly, SameSite=Strict, Secure iff request TLS (or explicit
@@ -103,11 +109,19 @@ updates exist.
    enrollment POST body — to the TLS-terminating edge (or on the plaintext
    same-machine loopback hop in certificate-free proxy mode). It never
    appears in any URL and rc never logs it; external body logging by the
-   terminating infrastructure is outside rc's control.
+   terminating infrastructure is outside rc's control. The fragment also
+   carries the Mac's Ed25519 **identity public key** (`<secret>.<macPub>`):
+   `rc pair` prints its fingerprint on the terminal, and the pair page
+   verifies an Ed25519 signature over the enrollment response, aborting
+   enrollment on mismatch — the QR/terminal channel is local, so a network
+   attacker cannot substitute a different endpoint's key at pairing time.
 4. **Requests**: `store.Authenticate` hashes cookie and rejects missing/malformed/
    unknown/expired tokens (fail closed). Middleware records auth failures (30/min
-   global) and returns 401/429. Mutations re-auth under `authGate.RLock` and again
-   under session lock before tmux execution. Admin routes are not installed on TCP.
+   global) and returns 401/429. When PoP applies (point 10) the request must also
+   carry a valid signature over method, path, body hash, device ID, challenge
+   nonce and daemon boot ID; the nonce is single-use. Mutations re-auth under
+   `authGate.RLock` and again under session lock before tmux execution. Admin
+   routes are not installed on TCP.
 5. **Revocation**: `rc revoke ID` (unique prefix/full) or `rc off` acquires
    `authGate.Lock` (waits for in-flight mutations), updates persisted state, closes
    matching stream channels (`revocationHub.revokeDevice/revokeAll`), returns.
@@ -136,14 +150,31 @@ updates exist.
    partial stack, no custom biometric protocol). Passkeys are a documented future
    enhancement; mTLS rejected for Safari/iPhone certificate UX. The server never
    receives biometric data.
-10. **Device-bound WebCrypto proof of possession**: assessed and not adopted for
-   v1. It would add a new enrollment/challenge protocol (key generation, storage,
-   signing and migration) to defend against cookie exfiltration from an already
-   unlocked, same-user browser profile — inside the existing trust boundary —
-   while the current bearer token is hashed at rest, HttpOnly/SameSite=Strict
-   (Secure remotely), rate-limited, IP-independent and instantly revocable.
+10. **Device-bound WebCrypto proof of possession** (implemented; see PLAN.md
+   "P0 — Relay confidentiality"): at enrollment the pair page generates a
+   P-256 ECDSA key pair with WebCrypto (`extractable=false`), keeps the
+   private key and device ID only in IndexedDB, and submits the public key
+   (JWK) with the enrollment POST. Every `/api/*` read and mutation —
+   including the streaming snapshot channel (now authenticated `fetch`
+   streaming, no cookie-only `EventSource` path) — is then signed: the
+   client fetches a server-issued, single-use, 60-second challenge
+   (`GET /api/challenge`, cookie-authenticated bootstrap) and signs the
+   canonical string `rc-pop-v1\nMETHOD\nPATH\nhex(sha256(body))\ndeviceID\nnonce\nboot`.
+   The server consumes each nonce once, per daemon boot, under lock.
+   Enforcement is a server-side decision with **no downgrade**: PoP is
+   required when the device has a registered public key, or for all
+   devices when `require_pop` is set in config (in which case enrollment
+   without a key is rejected). A stolen cookie alone therefore cannot
+   read or mutate; PoP failures return 401 with `X-RC-PoP-Required: 1`,
+   which the UI uses to distinguish a lost browser key (revoke and
+   re-pair) from a revoked device. There is no insecure key recovery and
+   no cookie-only fallback once a device is bound.
    `rc pair --qr` only renders the existing enrollment link via the optional
-   external `qrencode` tool; no pairing secret or protocol changes.
+   external `qrencode` tool; the QR fragment additionally carries the Mac
+   identity public key (point 1) so pairing-time endpoint substitution is
+   detectable. PoP proves key possession; it does not encrypt payloads —
+   confidentiality against a TLS-terminating relay still requires the
+   opaque-TLS transports in the next section.
 
 ## Remote transport security model
 
@@ -171,12 +202,15 @@ history. Machine-specific configuration and credentials live outside the repo.
   defense-in-depth and never replaces rc device auth. `rc` ignores `Cf-*` and
   forwarded headers; no header-trust path exists. **Relay confidentiality
   (P0):** because the edge terminates TLS and delivers the JS client, this
-  mode trusts the relay with plaintext *and* with client integrity; it is
-  therefore **not approved for confidential sessions** until the opaque-TLS
-  architecture in PLAN.md ("P0 — Relay confidentiality") is implemented.
-  Application-layer encryption inside relay-delivered JS would not fix an
-  actively malicious relay and must not be described as end-to-end
-  encryption against one.
+  mode trusts the relay with plaintext *and* with client integrity.
+  Device-bound proof of possession (`require_pop`, point 10) is implemented
+  and stops a stolen cookie from being replayed elsewhere, but it does not
+  encrypt payloads and cannot protect against a relay that tampers with
+  delivered JS, so this mode remains **not approved for confidential
+  sessions**; use the opaque-TLS transports below (PLAN.md "P0 — Relay
+  confidentiality"). Application-layer encryption inside relay-delivered
+  JS would not fix an actively malicious relay and must not be described
+  as end-to-end encryption against one.
 - **Loopback HTTP behind a same-machine proxy (opt-in `reverse_proxy`) vs HTTPS
   origin.** Default remains verified HTTPS on the loopback origin: plain HTTP
   public hosts fail closed and never issue `Secure` cookies/HSTS. Operators
@@ -191,18 +225,28 @@ history. Machine-specific configuration and credentials live outside the repo.
   plain listener through a remote relay defeats it and is unsupported — use
   the TLS origin there. Since Cloudflare already sees plaintext at its edge,
   the loopback TLS hop is defense-in-depth rather than protection against
-  Cloudflare.
-- **External OpenSSH reverse forwarding + TLS on Mac (documented, not supervised)**:
+  Cloudflare. Enabling `require_pop` in this mode still raises the bar
+  (a leaked cookie alone is useless without the device key), but payloads
+  remain plaintext to the terminating proxy; `rc doctor` warns about this
+  combination.
+- **External OpenSSH reverse forwarding + TLS on Mac (documented, not supervised;
+  the recommended confidential deployment)**:
   user runs `ssh -N -T ... StrictHostKeyChecking=yes ... -R <relay>:127.0.0.1:8788`
   (or their own LaunchAgent). rc provides only the loopback TLS 1.3 listener;
   relay forwards opaque TLS bytes and cannot substitute the frontend/read
-  prompts. The integrated SSH supervisor/config/status/doctor code and tests were
+  prompts. Combined with `require_pop` (point 10) this gives genuine
+  end-to-end TLS confidentiality and integrity to the Mac plus device-bound
+  proof of possession; the pair-time Mac identity pinning additionally
+  detects endpoint substitution during enrollment. The integrated SSH
+  supervisor/config/status/doctor code and tests were
   removed after external review to reduce lifecycle/shutdown/argument surface;
   `rc` does not supervise or kill external `ssh`/`cloudflared`.
 - **Rejected/other options**: custom transparent TLS relay (more code/relay trust
   and TLS-termination risk), WireGuard (mature but system app/endpoint and
   NAT/relay requirements; optional deployment, not built in), Web Crypto
-  application-layer encryption over TLS (redundant custom crypto risk).
+  application-layer *encryption* over TLS (custom protocol risk; the
+  implemented PoP signing uses only standard challenges/signatures and
+  encrypts nothing).
 - **Local transport**: loopback HTTP listener accepts loopback Host names only and
   is for local browser use; cookie is not `Secure` over plain HTTP and must never
   be exposed through tunnels/LAN; rc refuses non-loopback binds. HTTPS listener
@@ -249,8 +293,10 @@ history. Machine-specific configuration and credentials live outside the repo.
     state/config/env/cover limits.
 11. TLS only via stdlib with MinVersion TLS 1.3, validated key/cert/host coverage,
     private key regular/current-owner/no group/world bits, no `InsecureSkipVerify`;
-    external OpenSSH instructions require strict host checking/BatchMode; no custom
-    crypto or redundant Web Crypto layer.
+    external OpenSSH instructions require strict host checking/BatchMode. No custom
+    cryptographic protocol: TLS from stdlib, Ed25519 (pair-time Mac identity) and
+    ECDSA P-256 (device proof of possession) from stdlib/WebCrypto with
+    server-issued single-use challenges; no application-layer encryption.
 12. Bounded shutdown/restart (short graceful drain + forced close; hub context)
     does not touch tmux sessions; machine reboot limits documented honestly.
 
@@ -267,6 +313,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 | XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+tmux end to end |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
+| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoP*` (challenge/sign/verify, replay, cross-device, body tamper), `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
 | TLS cert/key/host coverage/key perms, TLS1.3 minimum, verification failures, Secure cookie/HSTS, plain-HTTP public Host rejection | `TestLoadTLSValidation`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonTLSRepeatedShutdown`, `TestPublicHostNotAcceptedOnPlainHTTP` |
 | Install/lifecycle/plist/doctor/perms/purge-safety | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdPrintErrorFailsClosed`, `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestUninstallPurgePreflightPreservesInstall`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestWaitForDaemonGoneStaleSocket`, `TestWaitHelpersBoundedWithHangingSocket`, `TestDocsDoNotClaimRemovedSSHIntegration`, `TestDoctorBaselineAndProblems`, `TestDoctorTLSValidation`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
 | Run env/cwd/args/helper/reuse/PID ancestry/nested attach | `TestStartOrReuseSessionPreservesEnvCwdArgs`, `TestExecHelper`, `TestEncodeDecodeEnv`, `TestResolveSessionNameAndPID`, `TestTmuxRunHelpersAndCleanup`, `TestAttachArgsNestedTmux`, `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
@@ -284,15 +331,22 @@ history. Machine-specific configuration and credentials live outside the repo.
   after the administrative revoke call returns (at most one pre-revocation
   snapshot; documented exception). Strict no-bytes-after-return would require
   canceling in-flight writes; not claimed.
-- Relay confidentiality is P0 and unresolved in `reverse_proxy`/Cloudflare
-  Tunnel mode: the terminating edge (and anyone who compromises the relay
-  account) can read terminal traffic and tamper with delivered JS. The
-  reconciled target architecture (opaque TLS to the Mac via an SSH/TCP
-  relay or WireGuard hub, then QR-pinned Mac identity + device-bound proof
-  of possession) is specified in PLAN.md; until it ships, confidential
-  sessions should not use a TLS-terminating relay. Bearer-cookie theft
-  alone still authorizes access in the current V1 design (revocation is
-  the mitigation); device-bound PoP is part of the same P0 follow-up.
+- Relay confidentiality is P0. Device-bound proof of possession and
+  pair-time Mac identity pinning are implemented on the
+  `impl/relay-confidentiality` branch (point 10), so a stolen cookie alone
+  no longer authorizes access. However, in `reverse_proxy`/Cloudflare
+  Tunnel mode the terminating edge still sees plaintext terminal traffic
+  and delivers the JS client, so that mode remains **not approved for
+  confidential sessions**; genuine end-to-end confidentiality requires the
+  opaque-TLS transports (OpenSSH reverse forwarding to the Mac TLS
+  listener, or WireGuard), where TLS terminates only on the Mac. The
+  browser cannot pin the Mac identity on later visits (no standard API),
+  so after enrollment ongoing server authentication rests on TLS server
+  authentication for the public hostname — still vastly stronger than a
+  terminating relay, and pair-time substitution is detectable. iOS
+  WebCrypto/IndexedDB persistence behavior (script-storage eviction in
+  Safari tabs vs Home Screen apps vs Brave) requires real-device
+  validation; a lost device key means revoke + re-pair by design.
 - No WebAuthn/passkeys: cookie persistence depends on Safari/iPhone; users should
   rely on device passcode/biometric lock; passkey integration is future work.
 - No built-in SSH tunnel supervisor: external OpenSSH/cloudflared services are

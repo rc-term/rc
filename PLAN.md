@@ -295,15 +295,32 @@ forwarded-header trust, explicit local sharing only).
   enrollment links are never bookmarkable — only the permanent address
   landed on after pairing is (see README pairing notes).
 
-## P0 — Relay confidentiality (post-V1 research, not implemented)
+## P0 — Relay confidentiality (implemented on branch `impl/relay-confidentiality`; V1 baseline preserved)
 
 Status: **blocking requirement for confidential remote use.** The live
 Cloudflare Tunnel was shut down by the maintainer until this has a
 satisfactory architecture. Two independent read-only research reviews
 (fresh reviewers, no shared conclusions, primary sources fetched
 independently) agreed on the decisive point; this section records the
-reconciled outcome. No production code changes in V1 baseline (`main`);
-any implementation happens only after explicit maintainer approval.
+reconciled outcome.
+
+**Implementation status (local branch, not merged to `main`, not
+published):** Phase 2 is implemented — Mac Ed25519 identity with
+pair-time fingerprint pinning, device P-256 WebCrypto proof of possession
+with server-issued single-use challenges, `require_pop` fail-closed
+config, PoP on **reads as well as writes** (the snapshot stream moved from
+`EventSource` to authenticated `fetch` streaming; no cookie-only read
+path), and `rc doctor` warnings for the non-confidential topologies
+(`reverse_proxy` + `require_pop`, legacy cookie-only devices). Phase 1
+(opaque TLS to the Mac listener via user-managed `ssh -R`/TCP relay or
+WireGuard) already existed in V1 and is now the documented confidential
+deployment; TLS-terminating modes remain explicitly not approved for
+confidential sessions. **Phase 0 remains genuinely pending:** iOS
+WebCrypto/IndexedDB persistence across Safari tab / Home Screen PWA /
+Brave, WebKit storage eviction, enlarged-QR scan reliability and
+long-lived fetch streaming on the physical phone have **not** been
+validated and must not be claimed until the maintainer's real-device
+acceptance. The research record below is retained unchanged.
 
 **Decisive finding:** if the relay terminates browser TLS *and* delivers
 the HTML/JS, an actively malicious or compromised relay owns the endpoint

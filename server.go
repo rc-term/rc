@@ -761,10 +761,10 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 	}
 	s.logger.Printf("device paired: %s", device.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"expiresAtUnix":  device.ExpiresAt.Unix(),
-		"pubkey":         device.PublicKey,
-		"deviceId":       device.ID,
+		"ok":            true,
+		"expiresAtUnix": device.ExpiresAt.Unix(),
+		"pubkey":        device.PublicKey,
+		"deviceId":      device.ID,
 	})
 }
 
