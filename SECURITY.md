@@ -169,7 +169,14 @@ history. Machine-specific configuration and credentials live outside the repo.
   terminates browser TLS at its edge and can observe HTTP/metadata; Cloudflare is
   trusted for the edge in this mode. Cloudflare Access is optional
   defense-in-depth and never replaces rc device auth. `rc` ignores `Cf-*` and
-  forwarded headers; no header-trust path exists.
+  forwarded headers; no header-trust path exists. **Relay confidentiality
+  (P0):** because the edge terminates TLS and delivers the JS client, this
+  mode trusts the relay with plaintext *and* with client integrity; it is
+  therefore **not approved for confidential sessions** until the opaque-TLS
+  architecture in PLAN.md ("P0 — Relay confidentiality") is implemented.
+  Application-layer encryption inside relay-delivered JS would not fix an
+  actively malicious relay and must not be described as end-to-end
+  encryption against one.
 - **Loopback HTTP behind a same-machine proxy (opt-in `reverse_proxy`) vs HTTPS
   origin.** Default remains verified HTTPS on the loopback origin: plain HTTP
   public hosts fail closed and never issue `Secure` cookies/HSTS. Operators
@@ -277,6 +284,15 @@ history. Machine-specific configuration and credentials live outside the repo.
   after the administrative revoke call returns (at most one pre-revocation
   snapshot; documented exception). Strict no-bytes-after-return would require
   canceling in-flight writes; not claimed.
+- Relay confidentiality is P0 and unresolved in `reverse_proxy`/Cloudflare
+  Tunnel mode: the terminating edge (and anyone who compromises the relay
+  account) can read terminal traffic and tamper with delivered JS. The
+  reconciled target architecture (opaque TLS to the Mac via an SSH/TCP
+  relay or WireGuard hub, then QR-pinned Mac identity + device-bound proof
+  of possession) is specified in PLAN.md; until it ships, confidential
+  sessions should not use a TLS-terminating relay. Bearer-cookie theft
+  alone still authorizes access in the current V1 design (revocation is
+  the mitigation); device-bound PoP is part of the same P0 follow-up.
 - No WebAuthn/passkeys: cookie persistence depends on Safari/iPhone; users should
   rely on device passcode/biometric lock; passkey integration is future work.
 - No built-in SSH tunnel supervisor: external OpenSSH/cloudflared services are

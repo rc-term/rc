@@ -294,3 +294,97 @@ forwarded-header trust, explicit local sharing only).
   tunnel foreground-first (`cloudflared tunnel run`, Ctrl+C stops it);
   enrollment links are never bookmarkable — only the permanent address
   landed on after pairing is (see README pairing notes).
+
+## P0 — Relay confidentiality (post-V1 research, not implemented)
+
+Status: **blocking requirement for confidential remote use.** The live
+Cloudflare Tunnel was shut down by the maintainer until this has a
+satisfactory architecture. Two independent read-only research reviews
+(fresh reviewers, no shared conclusions, primary sources fetched
+independently) agreed on the decisive point; this section records the
+reconciled outcome. No production code changes in V1 baseline (`main`);
+any implementation happens only after explicit maintainer approval.
+
+**Decisive finding:** if the relay terminates browser TLS *and* delivers
+the HTML/JS, an actively malicious or compromised relay owns the endpoint
+that is supposed to do the encrypting. Application-layer encryption built
+inside relay-delivered JS therefore cannot resist an active relay
+(trojanized `pair.js`/`app.js` can capture the fragment secret, use
+non-extractable keys as signing/decryption oracles, and inject terminal
+input), and must never be marketed as end-to-end encryption against one.
+It remains useful only against a passive/honest-but-curious relay
+(edge logs, passive recording, read-only tunnel-credential compromise).
+Cloudflare Tunnel (free HTTP/HTTPS ingress) cannot do opaque TLS
+passthrough for a vanilla browser client (TCP routes require a
+`cloudflared`/WARP client on the phone; Spectrum raw-TCP passthrough is
+Enterprise+paid-add-on — vendor docs verified during research).
+
+**Options compared** (relay compromise = worst case in that column):
+
+| Option | Passive relay | Active relay / JS tamper | Stolen cookie alone | New rc code |
+|---|---|---|---|---|
+| A. App-layer (HPKE/Noise) over existing Tunnel | Protected | **Fails** (relay serves the JS) | Fails without PoP | High (~2k LOC incl. JS crypto + SSE rewrite) |
+| B. Opaque TLS via `ssh -R`/TCP relay to Mac TLS 1.3 listener | Protected | Protected (up to WebPKI trust) | Fails in Phase 1 | ~0 LOC (already implemented) |
+| C. Signed native iOS client + app-layer crypto | Protected | Protected (signed client) | Fixed by device keys | Very high (native app + signing ops) |
+| D. WireGuard phone↔Mac (+ Mac TLS for Secure Context) | Protected | Protected | Fails without PoP | ~0–50 LOC (bind/forwarder question) |
+| E. B (or WG hub) + QR-pinned Mac identity + device PoP | Protected | Protected | **Protected** | Moderate (~800–1,500 LOC incl. tests) |
+
+All options leave relay-visible metadata (timing, volumes, host/IP) and
+relay-controlled availability unchanged; traffic-analysis resistance is
+explicitly out of scope.
+
+**Recommended phased architecture (reconciled):**
+
+- **Phase 0 — empirical spikes on the real iPhone (gate for everything):**
+  WebCrypto non-extractable `CryptoKey` generation/persistence in
+  IndexedDB (ECDSA P-256 primary candidate; Ed25519 alternative) across
+  Safari tab / Home Screen PWA / Brave iOS / Lockdown Mode, including
+  WebKit's 7-day script-writable-storage eviction in tabs vs the Home
+  Screen Web App exemption; QR scan reliability with an enlarged pairing
+  URL; `fetch()`-streaming SSE behavior if PoP-on-reads is ever required
+  (`EventSource` cannot send proof headers).
+- **Phase 1 — move TLS termination back to the Mac (unblocks confidential
+  use):** opaque relay (documented `ssh -R` to `127.0.0.1:8788`, relay
+  hostname cert via ACME DNS-01 with CAA `accounturi`, or a private CA
+  installed on the phone; private key only on the Mac). A WireGuard hub
+  variant (no public HTTPS port, cleaner Wi-Fi↔cellular roaming, iOS WG
+  app required) is the evaluated alternative if the operator prefers no
+  public TLS listener; direct WireGuard needs a public endpoint and
+  still needs Mac TLS 1.3 for Safari Secure Context. `reverse_proxy`
+  mode is prohibited for confidential sessions.
+- **Phase 2 — identity pinning + device proof-of-possession:** Mac
+  Ed25519 identity key generated once (0600 in the data dir); QR fragment
+  additionally carries the Mac public key (short fingerprint printed by
+  `rc pair` for eyeball comparison); device signing keypair (WebCrypto,
+  `extractable: false`, IndexedDB) registered at enrollment inside the
+  E2E TLS channel; per-request DPoP-style proofs (RFC 9449 pattern /
+  RFC 9421 signatures) over method/path/body-digest with server-issued
+  single-use nonces (or a per-boot nonce), fail-closed with no
+  cookie-only fallback for PoP-enrolled devices, key eviction ⇒ guided
+  re-pair. Server-side enforcement is a config lock, never client
+  negotiation (no downgrade path). PoP-on-writes vs PoP-on-reads (SSE)
+  is an explicit decision point: reads via `EventSource`+cookie leave
+  terminal output readable with a stolen cookie even when writes are
+  bound; binding reads forces the `fetch()`-streaming rewrite.
+- **Phase 3 — hardening (optional):** TLS certificate hot-reload so
+  renewal never interrupts streams, `rc doctor` checks for the
+  confidential topology, periodic cert-expiry warnings.
+
+**Explicit non-claims until implemented and validated:** Option A over a
+TLS-terminating relay is passive-confidentiality only, not E2EE; no
+option protects against a compromised Mac, phone, browser, CA/DNS
+system (public-CA path), or relay availability/metadata abuse; HPKE
+(Go stdlib `crypto/hpke`, Go ≥1.26, base mode) is a candidate primitive
+for defense-in-depth inside E, not a standalone fix, because browsers
+have no native HPKE and hand-written JS HPKE would be new unaudited
+crypto in the worst spot. Signal-style ratchets and `age` were
+evaluated and rejected for this traffic shape (async/file models).
+
+**Key references:** RFC 8446 (TLS 1.3), RFC 9180 (HPKE), RFC 9421/RFC 9449
+(HTTP message signatures / DPoP), RFC 9266 (channel bindings — not exposed
+to browser JS), Noise Protocol Framework rev. 34, WireGuard whitepaper
+(NDSS 2017), WebKit Tracking Prevention + storage-policy posts (7-day
+script-writable eviction; Home Screen Web App exemption), MDN Web Crypto
+compatibility (Safari 17+ X25519/Ed25519), Cloudflare Spectrum/Tunnel
+protocol docs (passthrough limits and plan gating), Go `crypto/hpke` and
+`crypto/tls` package docs.
