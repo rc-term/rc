@@ -422,6 +422,10 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.popRequired(device) {
 			bodyHash, herr := popBodyHash(r)
+			if errors.Is(herr, errBodyTooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
 			if herr != nil || !s.verifyPoP(r, device, bodyHash) {
 				w.Header().Set("X-RC-PoP-Required", "1")
 				writeError(w, http.StatusUnauthorized, "authentication required")
@@ -759,7 +763,7 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 	s.setSessionCookie(w, r, rawToken, device.ExpiresAt)
 	w.Header().Set("X-RC-Device-Id", device.ID)
 	if len(s.macIdentity) == ed25519.PrivateKeySize {
-		sig := ed25519.Sign(s.macIdentity, enrollSignatureMessage(device.ID, device.PublicKey, device.ExpiresAt.Unix()))
+		sig := ed25519.Sign(s.macIdentity, enrollSignatureMessage(device.ID, device.PublicKey, device.ExpiresAt.Unix(), capability))
 		w.Header().Set("X-RC-Enroll-Sig", base64.RawURLEncoding.EncodeToString(sig))
 	}
 	s.logger.Printf("device paired: %s", device.ID)

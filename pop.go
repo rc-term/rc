@@ -71,9 +71,11 @@ func (s *WebServer) consumePoPChallenge(nonce, deviceID string) bool {
 
 // popRequestPath is the path (plus query, when present) bound into the PoP
 // signature, so a proof minted for one URL cannot be replayed against a
-// different query string. The client signs the exact path string it fetches.
+// different query string. The path is the decoded form (Go's r.URL.Path);
+// the client percent-decodes the path portion of the URL it fetches before
+// signing and appends the raw query, matching this exactly.
 func popRequestPath(r *http.Request) string {
-	p := r.URL.EscapedPath()
+	p := r.URL.Path
 	if r.URL.RawQuery != "" {
 		p += "?" + r.URL.RawQuery
 	}

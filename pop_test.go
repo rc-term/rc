@@ -154,7 +154,7 @@ func TestPoPEnrollmentBindsKeyAndSignsResponse(t *testing.T) {
 	if enrolled.PublicKey != pubkey {
 		t.Fatalf("stored pubkey mismatch")
 	}
-	msg := enrollSignatureMessage(enrolled.ID, enrolled.PublicKey, enrolled.ExpiresAt.Unix())
+	msg := enrollSignatureMessage(enrolled.ID, enrolled.PublicKey, enrolled.ExpiresAt.Unix(), capability)
 	if !ed25519.Verify(macPriv.Public().(ed25519.PublicKey), msg, sig) {
 		t.Fatal("enrollment signature does not verify against Mac identity")
 	}
@@ -380,5 +380,106 @@ func TestPoPChallengeRateLimitIsPerDevice(t *testing.T) {
 	// Victim (different device) is unaffected.
 	if st, _, _ := f.get("/api/challenge", map[string]string{"Cookie": victimCookie}); st != 200 {
 		t.Fatalf("victim challenge after attacker flood status=%d want 200", st)
+	}
+}
+
+// The browser fetches percent-encoded URLs (tmux session IDs like "$123"
+// travel as %24123) but signs the decoded canonical path. Proofs minted
+// over the decoded form must verify against encoded requests — and must
+// not verify against a different encoded ID.
+func TestPoPEncodedPathAccepted(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	priv, pubkey := testDeviceKey(t)
+	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
+	if status != 200 {
+		t.Fatalf("enroll status=%d", status)
+	}
+	cookie := cookieFromHdr(t, hdr)
+	deviceID := hdr.Get("X-RC-Device-Id")
+
+	body := `{"text":"hi"}`
+	hdrs := signPoP(t, f, priv, deviceID, cookie, http.MethodPost, "/api/sessions/$123/paste", body)
+	if st, _, _ := f.post("/api/sessions/%24123/paste", body, hdrs); st == 401 {
+		t.Fatalf("encoded paste signed with decoded canonical path: got 401, want pass-through (handler status)")
+	}
+	hdrsSnap := signPoP(t, f, priv, deviceID, cookie, http.MethodGet, "/api/sessions/$123/snapshot", "")
+	if st, _, _ := f.get("/api/sessions/%24123/snapshot", hdrsSnap); st == 401 {
+		t.Fatalf("encoded snapshot signed with decoded canonical path: got 401, want pass-through")
+	}
+	// Control: proof for $123 presented at %24124 must still fail.
+	hdrsBad := signPoP(t, f, priv, deviceID, cookie, http.MethodPost, "/api/sessions/$123/paste", body)
+	if st, _, _ := f.post("/api/sessions/%24124/paste", body, hdrsBad); st != 401 {
+		t.Fatalf("proof replayed at different encoded ID status=%d want 401", st)
+	}
+}
+
+func TestPoPOversizedBodyReturns413(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	priv, pubkey := testDeviceKey(t)
+	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
+	if status != 200 {
+		t.Fatalf("enroll status=%d", status)
+	}
+	cookie := cookieFromHdr(t, hdr)
+	deviceID := hdr.Get("X-RC-Device-Id")
+	body := `{"text":"` + strings.Repeat("x", maxRequestBody) + `"}`
+	hdrs := signPoP(t, f, priv, deviceID, cookie, http.MethodPost, "/api/sessions/$123/paste", body)
+	if st, _, _ := f.post("/api/sessions/%24123/paste", body, hdrs); st != 413 {
+		t.Fatalf("oversized signed POST status=%d want 413", st)
+	}
+}
+
+func TestPoPEnrollmentRejectsNonCanonicalPubkey(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	_, pubkey := testDeviceKey(t)
+	capability, code, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	variants := []string{
+		pubkey[:20] + "\n" + pubkey[20:], // Go decoder ignores \n; must reject
+		pubkey[:20] + "\r" + pubkey[20:],
+		pubkey + "=", // padding is non-canonical for raw base64url
+	}
+	for _, badPub := range variants {
+		badBody := mustJSON(t, map[string]string{"code": code, "name": "Bad", "pubkey": badPub})
+		if status, _, _ := f.post("/enroll/"+capability, badBody, map[string]string{"NoCookie": "1"}); status != 404 {
+			t.Fatalf("non-canonical pubkey enroll status=%d want 404", status)
+		}
+	}
+	good := mustJSON(t, map[string]string{"code": code, "name": "PoP Phone", "pubkey": pubkey})
+	if status, _, _ := f.post("/enroll/"+capability, good, map[string]string{"NoCookie": "1"}); status != 200 {
+		t.Fatalf("enroll after non-canonical attempts status=%d want 200 (not consumed)", status)
+	}
+}
+
+func TestMacIdentityFailClosed(t *testing.T) {
+	path := filepath.Join(shortTempDir(t), "mac-identity.key")
+	if _, err := loadOrCreateMacIdentity(path); err != nil {
+		t.Fatal(err)
+	}
+	// Loose permissions: fail closed, do not silently chmod.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateMacIdentity(path); err == nil {
+		t.Fatal("loose-permission identity file accepted")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateMacIdentity(path); err != nil {
+		t.Fatalf("restored 0600 identity rejected: %v", err)
+	}
+	// Symlink: rejected even when the target is valid.
+	link := path + "-link"
+	if err := os.Symlink(path, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if _, err := loadOrCreateMacIdentity(link); err == nil {
+		t.Fatal("identity via symlink accepted")
 	}
 }

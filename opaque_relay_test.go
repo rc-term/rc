@@ -3,11 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -130,13 +136,16 @@ func (p *recordingProxy) bytes() []byte {
 
 // TestOpaqueRelaySeesOnlyCiphertext proves the P0 transport property: a
 // relay forwarding raw TLS bytes between the browser and the Mac learns no
-// enrollment secret, capability, session cookie, session name, or terminal
-// content. The tamper subtest proves an active relay cannot modify the
-// stream undetected (TLS record authentication rejects it).
+// enrollment secret, capability, session cookie, session name, device
+// public key, or terminal content — in either direction — while PoP-signed
+// traffic (enrollment with a device key, signed paste, signed snapshot
+// read-back of the echoed canary) flows end-to-end. The tamper subtest
+// proves an active relay cannot modify the stream undetected (TLS record
+// authentication rejects it).
 func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	sid := e.startSession(t, "relaycanary", 80, 12, "/bin/cat")
-	f := newWebFixture(t, e, []string{"relaycanary"}, nil)
+	f := newWebFixture(t, e, []string{"relaycanary"}, func(c *Config) { c.RequirePoP = true })
 
 	srv := httptest.NewUnstartedServer(f.web)
 	srv.StartTLS()
@@ -147,11 +156,12 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	client := srv.Client()
 	client.Timeout = 10 * time.Second
 
+	priv, pubkey := testDeviceKey(t)
 	capability, secret, _, err := f.store.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
-	enrollBody, _ := json.Marshal(map[string]string{"code": secret, "name": "RelayCanaryDevice"})
+	enrollBody, _ := json.Marshal(map[string]string{"code": secret, "name": "RelayCanaryDevice", "pubkey": pubkey})
 	req, _ := http.NewRequest(http.MethodPost, base+"/enroll/"+capability, bytes.NewReader(enrollBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
@@ -161,6 +171,7 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 		t.Fatalf("enroll via relay: %v", err)
 	}
 	cookie := resp.Header.Get("Set-Cookie")
+	deviceID := resp.Header.Get("X-RC-Device-Id")
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("enroll via relay status=%d", resp.StatusCode)
@@ -169,41 +180,102 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	if i := strings.Index(cookie, "="); i >= 0 {
 		token = strings.SplitN(cookie[i+1:], ";", 2)[0]
 	}
-	if token == "" {
-		t.Fatalf("no token in Set-Cookie %q", cookie)
+	if token == "" || deviceID == "" {
+		t.Fatalf("enroll response missing token/deviceID (cookie=%q deviceID=%q)", cookie, deviceID)
 	}
+	cookieHdr := sessionCookieName + "=" + token
 
+	// signedReq builds a PoP-signed request against baseURL: challenge from
+	// the relay-fronted server, canonical over the decoded path, fetch to
+	// the percent-encoded path (as the browser does for "$"-prefixed IDs).
+	signedReq := func(baseURL, method, decodedPath string, body []byte) (*http.Response, error) {
+		creq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/challenge", nil)
+		creq.Header.Set("Cookie", cookieHdr)
+		cresp, err := client.Do(creq)
+		if err != nil {
+			return nil, err
+		}
+		defer cresp.Body.Close()
+		if cresp.StatusCode != 200 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		var chal struct {
+			Nonce string `json:"nonce"`
+			Boot  string `json:"boot"`
+		}
+		if err := json.NewDecoder(cresp.Body).Decode(&chal); err != nil {
+			return nil, err
+		}
+		bodyHash := sha256.Sum256(body)
+		canonical := popDomain + "\n" + method + "\n" + decodedPath + "\n" + hex.EncodeToString(bodyHash[:]) + "\n" + deviceID + "\n" + chal.Nonce + "\n" + chal.Boot
+		digest := sha256.Sum256([]byte(canonical))
+		rNum, sNum, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+		if err != nil {
+			return nil, err
+		}
+		sig := make([]byte, 64)
+		rNum.FillBytes(sig[:32])
+		sNum.FillBytes(sig[32:])
+		encPath := "/api/sessions/" + url.PathEscape(sid)
+		switch {
+		case strings.HasSuffix(decodedPath, "/paste"):
+			encPath += "/paste"
+		case strings.HasSuffix(decodedPath, "/snapshot"):
+			encPath += "/snapshot"
+		}
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		out, _ := http.NewRequest(method, baseURL+encPath, rdr)
+		out.Header.Set("Cookie", cookieHdr)
+		out.Header.Set(popNonceHeader, chal.Nonce)
+		out.Header.Set(popBootHeader, chal.Boot)
+		out.Header.Set(popSigHeader, base64.RawURLEncoding.EncodeToString(sig))
+		if method == http.MethodPost {
+			out.Header.Set("Content-Type", "application/json")
+			out.Header.Set("X-RC-CSRF", "1")
+			out.Header.Set("X-RC-Request-Id", "relay-test-1")
+			out.Header.Set("Origin", baseURL)
+		}
+		return client.Do(out)
+	}
 	const pasteCanary = "CANARY-PASTE-RELAY-9f27-do-not-leak"
-	req, _ = http.NewRequest(http.MethodGet, base+"/api/sessions/"+sid+"/snapshot", nil)
-	req.Header.Set("Cookie", sessionCookieName+"="+token)
-	resp, err = client.Do(req)
+	pasteBody, _ := json.Marshal(map[string]string{"text": pasteCanary})
+	resp, err = signedReq(base, http.MethodPost, "/api/sessions/"+sid+"/paste", pasteBody)
 	if err != nil {
-		t.Fatalf("snapshot via relay: %v", err)
+		t.Fatalf("signed paste via relay: %v", err)
 	}
-	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
-		t.Fatalf("snapshot via relay status=%d", resp.StatusCode)
+		t.Fatalf("signed paste via relay status=%d", resp.StatusCode)
 	}
 
-	pasteBody, _ := json.Marshal(map[string]string{"text": pasteCanary})
-	req, _ = http.NewRequest(http.MethodPost, base+"/api/sessions/"+sid+"/paste", bytes.NewReader(pasteBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-RC-CSRF", "1")
-	req.Header.Set("X-RC-Request-Id", "relay-test-1")
-	req.Header.Set("Origin", base)
-	req.Header.Set("Cookie", sessionCookieName+"="+token)
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatalf("paste via relay: %v", err)
+	// Read the echoed canary back over a signed snapshot (S2C direction):
+	// the pane runs cat, so the pasted text is echoed into the snapshot.
+	found := false
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && !found {
+		sresp, serr := signedReq(base, http.MethodGet, "/api/sessions/"+sid+"/snapshot", nil)
+		if serr != nil {
+			t.Fatalf("signed snapshot via relay: %v", serr)
+		}
+		bodyBytes, _ := io.ReadAll(sresp.Body)
+		sresp.Body.Close()
+		if sresp.StatusCode != 200 {
+			t.Fatalf("signed snapshot via relay status=%d", sresp.StatusCode)
+		}
+		found = bytes.Contains(bodyBytes, []byte(pasteCanary))
+		if !found {
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("paste via relay status=%d", resp.StatusCode)
+	if !found {
+		t.Fatal("pasted canary never appeared in snapshot read-back through relay")
 	}
 
 	// Give the proxy a moment to record trailing bytes.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(proxy.bytes()) > 4096 {
 			break
@@ -214,7 +286,7 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	if len(captured) == 0 {
 		t.Fatal("proxy captured no bytes; test is vacuous")
 	}
-	for _, needle := range []string{secret, capability, token, pasteCanary, "relaycanary", "RelayCanaryDevice"} {
+	for _, needle := range []string{secret, capability, token, pasteCanary, pubkey, "relaycanary", "RelayCanaryDevice"} {
 		if bytes.Contains(captured, []byte(needle)) {
 			t.Fatalf("relay captured plaintext %q (%d bytes observed)", needle, len(captured))
 		}
@@ -225,11 +297,11 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	// content.
 	proxy2 := startRecordingProxy(t, target, 64)
 	base2 := "https://" + proxy2.addr()
-	req, _ = http.NewRequest(http.MethodGet, base2+"/api/sessions/"+sid+"/snapshot", nil)
-	req.Header.Set("Cookie", sessionCookieName+"="+token)
-	ctx2, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	resp, err = client.Do(req.WithContext(ctx2))
+	treq, _ := http.NewRequestWithContext(ctx2, http.MethodGet, base2+"/api/sessions/"+url.PathEscape(sid)+"/snapshot", nil)
+	treq.Header.Set("Cookie", cookieHdr)
+	resp, err = client.Do(treq)
 	if err == nil {
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
