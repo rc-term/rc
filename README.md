@@ -233,12 +233,13 @@ The web API never exposes device/pair/share administration endpoints.
   parser: terminal bytes are treated as untrusted text, styled via text
   nodes only, and unsupported sequences (OSC, hyperlinks, clipboard
   operations) are dropped; beyond a segment bound it falls back to plain
-  text. Copying is in the `⋯` menu: **Select & copy** freezes the current
+  text. Copying is in the `⋯` menu: **Copy to end** freezes the current
   snapshot in memory as tappable lines (live output keeps streaming to the
   session in the background, but the frozen view does not change, so native
-  long-press selection and scrolling stay stable even during streaming; one
-  tap on a line selects from there to the end of the buffer (tap again for a
-  shorter end, or long-press text), then Copy range/Copy all —
+  long-press selection and scrolling stay stable even during streaming;
+  every tap selects from that line to the end of the buffer — tap once on a
+  recap title, tap again anywhere to move the start, always to the end —
+  then Copy to end/Copy all, or long-press text for a manual selection;
   **Exit** resumes live output and Follow). **Copy last 200 lines** and
   **Copy entire buffer** copy plain text with styling stripped and no
   display wrapping, and the confirmation names the exact line range copied
