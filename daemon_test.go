@@ -196,7 +196,8 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	}
 
 	var out, errOut bytes.Buffer
-	if code := cmdStatus(paths, &out, &errOut); code != 0 || !strings.Contains(out.String(), "version:") {
+	if code := cmdStatus(paths, &out, &errOut); code != 0 || !strings.Contains(out.String(), "version:") ||
+		!strings.Contains(out.String(), "require_pop=false") {
 		t.Fatalf("cmdStatus code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()
@@ -204,7 +205,8 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 		t.Fatalf("cmdList code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()
-	if code := cmdDevices(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "Daemon Phone") {
+	if code := cmdDevices(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "Daemon Phone") ||
+		!strings.Contains(out.String(), "cookie-only (no device key)") {
 		t.Fatalf("cmdDevices code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()

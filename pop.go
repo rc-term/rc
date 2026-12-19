@@ -76,7 +76,7 @@ func (s *WebServer) consumePoPChallenge(nonce, deviceID string) bool {
 // signing and appends the raw query, matching this exactly.
 func popRequestPath(r *http.Request) string {
 	p := r.URL.Path
-	if r.URL.RawQuery != "" {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		p += "?" + r.URL.RawQuery
 	}
 	return p

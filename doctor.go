@@ -138,12 +138,14 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if info, err := os.Stat(paths.MacIdentity); err != nil {
+	if info, err := os.Lstat(paths.MacIdentity); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			r.line("WARN", "mac identity", paths.MacIdentity+" does not exist yet (created on first daemon start; losing it requires re-pairing devices)")
 		} else {
 			r.line("FAIL", "mac identity", err.Error())
 		}
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		r.line("FAIL", "mac identity", paths.MacIdentity+" is a symlink; require a regular file")
 	} else if info.Mode().Perm()&0o077 != 0 {
 		r.line("FAIL", "mac identity", fmt.Sprintf("%s has permissions %o; require 0600 (chmod 600 %s)", paths.MacIdentity, info.Mode().Perm(), paths.MacIdentity))
 	} else if data, rerr := os.ReadFile(paths.MacIdentity); rerr != nil {

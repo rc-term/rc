@@ -434,7 +434,10 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if strings.HasPrefix(path, "/api/") {
+	// /api/challenge is exempt from the shared global bucket: it has its
+	// own per-device limiter, and counting it here would let one stolen
+	// cookie exhaust the global budget and starve every other device.
+	if strings.HasPrefix(path, "/api/") && path != "/api/challenge" {
 		if !s.limiter.Allow("api", apiRateLimit, apiRateWindow) {
 			w.Header().Set("Retry-After", "60")
 			writeError(w, http.StatusTooManyRequests, "request rate limit exceeded")

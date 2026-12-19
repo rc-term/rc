@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
@@ -294,17 +293,11 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 
 	// Active tampering: flip one byte in the server-to-client stream; the
 	// TLS client must reject the connection rather than act on modified
-	// content.
+	// content. The request is a fully PoP-signed ceremony (challenge +
+	// signed snapshot) driven through the tampering proxy.
 	proxy2 := startRecordingProxy(t, target, 64)
 	base2 := "https://" + proxy2.addr()
-	ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	treq, _ := http.NewRequestWithContext(ctx2, http.MethodGet, base2+"/api/sessions/"+url.PathEscape(sid)+"/snapshot", nil)
-	treq.Header.Set("Cookie", cookieHdr)
-	resp, err = client.Do(treq)
-	if err == nil {
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		t.Fatalf("tampered relay stream accepted with status=%d; want TLS failure", resp.StatusCode)
+	if _, terr := signedReq(base2, http.MethodGet, "/api/sessions/"+sid+"/snapshot", nil); terr == nil {
+		t.Fatal("tampered relay stream accepted; want TLS failure")
 	}
 }

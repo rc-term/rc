@@ -456,6 +456,32 @@ func TestPoPEnrollmentRejectsNonCanonicalPubkey(t *testing.T) {
 	}
 }
 
+// One device flooding /api/challenge far beyond the global API budget
+// must not starve other devices: challenge issuance is exempt from the
+// shared global limiter (its per-device limiter still applies).
+func TestPoPChallengeExemptFromGlobalAPILimiter(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	_, attackerPub := testDeviceKey(t)
+	_, victimPub := testDeviceKey(t)
+	status, ahdr, _ := enrollWithPubkey(t, f, attackerPub)
+	if status != 200 {
+		t.Fatalf("attacker enroll status=%d", status)
+	}
+	attackerCookie := cookieFromHdr(t, ahdr)
+	status, vhdr, _ := enrollWithPubkey(t, f, victimPub)
+	if status != 200 {
+		t.Fatalf("victim enroll status=%d", status)
+	}
+	victimCookie := cookieFromHdr(t, vhdr)
+	for i := 0; i < apiRateLimit+50; i++ {
+		f.get("/api/challenge", map[string]string{"Cookie": attackerCookie})
+	}
+	if st, _, _ := f.get("/api/challenge", map[string]string{"Cookie": victimCookie}); st != 200 {
+		t.Fatalf("victim challenge after global-budget flood status=%d want 200", st)
+	}
+}
+
 func TestMacIdentityFailClosed(t *testing.T) {
 	path := filepath.Join(shortTempDir(t), "mac-identity.key")
 	if _, err := loadOrCreateMacIdentity(path); err != nil {
