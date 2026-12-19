@@ -33,6 +33,7 @@
   let retryTimer = null;
   let retryDelay = 1000;
   let snapshotText = '';
+  let snapshotPlain = '';
   let bracketedPaste = false;
   let busy = false;
   let firstSnapshot = true;
@@ -120,7 +121,7 @@
     if (snapshotText) {
       const top = terminal.scrollTop;
       const shown = displayText(snapshotText);
-      terminal.textContent = shown;
+      renderTerminal(shown);
       setScrollTop(followOutput ? lastContentScrollTop(shown) : top);
     }
   }
@@ -149,7 +150,7 @@
     // rows), minus trailing blank rows from the capture padding.
     const lines = text.split('\n');
     let trailing = 0;
-    for (let i = lines.length - 1; i >= 0 && lines[i].trim() === ''; i--) trailing++;
+    for (let i = lines.length - 1; i >= 0 && stripANSI(lines[i]).trim() === ''; i--) trailing++;
     if (trailing >= lines.length) return 0;
     const lh = parseFloat(getComputedStyle(terminal).lineHeight) || 17;
     return Math.max(0, terminal.scrollHeight - terminal.clientHeight - trailing * lh);
@@ -224,22 +225,250 @@
     }
   }
 
+  // --- Minimal safe ANSI SGR rendering -----------------------------------
+  // Terminal output is untrusted: escape sequences are parsed into
+  // validated style state and rendered with text nodes and element.style
+  // only. Unsupported sequences (OSC, hyperlinks, clipboard operations,
+  // cursor control) are dropped. The resulting DOM text contains no
+  // escape bytes, so selection and copy operate on plain text as before.
+  const ANSI_STD = ['#000000', '#cd3131', '#0dbc79', '#e5e510', '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5'];
+  const ANSI_BRIGHT = ['#666666', '#f14c4c', '#23d18b', '#f5f543', '#3b8eea', '#d670d6', '#29b8db', '#ffffff'];
+  const ANSI_CUBE = [0, 95, 135, 175, 215, 255];
+  const ANSI_MAX_SEGMENTS = 4096;
+  const ANSI_DEF_FG = 'var(--term-text)';
+  const ANSI_DEF_BG = 'var(--term-bg)';
+
+  function ansiColor256(n) {
+    if (n < 8) return ANSI_STD[n];
+    if (n < 16) return ANSI_BRIGHT[n - 8];
+    if (n < 232) {
+      const v = n - 16;
+      return 'rgb(' + ANSI_CUBE[Math.floor(v / 36)] + ',' + ANSI_CUBE[Math.floor((v % 36) / 6)] + ',' + ANSI_CUBE[v % 6] + ')';
+    }
+    const v = 8 + (n - 232) * 10;
+    return 'rgb(' + v + ',' + v + ',' + v + ')';
+  }
+
+  function ansiDefaultStyle() {
+    return { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false, inverse: false };
+  }
+
+  function ansiStyleKey(st) {
+    if (!st.fg && !st.bg && !st.bold && !st.dim && !st.italic && !st.underline && !st.inverse) return '';
+    return [st.fg || '', st.bg || '', st.bold ? 1 : 0, st.dim ? 1 : 0, st.italic ? 1 : 0, st.underline ? 1 : 0, st.inverse ? 1 : 0].join('|');
+  }
+
+  function ansiApplySGR(st, paramStr) {
+    const raw = paramStr === '' ? [0] : paramStr.split(';').map((p) => {
+      const n = parseInt(p, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw[i];
+      if (code === 0) Object.assign(st, ansiDefaultStyle());
+      else if (code === 1) st.bold = true;
+      else if (code === 2) st.dim = true;
+      else if (code === 3) st.italic = true;
+      else if (code === 4) st.underline = true;
+      else if (code === 7) st.inverse = true;
+      else if (code === 21) st.bold = false;
+      else if (code === 22) { st.bold = false; st.dim = false; }
+      else if (code === 23) st.italic = false;
+      else if (code === 24) st.underline = false;
+      else if (code === 27) st.inverse = false;
+      else if (code >= 30 && code <= 37) st.fg = ANSI_STD[code - 30];
+      else if (code === 39) st.fg = null;
+      else if (code >= 40 && code <= 47) st.bg = ANSI_STD[code - 40];
+      else if (code === 49) st.bg = null;
+      else if (code >= 90 && code <= 97) st.fg = ANSI_BRIGHT[code - 90];
+      else if (code >= 100 && code <= 107) st.bg = ANSI_BRIGHT[code - 100];
+      else if (code === 38 || code === 48) {
+        const mode = raw[i + 1];
+        if (mode === 5 && i + 2 < raw.length) {
+          const n = raw[i + 2];
+          if (n >= 0 && n <= 255) {
+            if (code === 38) st.fg = ansiColor256(n); else st.bg = ansiColor256(n);
+          }
+          i += 2;
+        } else if (mode === 2 && i + 4 < raw.length) {
+          const clamp = (v) => Math.max(0, Math.min(255, v | 0));
+          const c = 'rgb(' + clamp(raw[i + 2]) + ',' + clamp(raw[i + 3]) + ',' + clamp(raw[i + 4]) + ')';
+          if (code === 38) st.fg = c; else st.bg = c;
+          i += 4;
+        }
+        // Malformed extended colors are ignored.
+      }
+      // All other codes are ignored.
+    }
+  }
+
+  // Parses ANSI text into styled segments. Returns null when the segment
+  // bound is exceeded so the caller can fall back to plain text.
+  function parseANSIRuns(text) {
+    const segments = [];
+    const st = ansiDefaultStyle();
+    let buf = '';
+    let curKey = '';
+    let i = 0;
+    const n = text.length;
+    const flush = () => {
+      if (!buf) return;
+      segments.push({ t: buf, key: curKey, style: curKey ? Object.assign({}, st) : null });
+      buf = '';
+    };
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '\x1b') {
+        if (i + 1 >= n) break;
+        const next = text[i + 1];
+        if (next === '[') {
+          let j = i + 2;
+          while (j < n) {
+            const c = text.charCodeAt(j);
+            if (c >= 0x40 && c <= 0x7e) break;
+            j++;
+          }
+          if (j >= n) break; // unterminated sequence: drop the rest
+          if (text[j] === 'm') {
+            // Compute the next style on a copy first: the buffered text
+            // belongs to the current style and must be flushed with it
+            // before the new style is committed.
+            const nextStyle = Object.assign({}, st);
+            ansiApplySGR(nextStyle, text.slice(i + 2, j));
+            const after = ansiStyleKey(nextStyle);
+            if (after !== curKey) {
+              flush();
+              Object.assign(st, nextStyle);
+              curKey = after;
+            }
+          }
+          i = j + 1;
+        } else if (next === ']') {
+          // OSC (hyperlinks, clipboard, titles): skip to BEL or ST.
+          let j = i + 2;
+          while (j < n && text[j] !== '\x07' && !(text[j] === '\x1b' && text[j + 1] === '\\')) j++;
+          i = j < n ? (text[j] === '\x07' ? j + 1 : j + 2) : n;
+        } else if (next === '(' || next === ')' || next === '*' || next === '+' || next === '#') {
+          i += 3;
+        } else {
+          i += 2;
+        }
+        if (segments.length > ANSI_MAX_SEGMENTS) return null;
+        continue;
+      }
+      const code = text.charCodeAt(i);
+      if ((code < 0x20 && ch !== '\n' && ch !== '\t') || code === 0x7f) {
+        i++;
+        continue;
+      }
+      buf += ch;
+      i++;
+    }
+    flush();
+    return segments.length > ANSI_MAX_SEGMENTS ? null : segments;
+  }
+
+  function stripANSI(text) {
+    if (text.indexOf('\x1b') < 0) {
+      return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
+    }
+    const segs = parseANSIRuns(text);
+    if (!segs) {
+      return text
+        .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '')
+        .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
+        .replace(/\x1b[@-Z\\-_]/g, '')
+        .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
+    }
+    let out = '';
+    for (const seg of segs) out += seg.t;
+    return out;
+  }
+
+  function renderTerminal(raw) {
+    if (raw.indexOf('\x1b') < 0) {
+      terminal.textContent = raw;
+      return;
+    }
+    const segs = parseANSIRuns(raw);
+    if (!segs) {
+      terminal.textContent = stripANSI(raw);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const seg of segs) {
+      if (!seg.style) {
+        frag.appendChild(document.createTextNode(seg.t));
+        continue;
+      }
+      const st = seg.style;
+      const el = document.createElement('span');
+      let fg = st.fg || ANSI_DEF_FG;
+      let bg = st.bg || ANSI_DEF_BG;
+      if (st.inverse) { const tmp = fg; fg = bg; bg = tmp; }
+      if (fg !== ANSI_DEF_FG || st.inverse) el.style.color = fg;
+      if (bg !== ANSI_DEF_BG || st.inverse) el.style.backgroundColor = bg;
+      if (st.bold) el.style.fontWeight = '700';
+      if (st.dim) el.style.opacity = '0.62';
+      if (st.italic) el.style.fontStyle = 'italic';
+      if (st.underline) el.style.textDecoration = 'underline';
+      el.textContent = seg.t;
+      frag.appendChild(el);
+    }
+    terminal.replaceChildren(frag);
+  }
+
+  function truncateVisible(raw, maxVisible) {
+    let out = '';
+    let visible = 0;
+    let sawEscape = false;
+    let i = 0;
+    while (i < raw.length && visible < maxVisible) {
+      if (raw[i] === '\x1b' && i + 1 < raw.length) {
+        if (raw[i + 1] === '[') {
+          let j = i + 2;
+          while (j < raw.length) {
+            const c = raw.charCodeAt(j);
+            if (c >= 0x40 && c <= 0x7e) break;
+            j++;
+          }
+          if (j >= raw.length) break;
+          out += raw.slice(i, j + 1);
+          sawEscape = true;
+          i = j + 1;
+        } else {
+          out += raw.slice(i, i + 2);
+          sawEscape = true;
+          i += 2;
+        }
+        continue;
+      }
+      out += raw[i];
+      visible++;
+      i++;
+    }
+    out = out.replace(/ +$/, '');
+    if (sawEscape) out += '\x1b[0m';
+    return out;
+  }
+
   function displayText(text) {
     if (!wrapOn) return text.replace(/\t/g, '  ');
-    // Display-only presentation: collapse runs of blank lines and clamp
-    // long decorative separators. The raw snapshot is preserved verbatim
-    // for copying and for the exact (no-wrap) view.
+    // Display-only presentation (ANSI-aware): collapse runs of blank
+    // lines and clamp long decorative separators. The raw snapshot is
+    // preserved verbatim for copying and for the exact (no-wrap) view.
     const out = [];
     let blanks = 0;
     for (const line of text.split('\n')) {
-      if (/^\s*$/.test(line)) {
+      const plain = stripANSI(line);
+      if (/^\s*$/.test(plain)) {
         blanks += 1;
-        if (blanks <= 1) out.push('');
+        if (blanks <= 1) out.push(line);
         continue;
       }
       blanks = 0;
-      if (line.length > 44 && /^\s*[-=_~*#+]{10,}\s*$/.test(line)) {
-        out.push(line.slice(0, 44).trimEnd() + ' …');
+      if (plain.length > 44 && /^\s*[-=_~*#+]{10,}\s*$/.test(plain)) {
+        out.push(truncateVisible(line, 44) + ' …');
       } else {
         out.push(line);
       }
@@ -251,8 +480,9 @@
     const text = typeof snap.text === 'string' ? snap.text : '';
     const oldTop = terminal.scrollTop;
     snapshotText = text;
+    snapshotPlain = stripANSI(text);
     const shown = displayText(text);
-    terminal.textContent = shown;
+    renderTerminal(shown);
     if (firstSnapshot) {
       if (reconnectScrollTop != null && !followOutput) {
         setScrollTop(reconnectScrollTop);
@@ -615,7 +845,7 @@
     const sel = window.getSelection ? window.getSelection() : null;
     const selected = sel && !sel.isCollapsed &&
       (terminal.contains(sel.anchorNode) || terminal.contains(sel.focusNode)) ? sel.toString() : '';
-    const text = selected || snapshotText;
+    const text = selected || snapshotPlain;
     if (!text) {
       setError('Nothing to copy');
       return;

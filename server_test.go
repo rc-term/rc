@@ -110,7 +110,7 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 
 	_, _, js := f.get("/app.js", nil)
 	jsStr := string(js)
-	for _, want := range []string{"textContent", "EventSource", "Delivery uncertain", "selectionchange", "pendingSnapshot", "Follow: on", "auto-retried", "requestId"} {
+	for _, want := range []string{"textContent", "EventSource", "Delivery uncertain", "selectionchange", "pendingSnapshot", "Follow: on", "auto-retried", "requestId", "parseANSIRuns", "renderTerminal", "createElement", "replaceChildren"} {
 		if !strings.Contains(jsStr, want) {
 			t.Errorf("app.js missing UX/security behavior %q", want)
 		}
@@ -599,8 +599,28 @@ func TestUntrustedTerminalOutput(t *testing.T) {
 			t.Errorf("snapshot text missing %q: %q", want, snap.Text)
 		}
 	}
-	if strings.Contains(snap.Text, "\x1b[31m") {
-		t.Fatalf("capture should be plain text without ANSI: %q", snap.Text)
+	// Captures now carry SGR styling only (capture-pane -e): every escape
+	// in the snapshot must be a CSI SGR sequence, never OSC or other
+	// control introducers. Safe rendering is enforced client-side.
+	if !strings.Contains(snap.Text, "\x1b[31mRED") {
+		t.Fatalf("capture missing expected SGR styling: %q", snap.Text)
+	}
+	for i := 0; i < len(snap.Text); i++ {
+		if snap.Text[i] != 0x1b {
+			continue
+		}
+		rest := snap.Text[i:]
+		if !strings.HasPrefix(rest, "\x1b[") {
+			t.Fatalf("non-CSI escape in snapshot: %q", snap.Text)
+		}
+		j := 2
+		for j < len(rest) && !(rest[j] >= 0x40 && rest[j] <= 0x7e) {
+			j++
+		}
+		if j >= len(rest) || rest[j] != 'm' {
+			t.Fatalf("non-SGR escape in snapshot: %q", snap.Text)
+		}
+		i += j
 	}
 }
 
@@ -1507,5 +1527,29 @@ func TestUnauthenticatedDisclosureMatrix(t *testing.T) {
 	status, _, body := f.request(http.MethodGet, "/api/sessions", "", nil, map[string]string{"NoCookie": "1"})
 	if status != 401 || !strings.Contains(string(body), "authentication required") {
 		t.Fatalf("unauth api status=%d body=%s", status, body)
+	}
+}
+
+func TestCaptureIncludesANSIStyling(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "colored", 80, 12, "/bin/sh", "-c", `printf '\033[1;31mRED BOLD\033[0m plain \033[38;5;196m256\033[0m\n'; exec cat`)
+	f := newWebFixture(t, e, []string{"colored"}, nil)
+	waitCapture(t, e, sid, "RED BOLD")
+	status, _, body := f.get(f.sessionURLPath(sid, "snapshot"), nil)
+	if status != 200 {
+		t.Fatalf("snapshot status=%d", status)
+	}
+	var snap struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(body, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(snap.Text, "RED BOLD") || !strings.Contains(snap.Text, "\x1b[31mRED BOLD") || !strings.Contains(snap.Text, "\x1b[38;5;196m256") {
+		t.Fatalf("snapshot missing ANSI styling: %q", snap.Text)
+	}
+	// Plain text remains intact underneath the styling.
+	if !strings.Contains(snap.Text, "plain") {
+		t.Fatalf("snapshot plain text damaged: %q", snap.Text)
 	}
 }

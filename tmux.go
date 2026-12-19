@@ -464,8 +464,10 @@ func processParentPID(ctx context.Context, pid int) (int, error) {
 	return ppid, nil
 }
 
-// Capture returns tmux-rendered plain text for paneID, bounded to maxLines of
-// scrollback/visible output and maxBytes (tail-preserving).
+// Capture returns tmux-rendered text for paneID including ANSI SGR styling
+// (capture-pane -e), bounded to maxLines of scrollback/visible output and
+// maxBytes (tail-preserving). The client renders styling safely; the raw
+// snapshot remains the verbatim source for plain-text copy.
 func (t *Tmux) Capture(ctx context.Context, paneID string, maxLines, maxBytes int) (string, bool, error) {
 	if !paneIDRe.MatchString(paneID) {
 		return "", false, errInvalidID
@@ -475,7 +477,7 @@ func (t *Tmux) Capture(ctx context.Context, paneID string, maxLines, maxBytes in
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.timeout())
 	defer cancel()
-	cmd := t.newCmd(ctx, []string{"capture-pane", "-p", "-t", paneID, "-S", "-" + strconv.Itoa(maxLines)})
+	cmd := t.newCmd(ctx, []string{"capture-pane", "-p", "-e", "-t", paneID, "-S", "-" + strconv.Itoa(maxLines)})
 	tb := &tailBuffer{limit: maxBytes}
 	errb := &capWriter{limit: maxTmuxStderr}
 	cmd.Stdout = tb
