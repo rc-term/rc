@@ -14,9 +14,22 @@
   } catch (_) {
     code = '';
   }
-  // Clear the fragment immediately after reading it.
+  // The single-use capability lives in the path (/pair/<capability>). Keep
+  // it only in memory, then scrub both the fragment secret and the
+  // capability out of the address bar and history entry right away.
+  let capability = '';
+  try {
+    capability = decodeURIComponent((window.location.pathname.split('/')[2]) || '');
+  } catch (_) {
+    capability = '';
+  }
   if (window.history && window.history.replaceState) {
-    window.history.replaceState(null, '', window.location.pathname);
+    window.history.replaceState(null, '', '/pair');
+  }
+  if (!capability) {
+    errorEl.textContent = 'Enrollment link invalid. Run rc pair on your Mac and open the new one-time link.';
+    button.disabled = true;
+    return;
   }
   if (!nameInput.value || nameInput.value === 'Device') {
     if (/iPhone/i.test(navigator.userAgent)) nameInput.value = 'iPhone';
@@ -38,7 +51,7 @@
     errorEl.textContent = '';
     statusEl.textContent = 'Enrolling…';
     try {
-      const res = await fetch('/api/enroll', {
+      const res = await fetch('/enroll/' + encodeURIComponent(capability), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-RC-CSRF': '1' },
         body: JSON.stringify({ code, name })
@@ -46,7 +59,11 @@
       let data = null;
       try { data = await res.json(); } catch (_) { /* ignore */ }
       if (!res.ok) {
-        errorEl.textContent = (data && data.error) ? data.error : ('Enrollment failed (HTTP ' + res.status + ')');
+        // The server answers every invalid enrollment identically; say the
+        // same to the user whatever the precise cause was.
+        errorEl.textContent = res.status === 404
+          ? 'This enrollment link is invalid or expired. Run rc pair on your Mac and open the new one-time link.'
+          : ((data && data.error) ? data.error : ('Enrollment failed (HTTP ' + res.status + ')'));
         statusEl.textContent = '';
         button.disabled = false;
         return;

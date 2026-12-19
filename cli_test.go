@@ -563,7 +563,7 @@ func TestPairQRCode(t *testing.T) {
 	if code := cmdPair(paths, []string{"--qr"}, &out, &errOut); code != 0 {
 		t.Fatalf("pair --qr code=%d err=%q", code, errOut.String())
 	}
-	if s := out.String(); !strings.Contains(s, "/pair#") || !strings.Contains(s, "QRDATA") {
+	if s := out.String(); !strings.Contains(s, "/pair/") || !strings.Contains(s, "QRDATA") {
 		t.Fatalf("pair --qr out=%q err=%q", s, errOut.String())
 	}
 }
@@ -578,7 +578,7 @@ func TestPairQRCodeMissing(t *testing.T) {
 	if code := cmdPair(paths, []string{"--qr"}, &out, &errOut); code != 0 {
 		t.Fatalf("pair --qr missing code=%d err=%q", code, errOut.String())
 	}
-	if s := out.String(); !strings.Contains(s, "/pair#") {
+	if s := out.String(); !strings.Contains(s, "/pair/") {
 		t.Fatalf("pair --qr missing out=%q", s)
 	}
 	if !strings.Contains(errOut.String(), "qrencode not found") {

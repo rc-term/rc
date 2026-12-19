@@ -232,11 +232,12 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pairResp); err != nil {
 		t.Fatalf("admin pair: %v", err)
 	}
-	prefix := fmt.Sprintf("https://rc.test:%d/pair#", port)
-	if !strings.HasPrefix(pairResp.URL, prefix) {
-		t.Fatalf("pair URL = %q want prefix %q", pairResp.URL, prefix)
+	prefix := fmt.Sprintf("https://rc.test:%d/pair/", port)
+	if !strings.HasPrefix(pairResp.URL, prefix) || !strings.Contains(pairResp.URL, "#") {
+		t.Fatalf("pair URL = %q want prefix %q with fragment secret", pairResp.URL, prefix)
 	}
-	code := strings.TrimPrefix(pairResp.URL, prefix)
+	capAndSecret := strings.SplitN(strings.TrimPrefix(pairResp.URL, prefix), "#", 2)
+	capability, code := capAndSecret[0], capAndSecret[1]
 
 	baseURL := fmt.Sprintf("https://rc.test:%d", port)
 	transport := &http.Transport{
@@ -285,7 +286,7 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 
 	// Enrollment over HTTPS sets Secure, HttpOnly, SameSite=Strict cookie and HSTS.
 	enrollBody, _ := json.Marshal(map[string]string{"code": code, "name": "HTTPS Phone"})
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/enroll", strings.NewReader(string(enrollBody)))
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, strings.NewReader(string(enrollBody)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
 	req.Header.Set("Origin", baseURL)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -221,6 +222,7 @@ func setSecurityHeaders(w http.ResponseWriter, tlsConn bool) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
+	h.Set("X-Robots-Tag", "noindex, nofollow, noarchive")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
@@ -237,6 +239,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// writeGenericNotFound is the single indistinguishable response for every
+// unauthenticated or unknown route: no redirect, no identifying body, so
+// the service exposes no discoverable login, pairing page, app shell or
+// asset metadata to unauthorized clients.
+func writeGenericNotFound(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, "Not Found\n")
 }
 
 func writeMethodNotAllowed(w http.ResponseWriter, allow string) {
@@ -339,42 +351,17 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Path
-	// Public enrollment and static assets.
-	switch path {
-	case "/pair":
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			writeMethodNotAllowed(w, http.MethodGet)
-			return
-		}
-		s.serveStatic(w, r, "text/html; charset=utf-8", s.pairHTML)
+	// Capability-gated enrollment surface. The enrollment page and its
+	// assets are served only for a live enrollment capability, and GET or
+	// HEAD never consume it (prefetch/link-preview safe). Everything else
+	// unauthenticated gets an identical generic 404: no public login,
+	// pairing page, app shell or asset is discoverable.
+	if capability, asset, ok := parsePairPath(path); ok {
+		s.handlePairPath(w, r, capability, asset)
 		return
-	case "/pair.js":
-		s.serveStatic(w, r, "text/javascript; charset=utf-8", s.pairJS)
-		return
-	case "/app.css":
-		s.serveStatic(w, r, "text/css; charset=utf-8", s.appCSS)
-		return
-	case "/app.js":
-		s.serveStatic(w, r, "text/javascript; charset=utf-8", s.appJS)
-		return
-	case "/manifest.webmanifest":
-		s.serveStatic(w, r, "application/manifest+json; charset=utf-8", s.manifest)
-		return
-	case "/icon-180.png":
-		s.serveStatic(w, r, "image/png", s.icon180)
-		return
-	case "/icon-512.png":
-		s.serveStatic(w, r, "image/png", s.icon512)
-		return
-	case "/favicon.ico":
-		s.serveStatic(w, r, "image/png", s.icon180)
-		return
-	case "/api/enroll":
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		s.handleEnroll(w, r)
+	}
+	if capability, ok := parseEnrollPath(path); ok {
+		s.handleEnroll(w, r, capability)
 		return
 	}
 
@@ -385,11 +372,6 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	device, authErr := s.store.Authenticate(token)
 	if authErr != nil {
-		if path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			w.Header().Set("Location", "/pair")
-			w.WriteHeader(http.StatusSeeOther)
-			return
-		}
 		if strings.HasPrefix(path, "/api/") {
 			if !s.limiter.Allow("auth-fail", authFailRateLimit, authFailRateWindow) {
 				w.Header().Set("Retry-After", "60")
@@ -399,12 +381,7 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		if path == "/" {
-			w.Header().Set("Location", "/pair")
-			w.WriteHeader(http.StatusSeeOther)
-			return
-		}
-		http.NotFound(w, r)
+		writeGenericNotFound(w)
 		return
 	}
 	ctx := context.WithValue(r.Context(), authCtxKey{}, authInfo{device: device, token: token})
@@ -425,6 +402,24 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.serveStatic(w, r, "text/html; charset=utf-8", s.indexHTML)
+		return
+	case "/app.css":
+		s.serveStatic(w, r, "text/css; charset=utf-8", s.appCSS)
+		return
+	case "/app.js":
+		s.serveStatic(w, r, "text/javascript; charset=utf-8", s.appJS)
+		return
+	case "/manifest.webmanifest":
+		s.serveStatic(w, r, "application/manifest+json; charset=utf-8", s.manifest)
+		return
+	case "/icon-180.png":
+		s.serveStatic(w, r, "image/png", s.icon180)
+		return
+	case "/icon-512.png":
+		s.serveStatic(w, r, "image/png", s.icon512)
+		return
+	case "/favicon.ico":
+		s.serveStatic(w, r, "image/png", s.icon180)
 		return
 	case "/api/sessions":
 		if r.Method != http.MethodGet {
@@ -483,7 +478,60 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	http.NotFound(w, r)
+	writeGenericNotFound(w)
+}
+
+// parsePairPath matches /pair/<capability>[/<asset>].
+func parsePairPath(path string) (capability, asset string, ok bool) {
+	rest, found := strings.CutPrefix(path, "/pair/")
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) == 1 && parts[0] != "" {
+		return parts[0], "", true
+	}
+	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		return parts[0], parts[1], true
+	}
+	return "", "", false
+}
+
+// parseEnrollPath matches /enroll/<capability>.
+func parseEnrollPath(path string) (string, bool) {
+	rest, found := strings.CutPrefix(path, "/enroll/")
+	if !found || rest == "" || strings.Contains(rest, "/") {
+		return "", false
+	}
+	return rest, true
+}
+
+func (s *WebServer) handlePairPath(w http.ResponseWriter, r *http.Request, capability, asset string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeGenericNotFound(w)
+		return
+	}
+	if !s.store.ValidEnrollment(capability) {
+		writeGenericNotFound(w)
+		return
+	}
+	switch asset {
+	case "":
+		// The page is served under /pair/<capability>; asset URLs are
+		// rewritten to that capability-scoped prefix so relative
+		// resolution against the slash-less base path cannot drift to
+		// /pair/<asset> (which would 404).
+		html := bytes.ReplaceAll(s.pairHTML, []byte("__PAIR_CAP__"), []byte("/pair/"+capability))
+		s.serveStatic(w, r, "text/html; charset=utf-8", html)
+	case "pair.js":
+		s.serveStatic(w, r, "text/javascript; charset=utf-8", s.pairJS)
+	case "app.css":
+		s.serveStatic(w, r, "text/css; charset=utf-8", s.appCSS)
+	case "icon-180.png":
+		s.serveStatic(w, r, "image/png", s.icon180)
+	default:
+		writeGenericNotFound(w)
+	}
 }
 
 func (s *WebServer) serveStatic(w http.ResponseWriter, r *http.Request, ct string, data []byte) {
@@ -561,8 +609,19 @@ func (s *WebServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok
 	})
 }
 
-func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request) {
-	if !s.checkMutation(w, r) {
+func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capability string) {
+	// Every failure before a successful atomic redemption returns the
+	// same generic 404, so invalid, expired, fabricated and consumed
+	// enrollments — and mismatched secrets or malformed bodies — are
+	// indistinguishable. Global Host/Origin validation above still
+	// applies first; the mutation checks (non-empty Origin, CSRF header,
+	// JSON content type) are folded into the same generic response here.
+	if r.Method != http.MethodPost {
+		writeGenericNotFound(w)
+		return
+	}
+	if !s.store.ValidEnrollment(capability) {
+		writeGenericNotFound(w)
 		return
 	}
 	if !s.limiter.Allow("enroll", enrollRateLimit, enrollRateWindow) {
@@ -570,27 +629,35 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "too many enrollment attempts")
 		return
 	}
+	if r.Header.Get("Origin") == "" || r.Header.Get(csrfHeader) != "1" {
+		writeGenericNotFound(w)
+		return
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		writeGenericNotFound(w)
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 		Name string `json:"name"`
 	}
 	if herr := decodeJSONBody(w, r, &req); herr != nil {
-		writeError(w, herr.status, herr.msg)
+		writeGenericNotFound(w)
 		return
 	}
 	if req.Code == "" || len(req.Code) > 256 {
-		writeError(w, http.StatusUnauthorized, "invalid or expired enrollment")
+		writeGenericNotFound(w)
 		return
 	}
-	name, err := validateDeviceName(req.Name)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if _, err := validateDeviceName(req.Name); err != nil {
+		writeGenericNotFound(w)
 		return
 	}
-	device, rawToken, err := s.store.ConsumeEnrollment(req.Code, name)
+	device, rawToken, err := s.store.ConsumeEnrollment(capability, req.Code, req.Name)
 	if err != nil {
 		if errors.Is(err, errInvalidEnrollment) {
-			writeError(w, http.StatusUnauthorized, "invalid or expired enrollment")
+			writeGenericNotFound(w)
 			return
 		}
 		s.logger.Printf("enrollment failed: %v", err)

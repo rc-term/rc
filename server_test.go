@@ -28,17 +28,44 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 	f := newWebFixture(t, e, nil, nil)
 	client := &http.Client{Timeout: 3 * time.Second}
 
-	// Unauthenticated root redirects to /pair; /pair and static assets are public.
-	status, hdr, _ := f.request(http.MethodGet, "/", "", nil, map[string]string{"NoCookie": "1"})
-	if status != http.StatusSeeOther || hdr.Get("Location") != "/pair" {
-		t.Fatalf("unauth root status=%d location=%q", status, hdr.Get("Location"))
+	// Unauthenticated requests expose nothing: root, pairing routes and
+	// frontend assets all return the identical generic 404.
+	const generic404 = "Not Found\n"
+	for _, path := range []string{"/", "/pair", "/pair.js", "/app.css", "/app.js", "/manifest.webmanifest", "/icon-180.png", "/icon-512.png", "/favicon.ico", "/pair/bogus-capability", "/pair/bogus-capability/pair.js", "/enroll/bogus-capability"} {
+		status, hdr, body404 := f.request(http.MethodGet, path, "", nil, map[string]string{"NoCookie": "1"})
+		if status != http.StatusNotFound || string(body404) != generic404 || hdr.Get("Location") != "" {
+			t.Errorf("unauth %s status=%d loc=%q body=%q, want generic 404", path, status, hdr.Get("Location"), body404)
+		}
+		if hdr.Get("X-Robots-Tag") != "noindex, nofollow, noarchive" || hdr.Get("Cache-Control") != "no-store" || hdr.Get("Referrer-Policy") != "no-referrer" {
+			t.Errorf("unauth %s missing privacy headers: %+v", path, hdr)
+		}
 	}
-	status, hdr, pairHTML := f.request(http.MethodGet, "/pair", "", nil, map[string]string{"NoCookie": "1"})
+	// The enrollment page is served only with a live capability, and GETs
+	// never consume it.
+	capability, _, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, hdr, pairHTML := f.request(http.MethodGet, "/pair/"+capability, "", nil, map[string]string{"NoCookie": "1"})
 	if status != 200 || !strings.HasPrefix(hdr.Get("Content-Type"), "text/html") {
 		t.Fatalf("pair page status=%d ct=%q", status, hdr.Get("Content-Type"))
 	}
-	if !strings.Contains(string(pairHTML), `<script src="/pair.js"></script>`) || !strings.Contains(string(pairHTML), "Pair this device") {
-		t.Fatalf("unexpected pair html")
+	if !strings.Contains(string(pairHTML), `<script src="/pair/`+capability+`/pair.js"></script>`) || !strings.Contains(string(pairHTML), "Pair this device") {
+		t.Fatalf("unexpected pair html: %s", pairHTML)
+	}
+	if strings.Contains(string(pairHTML), "__PAIR_CAP__") {
+		t.Fatal("pair html capability token not rewritten")
+	}
+	for _, asset := range []string{"pair.js", "app.css", "icon-180.png"} {
+		if st, _, _ := f.request(http.MethodGet, "/pair/"+capability+"/"+asset, "", nil, map[string]string{"NoCookie": "1"}); st != 200 {
+			t.Errorf("capability asset %s status=%d", asset, st)
+		}
+	}
+	if st, _, b := f.request(http.MethodGet, "/pair/"+capability+"/bogus-asset", "", nil, map[string]string{"NoCookie": "1"}); st != 404 || string(b) != generic404 {
+		t.Errorf("bogus capability asset status=%d body=%q", st, b)
+	}
+	if !f.store.ValidEnrollment(capability) {
+		t.Fatal("GET requests consumed the enrollment capability")
 	}
 	status, hdr, body := f.get("/", nil)
 	if status != 200 || !strings.HasPrefix(hdr.Get("Content-Type"), "text/html") {
@@ -50,7 +77,7 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 			t.Errorf("CSP missing %q: %q", want, csp)
 		}
 	}
-	if hdr.Get("X-Content-Type-Options") != "nosniff" || hdr.Get("Referrer-Policy") != "no-referrer" || hdr.Get("Cache-Control") != "no-store" {
+	if hdr.Get("X-Content-Type-Options") != "nosniff" || hdr.Get("Referrer-Policy") != "no-referrer" || hdr.Get("Cache-Control") != "no-store" || hdr.Get("X-Robots-Tag") != "noindex, nofollow, noarchive" {
 		t.Errorf("missing security headers: %+v", hdr)
 	}
 	if hdr.Get("Strict-Transport-Security") != "" {
@@ -64,52 +91,52 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 		t.Fatalf("unexpected inline/external reference in html")
 	}
 
+	// Assets are served to authenticated devices only.
 	for _, asset := range []struct {
 		path string
 		ct   string
 	}{
 		{"/app.css", "text/css"},
 		{"/app.js", "text/javascript"},
-		{"/pair.js", "text/javascript"},
 		{"/manifest.webmanifest", "application/manifest+json"},
 		{"/icon-180.png", "image/png"},
 		{"/icon-512.png", "image/png"},
 	} {
-		status, hdr, data := f.request(http.MethodGet, asset.path, "", nil, map[string]string{"NoCookie": "1"})
+		status, hdr, data := f.get(asset.path, nil)
 		if status != 200 || !strings.HasPrefix(hdr.Get("Content-Type"), asset.ct) || len(data) == 0 {
 			t.Errorf("%s status=%d ct=%q len=%d", asset.path, status, hdr.Get("Content-Type"), len(data))
 		}
 	}
 
-	_, _, js := f.request(http.MethodGet, "/app.js", "", nil, map[string]string{"NoCookie": "1"})
+	_, _, js := f.get("/app.js", nil)
 	jsStr := string(js)
 	for _, want := range []string{"textContent", "EventSource", "Delivery uncertain", "selectionchange", "pendingSnapshot", "Follow: on", "auto-retried", "requestId"} {
 		if !strings.Contains(jsStr, want) {
 			t.Errorf("app.js missing UX/security behavior %q", want)
 		}
 	}
-	for _, forbidden := range []string{"innerHTML", "outerHTML", "eval(", "new Function", "document.write", "localStorage", "sessionStorage", "http://", "https://", "serviceWorker"} {
+	for _, forbidden := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function", "document.write", "localStorage", "sessionStorage", "http://", "https://", "serviceWorker"} {
 		if strings.Contains(jsStr, forbidden) {
 			t.Errorf("app.js contains forbidden pattern %q", forbidden)
 		}
 	}
-	_, _, pairJS := f.request(http.MethodGet, "/pair.js", "", nil, map[string]string{"NoCookie": "1"})
+	_, _, pairJS := f.request(http.MethodGet, "/pair/"+capability+"/pair.js", "", nil, map[string]string{"NoCookie": "1"})
 	for _, forbidden := range []string{"innerHTML", "outerHTML", "eval(", "document.write", "localStorage", "sessionStorage", "http://", "https://"} {
 		if strings.Contains(string(pairJS), forbidden) {
 			t.Errorf("pair.js contains forbidden pattern %q", forbidden)
 		}
 	}
-	if !strings.Contains(string(pairJS), "history.replaceState") || !strings.Contains(string(pairJS), "location.hash") {
-		t.Error("pair.js should read and clear the URL fragment")
+	if !strings.Contains(string(pairJS), "history.replaceState") || !strings.Contains(string(pairJS), "location.hash") || !strings.Contains(string(pairJS), "/enroll/") {
+		t.Error("pair.js should read the fragment secret, scrub capability+fragment from history, and post to the capability enroll route")
 	}
-	_, _, css := f.request(http.MethodGet, "/app.css", "", nil, map[string]string{"NoCookie": "1"})
+	_, _, css := f.get("/app.css", nil)
 	if strings.Contains(string(css), "http://") || strings.Contains(string(css), "https://") {
 		t.Error("app.css contains external URL")
 	}
 	if !strings.Contains(string(css), "prefers-color-scheme") {
 		t.Error("app.css missing light/dark preference support")
 	}
-	_, _, manifest := f.request(http.MethodGet, "/manifest.webmanifest", "", nil, map[string]string{"NoCookie": "1"})
+	_, _, manifest := f.get("/manifest.webmanifest", nil)
 	if !strings.Contains(string(manifest), `"display": "standalone"`) || !strings.Contains(string(manifest), "/icon-180.png") {
 		t.Errorf("unexpected manifest: %s", manifest)
 	}
@@ -119,7 +146,7 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 		t.Fatalf("HEAD / status=%d bodylen=%d", status, len(headBody))
 	}
 	status, _, nf := f.request(http.MethodGet, "/unknown", "", nil, map[string]string{"NoCookie": "1"})
-	if status != 404 || !strings.Contains(string(nf), "404") {
+	if status != 404 || string(nf) != generic404 {
 		t.Fatalf("unknown static status=%d body=%q", status, nf)
 	}
 	status, hdr, nfAPI := f.get("/api/nope", nil)
@@ -175,12 +202,13 @@ func TestAuthEnrollmentAndSessions(t *testing.T) {
 	}
 
 	// Enrollment: single-use, sets persistent HttpOnly SameSite=Strict cookie,
-	// stores only a hash, and rejects replay.
-	code, _, err := f.store.CreateEnrollment()
+	// stores only hashes, and rejects replay with the generic 404.
+	capability, code, _, err := f.store.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, hdr, data := f.post("/api/enroll", mustJSON(t, map[string]string{"code": code, "name": "My iPhone"}), map[string]string{"NoCookie": "1"})
+	enrollPath := "/enroll/" + capability
+	status, hdr, data := f.post(enrollPath, mustJSON(t, map[string]string{"code": code, "name": "My iPhone"}), map[string]string{"NoCookie": "1"})
 	if status != 200 || !strings.Contains(string(data), `"ok":true`) {
 		t.Fatalf("enroll status=%d body=%s", status, data)
 	}
@@ -205,52 +233,64 @@ func TestAuthEnrollmentAndSessions(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("new device cookie rejected: %d", status)
 	}
-	// Replay of enrollment code fails.
-	status, _, _ = f.post("/api/enroll", mustJSON(t, map[string]string{"code": code, "name": "Replay"}), map[string]string{"NoCookie": "1"})
-	if status != 401 {
-		t.Fatalf("enrollment replay status=%d", status)
+	// Replay of the consumed enrollment fails with the generic 404.
+	status, _, replayBody := f.post(enrollPath, mustJSON(t, map[string]string{"code": code, "name": "Replay"}), map[string]string{"NoCookie": "1"})
+	if status != 404 || string(replayBody) != "Not Found\n" {
+		t.Fatalf("enrollment replay status=%d body=%q", status, replayBody)
 	}
-	// Enrollment code expiry.
-	code2, _, err := f.store.CreateEnrollment()
+	// Fabricated capability is indistinguishable from replay.
+	status, _, bogusBody := f.post("/enroll/bogus-capability", mustJSON(t, map[string]string{"code": code, "name": "Bogus"}), map[string]string{"NoCookie": "1"})
+	if status != 404 || string(bogusBody) != string(replayBody) {
+		t.Fatalf("bogus enroll status=%d body=%q, want identical generic 404", status, bogusBody)
+	}
+	// Enrollment expiry.
+	cap2, code2, _, err := f.store.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
 	oldNow := f.store.now
 	f.store.now = func() time.Time { return oldNow().Add(enrollmentTTL + time.Second) }
-	status, _, _ = f.post("/api/enroll", mustJSON(t, map[string]string{"code": code2, "name": "Late"}), map[string]string{"NoCookie": "1"})
+	status, _, expiredBody := f.post("/enroll/"+cap2, mustJSON(t, map[string]string{"code": code2, "name": "Late"}), map[string]string{"NoCookie": "1"})
 	f.store.now = oldNow
-	if status != 401 {
-		t.Fatalf("expired enrollment status=%d", status)
+	if status != 404 || string(expiredBody) != string(replayBody) {
+		t.Fatalf("expired enrollment status=%d body=%q, want identical generic 404", status, expiredBody)
 	}
-	// Enrollment mutation protections.
-	code3, _, _ := f.store.CreateEnrollment()
+	// Enrollment mutation protections: every rejection is the same
+	// generic 404 and none of them consume the enrollment.
+	cap3, code3, _, _ := f.store.CreateEnrollment()
 	for _, tc := range []struct {
 		name    string
 		headers map[string]string
 		body    string
-		want    int
 	}{
-		{"missing csrf", map[string]string{"NoCookie": "1", "X-RC-CSRF": ""}, mustJSON(t, map[string]string{"code": code3, "name": "x"}), 403},
-		{"missing origin", map[string]string{"NoCookie": "1", "Origin": ""}, mustJSON(t, map[string]string{"code": code3, "name": "x"}), 403},
-		{"bad content type", map[string]string{"NoCookie": "1", "Content-Type": "text/plain"}, mustJSON(t, map[string]string{"code": code3, "name": "x"}), 415},
-		{"bad json", map[string]string{"NoCookie": "1"}, "{", 400},
-		{"unknown field", map[string]string{"NoCookie": "1"}, `{"code":"x","extra":1}`, 400},
-		{"bad name", map[string]string{"NoCookie": "1"}, mustJSON(t, map[string]string{"code": code3, "name": "bad\nname"}), 400},
+		{"missing csrf", map[string]string{"NoCookie": "1", "X-RC-CSRF": ""}, mustJSON(t, map[string]string{"code": code3, "name": "x"})},
+		{"missing origin", map[string]string{"NoCookie": "1", "Origin": ""}, mustJSON(t, map[string]string{"code": code3, "name": "x"})},
+		{"bad content type", map[string]string{"NoCookie": "1", "Content-Type": "text/plain"}, mustJSON(t, map[string]string{"code": code3, "name": "x"})},
+		{"bad json", map[string]string{"NoCookie": "1"}, "{"},
+		{"unknown field", map[string]string{"NoCookie": "1"}, `{"code":"x","extra":1}`},
+		{"bad name", map[string]string{"NoCookie": "1"}, mustJSON(t, map[string]string{"code": code3, "name": "bad\nname"})},
+		{"wrong secret", map[string]string{"NoCookie": "1"}, mustJSON(t, map[string]string{"code": "wrong-secret", "name": "x"})},
 	} {
-		status, _, data := f.post("/api/enroll", tc.body, tc.headers)
-		if status != tc.want {
-			t.Errorf("%s: status=%d want=%d body=%s", tc.name, status, tc.want, data)
+		status, _, data := f.post("/enroll/"+cap3, tc.body, tc.headers)
+		if status != 404 || string(data) != "Not Found\n" {
+			t.Errorf("%s: status=%d body=%q, want generic 404", tc.name, status, data)
+		}
+	}
+	// GET/HEAD on the enroll route must not consume the enrollment.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		if st, _, _ := f.request(method, "/enroll/"+cap3, "", nil, map[string]string{"NoCookie": "1"}); st != 404 {
+			t.Errorf("%s enroll status=%d, want generic 404", method, st)
 		}
 	}
 	// The valid code was not consumed by rejected mutation attempts.
-	status, _, _ = f.post("/api/enroll", mustJSON(t, map[string]string{"code": code3, "name": "Valid"}), map[string]string{"NoCookie": "1"})
+	status, _, _ = f.post("/enroll/"+cap3, mustJSON(t, map[string]string{"code": code3, "name": "Valid"}), map[string]string{"NoCookie": "1"})
 	if status != 200 {
 		t.Fatalf("valid enroll after rejected attempts status=%d", status)
 	}
 
 	// Device expiration fails authentication.
-	code4, _, _ := f.store.CreateEnrollment()
-	_, raw4, err := f.store.ConsumeEnrollment(code4, "Expiring")
+	cap4, code4, _, _ := f.store.CreateEnrollment()
+	_, raw4, err := f.store.ConsumeEnrollment(cap4, code4, "Expiring")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,11 +352,15 @@ func TestAuthFailureRateLimit(t *testing.T) {
 func TestEnrollmentRateLimit(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
+	capability, _, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
 	status := 0
 	for i := 0; i < enrollRateLimit+1; i++ {
-		status, _, _ = f.post("/api/enroll", `{"code":"bogus-code","name":"x"}`, map[string]string{"NoCookie": "1"})
-		if i < enrollRateLimit && status != 401 {
-			t.Fatalf("attempt %d status=%d want 401", i, status)
+		status, _, _ = f.post("/enroll/"+capability, `{"code":"bogus-code","name":"x"}`, map[string]string{"NoCookie": "1"})
+		if i < enrollRateLimit && status != 404 {
+			t.Fatalf("attempt %d status=%d want generic 404", i, status)
 		}
 	}
 	if status != 429 {
@@ -1022,7 +1066,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	if _, _, err := st.AddShare(meta); err != nil {
 		t.Fatal(err)
 	}
-	code, _, err := st.CreateEnrollment()
+	capability, code, _, err := st.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1035,7 +1079,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	defer func() { web.Close(); ts.Close() }()
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	body := mustJSON(t, map[string]string{"code": code, "name": "Log Phone"})
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/enroll", strings.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/enroll/"+capability, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
 	req.Header.Set("Origin", ts.URL)
@@ -1065,7 +1109,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 		t.Fatalf("paste status=%d", resp.StatusCode)
 	}
 	logs := logBuf.String()
-	for _, secret := range []string{code, token, "SUPER-SECRET-PROMPT"} {
+	for _, secret := range []string{code, capability, token, "SUPER-SECRET-PROMPT"} {
 		if secret != "" && strings.Contains(logs, secret) {
 			t.Fatalf("log leaked secret data: %q", logs)
 		}
@@ -1214,19 +1258,23 @@ func TestReverseProxyMode(t *testing.T) {
 	})
 	pub := map[string]string{"Host": "rc.example.com"}
 
-	if status, _, body := f.get("/pair", pub); status != http.StatusOK {
+	pairCap, _, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := f.get("/pair/"+pairCap, pub); status != http.StatusOK {
 		t.Fatalf("pair via public host = %d %s", status, body)
 	}
 	if status, _, _ := f.get("/api/sessions", map[string]string{"Host": "rc.example.com", "NoCookie": "1"}); status != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated api via public host = %d, want 401", status)
 	}
-	if status, _, _ := f.get("/pair", map[string]string{"Host": "evil.example.com"}); status != http.StatusForbidden {
+	if status, _, _ := f.get("/pair/"+pairCap, map[string]string{"Host": "evil.example.com"}); status != http.StatusForbidden {
 		t.Fatalf("unknown host = %d, want 403", status)
 	}
 
 	enroll := func(headers map[string]string) (int, http.Header) {
 		t.Helper()
-		code, _, err := f.store.CreateEnrollment()
+		capability, code, _, err := f.store.CreateEnrollment()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1234,7 +1282,7 @@ func TestReverseProxyMode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		status, hdr, _ := f.post("/api/enroll", string(raw), headers)
+		status, hdr, _ := f.post("/enroll/"+capability, string(raw), headers)
 		return status, hdr
 	}
 	status, hdr := enroll(map[string]string{
@@ -1371,5 +1419,93 @@ func TestDashboardAssets(t *testing.T) {
 		if !strings.Contains(css, needle) {
 			t.Fatalf("app.css missing %s", needle)
 		}
+	}
+}
+
+func TestEnrollmentConcurrentConsumption(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	capability, secret, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := mustJSON(t, map[string]string{"code": secret, "name": "Racer"})
+	const racers = 8
+	statuses := make([]int, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			st, _, _ := f.post("/enroll/"+capability, body, map[string]string{"NoCookie": "1"})
+			statuses[slot] = st
+		}(i)
+	}
+	wg.Wait()
+	ok := 0
+	for _, st := range statuses {
+		switch st {
+		case http.StatusOK:
+			ok++
+		case http.StatusNotFound:
+		default:
+			t.Fatalf("unexpected concurrent enroll status %d", st)
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("concurrent consumption produced %d successes, want exactly 1 (statuses=%v)", ok, statuses)
+	}
+	// Exactly one new device (plus the fixture device) exists.
+	if views := f.store.ListDevices(); len(views) != 2 {
+		t.Fatalf("expected 2 devices after race, got %+v", views)
+	}
+}
+
+func TestUnauthenticatedDisclosureMatrix(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	const generic404 = "Not Found\n"
+	paths := []string{
+		"/", "/pair", "/pair/", "/pair/x", "/pair/x/pair.js", "/pair/x/app.css",
+		"/pair/x/extra/deep", "/enroll", "/enroll/", "/enroll/x", "/app.js",
+		"/app.css", "/manifest.webmanifest", "/icon-180.png", "/icon-512.png",
+		"/favicon.ico", "/version", "/unknown", "/admin/status",
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, path := range paths {
+			status, hdr, body := f.request(method, path, "", nil, map[string]string{"NoCookie": "1"})
+			if status != 404 {
+				t.Errorf("%s %s unauth status=%d, want 404", method, path, status)
+				continue
+			}
+			if method == http.MethodGet && string(body) != generic404 {
+				t.Errorf("%s unauth body=%q, want generic 404", path, body)
+			}
+			if hdr.Get("Location") != "" || hdr.Get("Set-Cookie") != "" {
+				t.Errorf("%s unauth leaked headers: Location=%q Set-Cookie=%q", path, hdr.Get("Location"), hdr.Get("Set-Cookie"))
+			}
+		}
+	}
+	// Malformed capabilities through the pair route are the same 404.
+	for _, cap := range []string{"..", "%2e%2e", strings.Repeat("a", 300), "a%20b", "a%2fb"} {
+		status, _, body := f.request(http.MethodGet, "/pair/"+cap, "", nil, map[string]string{"NoCookie": "1"})
+		if status != 404 || string(body) != generic404 {
+			t.Errorf("malformed capability %q status=%d body=%q", cap, status, body)
+		}
+	}
+	// A revoked device cookie gets the same treatment as no cookie.
+	if _, err := f.web.RevokeDevice(f.device.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/", "/app.js", "/manifest.webmanifest", "/pair"} {
+		status, _, body := f.request(http.MethodGet, path, "", nil, map[string]string{"Cookie": cookieHeader(f.token)})
+		if status != 404 || string(body) != generic404 {
+			t.Errorf("revoked cookie %s status=%d body=%q, want generic 404", path, status, body)
+		}
+	}
+	// API auth failures stay generic JSON (unchanged contract).
+	status, _, body := f.request(http.MethodGet, "/api/sessions", "", nil, map[string]string{"NoCookie": "1"})
+	if status != 401 || !strings.Contains(string(body), "authentication required") {
+		t.Fatalf("unauth api status=%d body=%s", status, body)
 	}
 }

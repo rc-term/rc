@@ -127,15 +127,19 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pair); err != nil {
 		t.Fatalf("pair: %v", err)
 	}
-	prefix := fmt.Sprintf("http://127.0.0.1:%d/pair#", port)
-	if !strings.HasPrefix(pair.URL, prefix) || len(strings.TrimPrefix(pair.URL, prefix)) < 40 {
+	prefix := fmt.Sprintf("http://127.0.0.1:%d/pair/", port)
+	if !strings.HasPrefix(pair.URL, prefix) || !strings.Contains(pair.URL, "#") {
 		t.Fatalf("pair URL unexpected: %q", pair.URL)
 	}
-	code := strings.TrimPrefix(pair.URL, prefix)
+	capAndSecret := strings.SplitN(strings.TrimPrefix(pair.URL, prefix), "#", 2)
+	capability, code := capAndSecret[0], capAndSecret[1]
+	if len(capability) < 40 || len(code) < 40 {
+		t.Fatalf("pair URL unexpected: %q", pair.URL)
+	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	body, _ := json.Marshal(map[string]string{"code": code, "name": "Daemon Phone"})
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/enroll", bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
 	req.Header.Set("Origin", baseURL)
@@ -193,7 +197,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 		t.Fatalf("cmdDevices code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()
-	if code := cmdPair(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "/pair#") {
+	if code := cmdPair(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "/pair/") {
 		t.Fatalf("cmdPair code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	// Find device id from admin devices.
@@ -386,8 +390,9 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	code := pair.URL[strings.LastIndex(pair.URL, "#")+1:]
+	capability := pair.URL[strings.LastIndex(pair.URL, "/pair/")+len("/pair/") : strings.LastIndex(pair.URL, "#")]
 	body, _ := json.Marshal(map[string]string{"code": code, "name": "Restart Phone"})
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/enroll", bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
 	req.Header.Set("Origin", baseURL)

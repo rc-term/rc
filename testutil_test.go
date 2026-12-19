@@ -222,11 +222,11 @@ func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*
 			t.Fatalf("add share %q: %v", name, err)
 		}
 	}
-	code, _, err := store.CreateEnrollment()
+	capability, secret, _, err := store.CreateEnrollment()
 	if err != nil {
 		t.Fatalf("CreateEnrollment: %v", err)
 	}
-	device, rawToken, err := store.ConsumeEnrollment(code, "Test Device")
+	device, rawToken, err := store.ConsumeEnrollment(capability, secret, "Test Device")
 	if err != nil {
 		t.Fatalf("ConsumeEnrollment: %v", err)
 	}

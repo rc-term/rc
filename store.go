@@ -68,7 +68,8 @@ type persistedState struct {
 }
 
 type enrollment struct {
-	expires time.Time
+	codeHash [32]byte
+	expires  time.Time
 }
 
 type Store struct {
@@ -271,8 +272,12 @@ func validateDeviceName(name string) (string, error) {
 	return name, nil
 }
 
-// CreateEnrollment creates a short-lived single-use pairing code in memory.
-func (s *Store) CreateEnrollment() (string, time.Time, error) {
+// CreateEnrollment creates a short-lived single-use enrollment in memory:
+// a high-entropy capability carried in the URL path (server-verifiable, so
+// the enrollment page can be gated without consuming anything) plus the
+// enrollment secret carried in the URL fragment (never sent to the server
+// in a URL). Only hashes are stored.
+func (s *Store) CreateEnrollment() (string, string, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -282,34 +287,67 @@ func (s *Store) CreateEnrollment() (string, time.Time, error) {
 		}
 	}
 	if len(s.enrollments) >= maxPendingEnroll {
-		return "", time.Time{}, errors.New("too many pending pairings; wait for an existing code to expire")
+		return "", "", time.Time{}, errors.New("too many pending pairings; wait for an existing code to expire")
 	}
-	token, err := randomToken(32)
+	capability, err := randomToken(32)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", "", time.Time{}, err
+	}
+	secret, err := randomToken(32)
+	if err != nil {
+		return "", "", time.Time{}, err
 	}
 	exp := now.Add(enrollmentTTL)
-	s.enrollments[hashTokenBytes(token)] = enrollment{expires: exp}
-	return token, exp, nil
+	s.enrollments[hashTokenBytes(capability)] = enrollment{codeHash: hashTokenBytes(secret), expires: exp}
+	return capability, secret, exp, nil
 }
 
-// ConsumeEnrollment redeems a single-use code and creates an independent device
-// with a persistent opaque session token. Only the token hash is stored.
-func (s *Store) ConsumeEnrollment(token, name string) (Device, string, error) {
+// ValidEnrollment reports whether capability names a live (unexpired,
+// unconsumed) enrollment without consuming it, so enrollment page and
+// asset requests — including browser prefetch and link previews — can be
+// served safely. Expired entries are dropped.
+func (s *Store) ValidEnrollment(capability string) bool {
+	if capability == "" || len(capability) > 256 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := hashTokenBytes(capability)
+	e, ok := s.enrollments[h]
+	if !ok {
+		return false
+	}
+	if !s.now().Before(e.expires) {
+		delete(s.enrollments, h)
+		return false
+	}
+	return true
+}
+
+// ConsumeEnrollment redeems a single-use enrollment (capability + secret)
+// and creates an independent device with a persistent opaque session
+// token. Only hashes are stored. A mismatched secret does not consume the
+// enrollment; a correct pair is deleted atomically under the store lock,
+// and restored only if device persistence fails.
+func (s *Store) ConsumeEnrollment(capability, secret, name string) (Device, string, error) {
 	name, err := validateDeviceName(name)
 	if err != nil {
 		return Device{}, "", err
 	}
-	if token == "" || len(token) > 256 {
+	if capability == "" || len(capability) > 256 || secret == "" || len(secret) > 256 {
 		return Device{}, "", errInvalidEnrollment
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	h := hashTokenBytes(token)
+	h := hashTokenBytes(capability)
 	e, ok := s.enrollments[h]
 	if !ok || !now.Before(e.expires) {
 		delete(s.enrollments, h)
+		return Device{}, "", errInvalidEnrollment
+	}
+	codeHash := hashTokenBytes(secret)
+	if subtle.ConstantTimeCompare(codeHash[:], e.codeHash[:]) != 1 {
 		return Device{}, "", errInvalidEnrollment
 	}
 	// Single-use: consume before any further work, restoring on any failure.

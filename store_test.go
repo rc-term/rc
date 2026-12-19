@@ -20,11 +20,17 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	code, exp, err := s.CreateEnrollment()
-	if err != nil || len(code) < 40 || time.Until(exp) > enrollmentTTL+time.Second {
-		t.Fatalf("CreateEnrollment code=%q exp=%v err=%v", code, exp, err)
+	capability, code, exp, err := s.CreateEnrollment()
+	if err != nil || len(capability) < 40 || len(code) < 40 || capability == code || time.Until(exp) > enrollmentTTL+time.Second {
+		t.Fatalf("CreateEnrollment cap=%q code=%q exp=%v err=%v", capability, code, exp, err)
 	}
-	device, raw, err := s.ConsumeEnrollment(code, "  My iPhone  ")
+	if !s.ValidEnrollment(capability) {
+		t.Fatal("fresh capability not valid")
+	}
+	if s.ValidEnrollment(code) {
+		t.Fatal("secret must not be usable as the path capability")
+	}
+	device, raw, err := s.ConsumeEnrollment(capability, code, "  My iPhone  ")
 	if err != nil {
 		t.Fatalf("ConsumeEnrollment: %v", err)
 	}
@@ -36,11 +42,11 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 		t.Fatalf("state mode = %v err=%v", info.Mode().Perm(), err)
 	}
 	data, _ := os.ReadFile(statePath)
-	if strings.Contains(string(data), raw) || strings.Contains(string(data), code) {
-		t.Fatal("raw token or enrollment code persisted in state")
+	if strings.Contains(string(data), raw) || strings.Contains(string(data), code) || strings.Contains(string(data), capability) {
+		t.Fatal("raw token, enrollment secret or capability persisted in state")
 	}
 	// Enrollment replay fails.
-	if _, _, err := s.ConsumeEnrollment(code, "Replay"); !errors.Is(err, errInvalidEnrollment) {
+	if _, _, err := s.ConsumeEnrollment(capability, code, "Replay"); !errors.Is(err, errInvalidEnrollment) {
 		t.Fatalf("replay error = %v", err)
 	}
 	// Device persists across store reload.
@@ -62,14 +68,17 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	// Enrollment expiry.
 	oldNow := s2.now
 	base := oldNow()
-	var code2 string
+	var cap2, code2 string
 	s2.now = func() time.Time { return base }
-	code2, _, err = s2.CreateEnrollment()
+	cap2, code2, _, err = s2.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
 	s2.now = func() time.Time { return base.Add(enrollmentTTL + time.Second) }
-	if _, _, err := s2.ConsumeEnrollment(code2, "Late"); !errors.Is(err, errInvalidEnrollment) {
+	if s2.ValidEnrollment(cap2) {
+		t.Fatal("expired capability still valid")
+	}
+	if _, _, err := s2.ConsumeEnrollment(cap2, code2, "Late"); !errors.Is(err, errInvalidEnrollment) {
 		t.Fatalf("expired enrollment error = %v", err)
 	}
 	// Expired device is listed as expired and rejected by Authenticate.
@@ -83,8 +92,8 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	}
 	// Revoke prefix (ambiguous/not found/unique).
 	s2.now = oldNow
-	code3, _, _ := s2.CreateEnrollment()
-	d2, raw2, err := s2.ConsumeEnrollment(code3, "Second")
+	cap3, code3, _, _ := s2.CreateEnrollment()
+	d2, raw2, err := s2.ConsumeEnrollment(cap3, code3, "Second")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,22 +125,29 @@ func TestStoreEnrollmentLimitsAndNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < maxPendingEnroll; i++ {
-		if _, _, err := s.CreateEnrollment(); err != nil {
+		if _, _, _, err := s.CreateEnrollment(); err != nil {
 			t.Fatalf("enrollment %d: %v", i, err)
 		}
 	}
-	if _, _, err := s.CreateEnrollment(); err == nil {
+	if _, _, _, err := s.CreateEnrollment(); err == nil {
 		t.Fatal("expected pending enrollment limit")
 	}
 	s.ClearPendingEnrollments()
-	code, _, _ := s.CreateEnrollment()
+	capability, code, _, _ := s.CreateEnrollment()
 	for _, name := range []string{strings.Repeat("x", 65), "bad\x00name", "line\nbreak"} {
-		if _, _, err := s.ConsumeEnrollment(code, name); err == nil {
+		if _, _, err := s.ConsumeEnrollment(capability, code, name); err == nil {
 			t.Errorf("name %q accepted", name)
 		}
 	}
+	// Wrong secret does not consume the enrollment.
+	if _, _, err := s.ConsumeEnrollment(capability, "wrong-secret", "Phone"); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("wrong secret error = %v", err)
+	}
+	if !s.ValidEnrollment(capability) {
+		t.Fatal("capability consumed by rejected attempts")
+	}
 	// Token wasn't consumed by invalid names; valid name works.
-	if _, _, err := s.ConsumeEnrollment(code, ""); err != nil {
+	if _, _, err := s.ConsumeEnrollment(capability, code, ""); err != nil {
 		t.Fatalf("consume with default name: %v", err)
 	}
 }
@@ -227,8 +243,8 @@ func TestStoreStateValidationAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, _ := s.CreateEnrollment()
-	_, _, _ = s.ConsumeEnrollment(code, "dev")
+	capability, code, _, _ := s.CreateEnrollment()
+	_, _, _ = s.ConsumeEnrollment(capability, code, "dev")
 
 	// Open state permissions fail closed.
 	if err := os.Chmod(statePath, 0o644); err != nil {
@@ -315,8 +331,8 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, _ := s.CreateEnrollment()
-	dev, raw, err := s.ConsumeEnrollment(code, "Phone")
+	capability, code, _, _ := s.CreateEnrollment()
+	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,21 +434,21 @@ func TestConsumeEnrollmentRollbackOnPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, err := s.CreateEnrollment()
+	capability, code, _, err := s.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ConsumeEnrollment(code, "Phone"); err == nil {
+	if _, _, err := s.ConsumeEnrollment(capability, code, "Phone"); err == nil {
 		_ = os.Chmod(dir, 0o700)
 		t.Fatal("ConsumeEnrollment succeeded on unwritable state")
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	dev, raw, err := s.ConsumeEnrollment(code, "Phone")
+	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
 	if err != nil {
 		t.Fatalf("enrollment code was not restored after failed persistence: %v", err)
 	}
@@ -455,8 +471,8 @@ func TestAuthenticateLastSeenRollbackOnPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, _, _ := s.CreateEnrollment()
-	dev, raw, err := s.ConsumeEnrollment(code, "Phone")
+	capability, code, _, _ := s.CreateEnrollment()
+	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
 	if err != nil {
 		t.Fatal(err)
 	}

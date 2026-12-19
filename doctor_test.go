@@ -44,8 +44,8 @@ func TestDoctorBaselineAndProblems(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enrollCode, _, _ := st.CreateEnrollment()
-	_, _, err = st.ConsumeEnrollment(enrollCode, "doctor-device")
+	enrollCap, enrollSecret, _, _ := st.CreateEnrollment()
+	_, _, err = st.ConsumeEnrollment(enrollCap, enrollSecret, "doctor-device")
 	if err != nil {
 		t.Fatal(err)
 	}

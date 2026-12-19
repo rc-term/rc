@@ -319,13 +319,13 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
-			token, exp, err := d.store.CreateEnrollment()
+			capability, secret, exp, err := d.store.CreateEnrollment()
 			if err != nil {
 				writeAdminError(w, &adminError{http.StatusConflict, err.Error()})
 				return
 			}
 			base := strings.TrimRight(d.cfg.PublicURL, "/")
-			writeJSON(w, http.StatusOK, AdminPairResponse{URL: base + "/pair#" + token, ExpiresAt: exp})
+			writeJSON(w, http.StatusOK, AdminPairResponse{URL: base + "/pair/" + capability + "#" + secret, ExpiresAt: exp})
 		case "/admin/devices":
 			if r.Method != http.MethodGet {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
