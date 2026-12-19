@@ -65,7 +65,7 @@ updates exist.
    state changes; new device gets `dev-<random>` ID and 32-byte session token;
    only SHA-256 token hash persists; cookie `rc_session` Value=raw token, Path=/,
    HttpOnly, SameSite=Strict, Secure iff request TLS, Max-Age/Expires=device expiry
-   (default 90 days, configurable 1..3650 days). Invalid name does not consume code.
+   (default 10 days, configurable 1..3650 days). Invalid name does not consume code.
 3. **Requests**: `store.Authenticate` hashes cookie and rejects missing/malformed/
    unknown/expired tokens (fail closed). Middleware records auth failures (30/min
    global) and returns 401/429. Mutations re-auth under `authGate.RLock` and again
@@ -91,6 +91,14 @@ updates exist.
    partial stack, no custom biometric protocol). Passkeys are a documented future
    enhancement; mTLS rejected for Safari/iPhone certificate UX. The server never
    receives biometric data.
+9. **Device-bound WebCrypto proof of possession**: assessed and not adopted for
+   v1. It would add a new enrollment/challenge protocol (key generation, storage,
+   signing and migration) to defend against cookie exfiltration from an already
+   unlocked, same-user browser profile — inside the existing trust boundary —
+   while the current bearer token is hashed at rest, HttpOnly/SameSite=Strict
+   (Secure remotely), rate-limited, IP-independent and instantly revocable.
+   `rc pair --qr` only renders the existing enrollment link via the optional
+   external `qrencode` tool; no pairing secret or protocol changes.
 
 ## Remote transport security model
 

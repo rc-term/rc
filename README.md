@@ -18,6 +18,8 @@ subscription. No telemetry, no LLM tokens, no automatic remote updates.
   user-managed OpenSSH reverse forward + TLS certificate (see
   [Remote connectivity](#remote-connectivity)). `rc` has no built-in tunnel
   supervisor and works fully without any tunnel.
+- Optional for QR pairing display: `qrencode` (`brew install qrencode`) —
+  `rc pair --qr` works without it; it just cannot draw the code.
 
 No npm, Node.js, frontend framework, database, Docker or CDN is required. The
 whole UI is embedded in the Go binary.
@@ -29,6 +31,7 @@ go build -trimpath -o rc .     # or: make build
 ./rc install                   # installs ~/.local/bin/rc + LaunchAgent, starts daemon
 rc run opencode                # or: rc run codex, rc run pi, rc run claude, ...
 rc pair                        # open the one-time link on your iPhone
+# rc pair --qr                 # same, plus a scannable QR code (needs optional qrencode)
 ```
 
 `rc install` prints a `PATH` hint if `~/.local/bin` is not in your shell path.
@@ -61,7 +64,7 @@ rc list                        list shared sessions, then locally discoverable o
 rc off                         revoke all devices, clear shares and close streams
                                (tmux sessions keep running)
 
-rc pair                        create a single-use enrollment link (5 minutes)
+rc pair [--qr]                 create a single-use enrollment link (5 minutes; --qr needs optional qrencode)
 rc devices                     list paired devices, last seen, expiry
 rc revoke <id-or-prefix>       revoke one device immediately
 ```
@@ -82,6 +85,39 @@ Underlying tmux invocations are documented in `PLAN.md`; set `RC_DEBUG=1` to
 print redacted tmux commands to stderr/daemon log (environment values and `rc
 run` user arguments are redacted).
 
+### Everyday sessions: creating, detaching, reconnecting
+
+`rc` never creates or kills your tmux sessions unless you ask it to (`rc run`).
+The normal workflow is to create sessions yourself and share them explicitly:
+
+```sh
+# normal tmux (any terminal)
+tmux new-session -d -s myapp -c ~/projects/myapp   # detached; keeps running
+tmux attach -t myapp                               # reconnect; detach: Ctrl-b d
+
+# iTerm2 control mode (native scrollback, selection and copy/paste)
+tmux -CC new-session -s myapp                      # create + attach in iTerm2
+tmux -CC attach-session -t myapp                   # reconnect later
+
+# share with rc (explicit and local; nothing is shared automatically)
+rc discover
+rc attach myapp
+rc list
+rc unshare myapp
+```
+
+Optional convenience: name sessions after the current directory with a shell
+function you control (rc does not modify your shell or tmux configuration):
+
+```sh
+rcnew() { tmux new-session -d -s "$(basename "$PWD")" -c "$PWD"; }
+# iTerm2 variant: tmux -CC new-session -s "$(basename "$PWD")"
+```
+
+Multiple projects then look like `rc attach myapp`, `rc attach notes`, with one
+dashboard on the phone. `rc run --name myapp -- <command>` remains the shortcut
+when rc should create, share and attach the session in one step.
+
 State lives in `~/.rc` (mode `0700`): `config.json` and `state.json` are `0600`;
 the local admin socket `~/.rc/rc.sock` is `0600`; logs go to `~/.rc/daemon.log`
 (launchd `Umask 077`). `RC_HOME` and `RC_BIN_DIR` override the data and binary
@@ -92,14 +128,22 @@ directories for testing or advanced setups.
 1. On the Mac run `rc pair`. It prints a high-entropy, single-use enrollment link
    valid for **5 minutes**. The code is in the URL fragment (`/pair#...`), so it
    is not sent to the server in requests, query strings or logs.
+   `rc pair --qr` additionally prints a scannable QR code when the optional
+   `qrencode` tool is installed; without it, the command prints a hint and the
+   link still works.
 2. Open the link on the iPhone. The page clears the fragment from history, asks
    for a device name and posts the code once.
 3. The daemon sets an opaque, persistent cookie (`HttpOnly`, `SameSite=Strict`,
-   and `Secure` over HTTPS) valid for the device lifetime (default 90 days). Only
+   and `Secure` over HTTPS) valid for the device lifetime (default 10 days,
+   configurable via `device_ttl_days`). Only
    a SHA-256 hash of the token is persisted in `state.json`; the raw token exists
    only in the browser cookie. No credentials are stored in `localStorage` or
    `sessionStorage` and nothing is logged.
-4. Add the page to the iPhone Home Screen (Safari Share menu).
+4. Add the page to the iPhone Home Screen (Safari Share menu). On later visits
+   reopen that permanent `public_url` bookmark/Home Screen app — the
+   paired-device cookie (not the one-time link) authenticates you until it
+   expires or is revoked, independent of daemon/tunnel restarts and network
+   changes.
 
 Multiple independent devices are supported. `rc devices` shows paired devices,
 last-seen time and expiry; `rc revoke <id-or-prefix>` removes one device and
@@ -388,7 +432,7 @@ the relay account/key and firewall, and expose only the chosen relay port.
      "max_lines": 2000,
      "max_bytes": 262144,
      "max_clients": 8,
-     "device_ttl_days": 90,
+     "device_ttl_days": 10,
      "max_connections": 64
    }
    ```
@@ -420,6 +464,24 @@ the external `ssh` process; monitor your own LaunchAgent/SSH logs.
   behind a same-machine loopback proxy. Never forward it through a tunnel or
   bind it to a LAN interface. Remote patterns target the loopback HTTPS
   listener, or the plain listener only in that explicit proxy mode.
+
+## Daily-use cheat sheet
+
+```sh
+tmux new-session -d -s myapp -c ~/projects/myapp   # or: tmux -CC new-session -s myapp
+rc discover                                        # local sessions + shared status
+rc attach myapp                                    # share (explicit, local)
+rc list                                            # shared vs discoverable
+rc run --name myapp -- opencode                    # or: create + share + attach in one step
+rc pair [--qr]                                     # pair/re-pair a device (single-use link)
+rc devices                                         # paired devices, last seen, expiry
+rc revoke <device-id-prefix>                       # revoke one device now
+rc unshare myapp                                   # stop sharing (session keeps running)
+rc status / rc doctor                              # daemon health
+rc restart                                         # restart daemon after config changes
+rc off                                             # emergency: revoke all devices + shares
+cloudflared tunnel --config ~/.cloudflared/config.yml run   # external tunnel (if used)
+```
 
 ## Security and trust model
 
@@ -454,7 +516,7 @@ Key points:
 `reverse_proxy` (`false`; opt-in loopback-proxy mode: requires a non-loopback
 `https` `public_url`, no `tls_*` fields, and a loopback `listen`),
 `poll_interval` (`350ms`, min 50ms), `max_lines` (`2000`, 1–10000), `max_bytes`
-(`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`90`,
+(`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`10`,
 1–3650), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
 require `https` `public_url` with loopback TLS or `reverse_proxy` mode; the TLS private key must be a
 regular file owned by you with no group/world permissions. Unknown fields,

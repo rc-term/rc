@@ -73,7 +73,7 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Device enrollment creates an independent `dev-*` identity and 256-bit opaque
   session token; only SHA-256(token) is stored in `state.json` (0600, dir 0700).
   Cookie: `HttpOnly`, `SameSite=Strict`, `Secure` over TLS, Max-Age to expiry;
-  default device TTL 90 days. No localStorage/sessionStorage/service worker.
+  default device TTL 10 days. No localStorage/sessionStorage/service worker.
 - Every API route except `/pair`, public assets and `/api/enroll` requires a valid
   non-expired device cookie. Failed auth and enrollment are rate-limited; API
   requests have a bounded global rate and connection cap. Valid auth bypasses the
@@ -219,11 +219,13 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 ## Future / out of scope for this candidate
 
 - WebAuthn/passkey enrollment (only if a correct, auditable implementation is
-  justified); QR rendering (one-time link provided; avoids dependency/custom QR).
+  justified); QR pairing via the optional external `qrencode` tool only
+  (`rc pair --qr`), with no bundled/custom QR encoder. Device-bound WebCrypto
+  proof of possession assessed and deferred (see SECURITY.md).
 - Linux systemd user unit helper; launchd-only now.
 - Optional WireGuard deployment guidance/tooling; production relay automation.
 - Full terminal emulation / alternate-screen scrollback reconstruction.
 - P3 further polish (audit logs, rotation, multi-tenant isolation).
 - Independent review findings through the final delta cycle were triaged and
-  fixed in this candidate; manual Mac + Cloudflare + iPhone deployment acceptance
-  remains the final external gate.
+  fixed in this candidate; manual Mac + Cloudflare Tunnel + iPhone deployment
+  acceptance was completed successfully by the maintainer (see STATE.md).

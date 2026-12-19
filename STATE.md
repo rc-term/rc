@@ -136,7 +136,7 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
   only, max 8 pending, `/pair#code` fragment, pair page clears fragment);
   independent device IDs and 256-bit tokens with SHA-256-only persistence in
   0600 state within 0700 `~/.rc`; HttpOnly/SameSite=Strict/Secure-on-TLS cookies
-  (default 90-day expiry); device list/expiry/immediate revocation (`revoke`, `off`)
+  (default 10-day expiry); device list/expiry/immediate revocation (`revoke`, `off`)
   closing SSE streams and blocking input; enrollment/auth-failure/API rate limits;
   strict Host/Origin/CSRF/content-type/JSON checks; no CORS; strict CSP/security
   headers; 0600 Unix admin socket + daemon flock (not mounted on TCP); WebAuthn/
@@ -168,7 +168,8 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
   nested-tmux `switch-client`), `discover` (local tmux list with current
   commands and shared status, never auto-sharing), `attach [SESSION]`
   (interactive TTY selection), `attach --pid PID` (ps ancestry; advanced),
-  `unshare`, `list` (shared + discoverable sections), `pair`, `devices`, `revoke`, `off`, `version`; `RC_DEBUG=1`
+  `unshare`, `list` (shared + discoverable sections), `pair [--qr]`
+  (optional external `qrencode` QR display), `devices`, `revoke`, `off`, `version`; `RC_DEBUG=1`
   redacted tmux invocation logging.
 - **PWA/UI**: mobile-first responsive portrait/landscape (320px+), native
   light/dark, manifest/icons/Home Screen meta, no service worker, selectable
@@ -206,12 +207,12 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
 
 ```sh
 gofmt -l .                         # clean
-go test -count=1 ./...              # PASS (~17.5s; TestResolveSessionNameAndPID skips only if ps unavailable)
-go test -count=1 -race ./...        # PASS (~19.9s)
+go test -count=1 ./...              # PASS (~18.0s; TestResolveSessionNameAndPID skips only if ps unavailable)
+go test -count=1 -race ./...        # PASS (~20.0s)
 go vet ./...                        # clean
 go test -count=1 -coverprofile=/tmp/rc-cover.out ./...
-go tool cover -func=/tmp/rc-cover.out | tail -1      # 78.6% statements
-go build -trimpath -o /tmp/rc-final . # 11,899,282 bytes, Mach-O arm64
+go tool cover -func=/tmp/rc-cover.out | tail -1      # 79.2% statements
+go build -trimpath -o /tmp/rc-final . # 11,933,666 bytes, Mach-O arm64
 go list -m all                      # rc only
 go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./... | sort -u  # rc
 # bounded fuzz (each 2s, all PASS):
@@ -237,15 +238,17 @@ go test -run='^$' -fuzz='^FuzzDecodeEnv$' -fuzztime=2s .
   rejection, Secure-cookie semantics, proxy-off rejection) and the tmux
   copy-mode input guard (exit without selection, refusal preserving an
   active selection, server `409`), launchd C-locale tmux format regression
-  (minimal-env parsing) and admin error detail.
+  (minimal-env parsing) and admin error detail. Optional `qrencode` pairing
+  display (fake tool + missing-tool hint) and the 10-day default TTL are
+  covered by CLI/config tests.
 - Manual smoke in isolated env performed earlier; no default session touched.
 
 ## Sizes (final delta candidate)
 
-- Source LOC: **6,608** (`5,804` Go non-test + `804` frontend HTML/CSS/JS/manifest;
+- Source LOC: **7,309** (`6,145` Go non-test + `1,164` frontend HTML/CSS/JS/manifest;
   `wc -l`).
-- Test LOC: **5,888**.
-- Binary: **11,899,282 bytes** (~11.35 MiB), darwin/arm64, `go build -trimpath`.
+- Test LOC: **6,215**.
+- Binary: **11,933,666 bytes** (~11.38 MiB), darwin/arm64, `go build -trimpath`.
 - Repository size: measured after final commit and reported in handoff.
 
 ## Measured resource usage (post-remediation, isolated tmux, 8-core arm64)
