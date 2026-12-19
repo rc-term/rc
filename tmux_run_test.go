@@ -276,10 +276,11 @@ func TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure(t *testing.T)
 		name     string
 		display  string
 		failMark bool
+		wantErr  string
 	}{
-		{"mark failure", "", true},
-		{"malformed metadata", "bad\n", false},
-		{"mismatched name", "other\t%0\t80\t24\t0\t123\t456\n", false},
+		{"mark failure", "", true, ""},
+		{"malformed metadata", "bad\n", false, "session metadata empty"},
+		{"mismatched name", "%0|80|24|0|123|456|other\n", false, "session metadata mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(logFile)
@@ -303,6 +304,9 @@ func TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure(t *testing.T)
 			_, err := tm.CreateSessionWithEnv(context.Background(), "okname", dir, "/bin/true", filepath.Join(dir, "env-x"), "/bin/sh", nil)
 			if err == nil {
 				t.Fatal("expected metadata failure")
+			}
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q; want substring %q", err.Error(), tc.wantErr)
 			}
 			calls, _ := os.ReadFile(logFile)
 			if !strings.Contains(string(calls), "kill-session -t $42") {
