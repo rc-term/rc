@@ -1432,7 +1432,7 @@ func TestMobileUXAssets(t *testing.T) {
 		t.Fatal("css missing dynamic viewport sizing")
 	}
 	js := string(f.web.appJS)
-	for _, needle := range []string{"flushPending", "isAtBottom", "Selected text copied.", "pointerdown", "reading history", "updateJumpBtn", "lastContentScrollTop", "reconnectScrollTop"} {
+	for _, needle := range []string{"flushPending", "isAtBottom", "Copied entire available buffer", "enterSelectMode", "clearSelectState", "pointerdown", "reading history", "updateJumpBtn", "lastContentScrollTop", "reconnectScrollTop"} {
 		if !strings.Contains(js, needle) {
 			t.Fatalf("app.js missing %q", needle)
 		}

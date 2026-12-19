@@ -178,6 +178,12 @@ textarea {
 .buttons button { flex: 1 1 auto; min-width: 52px; padding: 8px 10px; }
 .primary { background: var(--primary-bg); border-color: var(--primary-border); }
 .submit { background: var(--submit-bg); border-color: var(--submit-border); }
+.select-bar { display: flex; gap: 6px; align-items: center; padding: 6px 8px; background: var(--panel); border-top: 1px solid var(--border); }
+.select-info { flex: 1; min-width: 0; font-size: 13px; color: var(--muted); }
+.select-bar button { padding: 6px 10px; min-height: 36px; font-size: 13px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
+.terminal.select-lines .select-line { white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; }
+.select-line.range-start, .select-line.range-end { background: var(--primary-bg); }
+.select-line.in-range { background: var(--panel-2); }
 .feedback { min-height: 1.2em; color: var(--muted); font-size: 13px; word-break: break-word; }
 .feedback.ok { color: var(--ok); }
 .feedback.warn { color: var(--warn); }

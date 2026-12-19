@@ -31,7 +31,9 @@
       <button id="wrap" type="button" class="menu-item toggle" aria-pressed="true">Wrap: on</button>
       <button id="fontDown" type="button" class="menu-item">A− Smaller text</button>
       <button id="fontUp" type="button" class="menu-item">A+ Larger text</button>
-      <button id="copy" type="button" class="menu-item">Copy snapshot</button>
+      <button id="selectCopy" type="button" class="menu-item">Select &amp; copy</button>
+      <button id="copyLast" type="button" class="menu-item">Copy last 200 lines</button>
+      <button id="copyBuffer" type="button" class="menu-item">Copy entire buffer</button>
       <button id="menuRefresh" type="button" class="menu-item">Refresh</button>
       <button id="readingToggle" type="button" class="menu-item" aria-pressed="false">Hide composer</button>
       <div id="menuInfo" class="menu-info">No session</div>
@@ -50,6 +52,12 @@
         <pre id="terminal" class="terminal" tabindex="0" aria-label="Terminal output"></pre>
         <button id="jumpBtn" type="button" class="jump-btn hidden">↓ Latest</button>
       </section>
+      <div id="selectBar" class="select-bar hidden">
+        <span id="selectInfo" class="select-info">Select mode</span>
+        <button id="selectCopyRange" type="button">Copy range</button>
+        <button id="selectCopyAll" type="button">Copy all</button>
+        <button id="selectExit" type="button">Exit</button>
+      </div>
       <section class="composer" id="composer">
         <div class="composer-row">
           <textarea id="prompt" rows="1" placeholder="Message…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>

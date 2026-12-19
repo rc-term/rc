@@ -22,6 +22,8 @@
   const composerEl = $('composer');
   const readingToggleBtn = $('readingToggle');
   const menuRefreshBtn = $('menuRefresh');
+  const selectBar = $('selectBar');
+  const selectInfo = $('selectInfo');
   const staleBadge = $('staleBadge');
   const followBtn = $('follow');
   const wrapBtn = $('wrap');
@@ -35,6 +37,11 @@
   let snapshotText = '';
   let snapshotPlain = '';
   let snapshotAnalysis = null;
+  let selectMode = false;
+  let frozenPlain = '';
+  let frozenLines = [];
+  let rangeStart = null;
+  let rangeEnd = null;
   let bracketedPaste = false;
   let busy = false;
   let firstSnapshot = true;
@@ -118,7 +125,7 @@
     terminal.classList.toggle('nowrap', !wrapOn);
     wrapBtn.textContent = wrapOn ? 'Wrap: on' : 'Wrap: off';
     wrapBtn.setAttribute('aria-pressed', wrapOn ? 'true' : 'false');
-    if (snapshotText && snapshotAnalysis) {
+    if (snapshotText && snapshotAnalysis && !selectMode) {
       const top = terminal.scrollTop;
       const stats = renderAnalysis(snapshotAnalysis, snapshotText);
       setScrollTop(followOutput ? lastContentScrollTop(stats) : top);
@@ -167,7 +174,7 @@
   }
 
   function scrollToLastContent() {
-    if (!snapshotText || !snapshotAnalysis) return;
+    if (selectMode || !snapshotText || !snapshotAnalysis) return;
     const shown = displaySegments(snapshotAnalysis, wrapOn);
     const stats = shown ? segmentLineStats(shown) : textLineStats(displayText(snapshotText));
     setScrollTop(lastContentScrollTop(stats));
@@ -195,6 +202,7 @@
     }
     if (res.status === 401) {
       teardown();
+      clearSelectState();
       setNotice('Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.');
       throw new Error('Authentication required');
     }
@@ -645,7 +653,7 @@
   }
 
   function flushPending() {
-    if (!pendingSnapshot || selecting || hasTerminalSelection()) return;
+    if (!pendingSnapshot || selecting || hasTerminalSelection() || selectMode) return;
     if (!followOutput && !isAtBottom()) return;
     const snap = pendingSnapshot;
     pendingSnapshot = null;
@@ -654,6 +662,12 @@
   }
 
   function applySnapshot(snap) {
+    if (selectMode) {
+      // Frozen for selection: keep only the latest snapshot queued; the
+      // session/agent and server-side streaming are unaffected.
+      pendingSnapshot = snap;
+      return;
+    }
     if (selecting || hasTerminalSelection()) {
       pendingSnapshot = snap;
       setFeedback('New output paused while text is selected.', 'warn');
@@ -714,6 +728,7 @@
     bracketedPaste = false;
     snapshotText = '';
     snapshotAnalysis = null;
+    clearSelectState();
     terminal.textContent = '';
     terminalMeta.textContent = 'Connecting…';
     setError('');
@@ -851,6 +866,7 @@
     saveViewState();
     viewGen++;
     teardown();
+    clearSelectState();
     currentId = null;
     showView('dashboard');
     dashErrorEl.textContent = notice || '';
@@ -977,16 +993,11 @@
     if (!document.hidden) refresh(false);
   });
 
-  $('copy').addEventListener('click', async () => {
-    const sel = window.getSelection ? window.getSelection() : null;
-    const selected = sel && !sel.isCollapsed &&
-      (terminal.contains(sel.anchorNode) || terminal.contains(sel.focusNode)) ? sel.toString() : '';
-    const text = selected || snapshotPlain;
+  async function copyText(text, doneMsg) {
     if (!text) {
       setError('Nothing to copy');
-      return;
+      return false;
     }
-    const doneMsg = selected ? 'Selected text copied.' : 'Snapshot copied.';
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
@@ -995,15 +1006,155 @@
       }
       setError('');
       setFeedback(doneMsg, 'ok');
+      return true;
     } catch (_) {
       try {
         fallbackCopy(text);
         setError('');
         setFeedback(doneMsg, 'ok');
+        return true;
       } catch (__) {
         setError('Copy failed');
+        return false;
       }
     }
+  }
+
+  $('copyBuffer').addEventListener('click', async () => {
+    closeMenu();
+    const lines = snapshotPlain ? snapshotPlain.split('\n').length : 0;
+    await copyText(snapshotPlain, 'Copied entire available buffer (' + lines + ' lines).');
+  });
+
+  $('copyLast').addEventListener('click', async () => {
+    closeMenu();
+    const lines = snapshotPlain ? snapshotPlain.split('\n') : [];
+    if (lines.length <= 200) {
+      await copyText(snapshotPlain, 'Copied entire available buffer (' + lines.length + ' lines).');
+      return;
+    }
+    const start = lines.length - 200;
+    await copyText(lines.slice(start).join('\n'),
+      'Copied last 200 lines (' + (start + 1) + '\u2013' + lines.length + ' of ' + lines.length + ').');
+  });
+
+  // --- Select & copy mode ---------------------------------------------------
+  // Freezes the current plain snapshot in memory and renders it as tappable
+  // lines. Live SSE snapshots keep arriving but only queue as the latest
+  // pending snapshot; the frozen DOM never mutates, so native long-press
+  // selection and scrolling stay stable during streaming. Copy actions use
+  // the exact frozen logical lines (no ANSI, no display wrapping). State is
+  // cleared on session change, reconnect and auth failure.
+  function clearSelectState() {
+    selectMode = false;
+    frozenPlain = '';
+    frozenLines = [];
+    rangeStart = null;
+    rangeEnd = null;
+    selectBar.classList.add('hidden');
+    terminal.classList.remove('select-lines');
+    terminal.textContent = '';
+  }
+
+  function updateSelectInfo() {
+    if (rangeStart === null) {
+      selectInfo.textContent = 'Tap a line to start range';
+    } else if (rangeEnd === null) {
+      selectInfo.textContent = 'Line ' + (rangeStart + 1) + ' \u2014 tap end line';
+    } else {
+      selectInfo.textContent = 'Lines ' + (rangeStart + 1) + '\u2013' + (rangeEnd + 1) + ' selected';
+    }
+  }
+
+  function applyRangeClasses() {
+    const kids = terminal.children;
+    for (let i = 0; i < kids.length; i++) {
+      const idx = Number(kids[i].dataset.line);
+      kids[i].classList.toggle('range-start', idx === rangeStart);
+      kids[i].classList.toggle('range-end', rangeEnd !== null && idx === rangeEnd);
+      kids[i].classList.toggle('in-range',
+        rangeStart !== null && rangeEnd !== null && idx > rangeStart && idx < rangeEnd);
+    }
+  }
+
+  function enterSelectMode() {
+    closeMenu();
+    if (selectMode) return;
+    if (!snapshotPlain) {
+      setError('Nothing to copy yet');
+      return;
+    }
+    selectMode = true;
+    frozenPlain = snapshotPlain;
+    frozenLines = frozenPlain.split('\n');
+    rangeStart = null;
+    rangeEnd = null;
+    terminal.classList.add('select-lines');
+    const frag = document.createDocumentFragment();
+    frozenLines.forEach((line, i) => {
+      const d = document.createElement('div');
+      d.className = 'select-line';
+      d.dataset.line = String(i);
+      d.textContent = line === '' ? '\u00A0' : line;
+      frag.appendChild(d);
+    });
+    terminal.replaceChildren(frag);
+    selectBar.classList.remove('hidden');
+    updateSelectInfo();
+    setFeedback('Select mode: live output is frozen here (the session keeps running). Tap lines for a range, or long-press text.', '');
+    if (followOutput) terminal.scrollTop = terminal.scrollHeight;
+  }
+
+  function exitSelectMode() {
+    if (!selectMode) return;
+    clearSelectState();
+    followOutput = true;
+    updateFollowButton();
+    savePrefsNow();
+    if (pendingSnapshot && !hasTerminalSelection()) {
+      const snap = pendingSnapshot;
+      pendingSnapshot = null;
+      applySnapshotNow(snap);
+    } else {
+      refresh(true);
+    }
+  }
+
+  $('selectCopy').addEventListener('click', enterSelectMode);
+  $('selectExit').addEventListener('click', exitSelectMode);
+  $('selectCopyAll').addEventListener('click', async () => {
+    if (!selectMode) return;
+    await copyText(frozenPlain,
+      'Copied entire frozen buffer (' + frozenLines.length + ' lines).');
+  });
+  $('selectCopyRange').addEventListener('click', async () => {
+    if (!selectMode) return;
+    if (rangeStart === null) {
+      setFeedback('Tap a start line first.', 'warn');
+      return;
+    }
+    const end = rangeEnd === null ? rangeStart : rangeEnd;
+    const text = frozenLines.slice(rangeStart, end + 1).join('\n');
+    await copyText(text,
+      'Copied lines ' + (rangeStart + 1) + '\u2013' + (end + 1) + ' of ' + frozenLines.length + '.');
+  });
+
+  terminal.addEventListener('click', (e) => {
+    if (!selectMode || !e.target.closest) return;
+    const el = e.target.closest('.select-line');
+    if (!el) return;
+    const idx = Number(el.dataset.line);
+    if (!Number.isInteger(idx)) return;
+    if (rangeStart === null || rangeEnd !== null) {
+      rangeStart = idx;
+      rangeEnd = null;
+    } else if (idx < rangeStart) {
+      rangeStart = idx;
+    } else {
+      rangeEnd = idx;
+    }
+    applyRangeClasses();
+    updateSelectInfo();
   });
 
   function fallbackCopy(text) {
@@ -1042,6 +1193,7 @@
     try { data = await res.json(); } catch (_) { /* ignore */ }
     if (res.status === 401) {
       teardown();
+      clearSelectState();
       setNotice('Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.');
       return { ok: false, uncertain: false };
     }
