@@ -138,6 +138,11 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if len(capability) < 40 || len(code) < 40 {
 		t.Fatalf("pair URL unexpected: %q", pair.URL)
 	}
+	// Fragment must pin this daemon's actual Mac identity public key.
+	fragParts := strings.SplitN(capAndSecret[1], ".", 2)
+	if len(fragParts) != 2 || fragParts[1] != macPublicKeyB64u(d.web.macIdentity) {
+		t.Fatalf("pair fragment macPub mismatch: %q", pair.URL)
+	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	body, _ := json.Marshal(map[string]string{"code": code, "name": "Daemon Phone"})

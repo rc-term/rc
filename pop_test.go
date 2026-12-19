@@ -102,6 +102,26 @@ func TestPoPEnrollmentBindsKeyAndSignsResponse(t *testing.T) {
 		t.Fatalf("bad pubkey enroll status=%d want 404", status)
 	}
 
+	// Wrong-algorithm (P-384) and padded-base64 pubkeys: also generic 404
+	// without consuming the enrollment.
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der384, err := x509.MarshalPKIXPublicKey(&p384.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badPub := range []string{
+		base64.RawURLEncoding.EncodeToString(der384),
+		base64.StdEncoding.EncodeToString(der384), // padded/wrong alphabet
+	} {
+		badBody := mustJSON(t, map[string]string{"code": code, "name": "Bad", "pubkey": badPub})
+		if status, _, _ := f.post("/enroll/"+capability, badBody, map[string]string{"NoCookie": "1"}); status != 404 {
+			t.Fatalf("wrong-algorithm pubkey enroll status=%d want 404", status)
+		}
+	}
+
 	priv, pubkey := testDeviceKey(t)
 	_ = priv
 	good := mustJSON(t, map[string]string{"code": code, "name": "PoP Phone", "pubkey": pubkey})
