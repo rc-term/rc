@@ -1046,7 +1046,7 @@
       'Copied last 200 lines (' + (start + 1) + '\u2013' + lines.length + ' of ' + lines.length + ').');
   });
 
-  // --- Select & copy mode ---------------------------------------------------
+  // --- Copy-to-end mode (frozen snapshot) -----------------------------------
   // Freezes the current plain snapshot in memory and renders it as tappable
   // lines. Live SSE snapshots keep arriving but only queue as the latest
   // pending snapshot; the frozen DOM never mutates, so native long-press
@@ -1112,7 +1112,7 @@
     terminal.replaceChildren(frag);
     selectBar.classList.remove('hidden');
     updateSelectInfo();
-    setFeedback('Select mode: live output is frozen here (the session keeps running). Tap a line to select from there to the end; tap again for a shorter end, or long-press text.', '');
+    setFeedback('Copy to end: live output is frozen here (the session keeps running). Tap a line to select from there to the end; tap again anywhere to move the start, or long-press text.', '');
     if (followOutput) terminal.scrollTop = terminal.scrollHeight;
   }
 
@@ -1156,18 +1156,13 @@
     if (!el) return;
     const idx = Number(el.dataset.line);
     if (!Number.isInteger(idx)) return;
-    // First tap selects from that line to the end of the frozen buffer (the
-    // common case: grab an agent recap from its title to the latest line in
-    // one tap). A second tap at/after the start sets a shorter end; a tap
-    // above the start moves the start up, keeping the current end.
-    if (rangeStart === null) {
-      rangeStart = idx;
-      rangeEnd = frozenLines.length - 1;
-    } else if (idx < rangeStart) {
-      rangeStart = idx;
-    } else {
-      rangeEnd = idx;
-    }
+    // Copy-to-end, deliberately single-purpose: EVERY tap (wherever, however
+    // often) sets start = tapped line and end = last line of the frozen
+    // buffer. No range refinement state to get confused by: tap the recap
+    // title once and Copy grabs title..latest; tap again anywhere and the
+    // start simply moves, always to the end.
+    rangeStart = idx;
+    rangeEnd = frozenLines.length - 1;
     applyRangeClasses();
     updateSelectInfo();
   });
