@@ -989,6 +989,14 @@
   }
   prompt.addEventListener('input', autoGrow);
 
+  // The composer is position:fixed; keep main's bottom padding in sync with
+  // its real height (collapsed, expanded, advanced keys, feedback text).
+  if (window.ResizeObserver && composerEl) {
+    new ResizeObserver(() => {
+      document.documentElement.style.setProperty('--composer-h', composerEl.offsetHeight + 'px');
+    }).observe(composerEl);
+  }
+
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refresh(false);
   });
@@ -1058,9 +1066,12 @@
 
   function updateSelectInfo() {
     if (rangeStart === null) {
-      selectInfo.textContent = 'Tap a line to start range';
+      selectInfo.textContent = 'Tap a line to select to the end';
     } else if (rangeEnd === null) {
       selectInfo.textContent = 'Line ' + (rangeStart + 1) + ' \u2014 tap end line';
+    } else if (rangeEnd === frozenLines.length - 1) {
+      selectInfo.textContent = 'Lines ' + (rangeStart + 1) + '\u2013end (' +
+        (rangeEnd - rangeStart + 1) + ' lines) selected';
     } else {
       selectInfo.textContent = 'Lines ' + (rangeStart + 1) + '\u2013' + (rangeEnd + 1) + ' selected';
     }
@@ -1101,7 +1112,7 @@
     terminal.replaceChildren(frag);
     selectBar.classList.remove('hidden');
     updateSelectInfo();
-    setFeedback('Select mode: live output is frozen here (the session keeps running). Tap lines for a range, or long-press text.', '');
+    setFeedback('Select mode: live output is frozen here (the session keeps running). Tap a line to select from there to the end; tap again for a shorter end, or long-press text.', '');
     if (followOutput) terminal.scrollTop = terminal.scrollHeight;
   }
 
@@ -1145,9 +1156,13 @@
     if (!el) return;
     const idx = Number(el.dataset.line);
     if (!Number.isInteger(idx)) return;
-    if (rangeStart === null || rangeEnd !== null) {
+    // First tap selects from that line to the end of the frozen buffer (the
+    // common case: grab an agent recap from its title to the latest line in
+    // one tap). A second tap at/after the start sets a shorter end; a tap
+    // above the start moves the start up, keeping the current end.
+    if (rangeStart === null) {
       rangeStart = idx;
-      rangeEnd = null;
+      rangeEnd = frozenLines.length - 1;
     } else if (idx < rangeStart) {
       rangeStart = idx;
     } else {
