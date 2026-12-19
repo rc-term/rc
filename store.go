@@ -55,6 +55,7 @@ type DeviceView struct {
 	LastSeenAt time.Time `json:"last_seen_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	Expired    bool      `json:"expired"`
+	HasKey     bool      `json:"has_key,omitempty"`
 }
 
 type Share struct {
@@ -508,6 +509,7 @@ func (s *Store) ListDevices() []DeviceView {
 			LastSeenAt: d.LastSeenAt,
 			ExpiresAt:  d.ExpiresAt,
 			Expired:    !now.Before(d.ExpiresAt),
+			HasKey:     d.PublicKey != "",
 		})
 	}
 	return out

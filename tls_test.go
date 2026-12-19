@@ -237,7 +237,8 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 		t.Fatalf("pair URL = %q want prefix %q with fragment secret", pairResp.URL, prefix)
 	}
 	capAndSecret := strings.SplitN(strings.TrimPrefix(pairResp.URL, prefix), "#", 2)
-	capability, code := capAndSecret[0], capAndSecret[1]
+	capability := capAndSecret[0]
+	code := strings.SplitN(capAndSecret[1], ".", 2)[0]
 
 	baseURL := fmt.Sprintf("https://rc.test:%d", port)
 	transport := &http.Transport{

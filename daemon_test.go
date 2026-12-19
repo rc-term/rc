@@ -132,7 +132,9 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 		t.Fatalf("pair URL unexpected: %q", pair.URL)
 	}
 	capAndSecret := strings.SplitN(strings.TrimPrefix(pair.URL, prefix), "#", 2)
-	capability, code := capAndSecret[0], capAndSecret[1]
+	capability := capAndSecret[0]
+	// Fragment is "<secret>.<macPubBase64Url>"; the secret precedes the dot.
+	code := strings.SplitN(capAndSecret[1], ".", 2)[0]
 	if len(capability) < 40 || len(code) < 40 {
 		t.Fatalf("pair URL unexpected: %q", pair.URL)
 	}
@@ -389,7 +391,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pair); err != nil {
 		t.Fatal(err)
 	}
-	code := pair.URL[strings.LastIndex(pair.URL, "#")+1:]
+	code := strings.SplitN(pair.URL[strings.LastIndex(pair.URL, "#")+1:], ".", 2)[0]
 	capability := pair.URL[strings.LastIndex(pair.URL, "/pair/")+len("/pair/") : strings.LastIndex(pair.URL, "#")]
 	body, _ := json.Marshal(map[string]string{"code": code, "name": "Restart Phone"})
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))

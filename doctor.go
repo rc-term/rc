@@ -92,6 +92,14 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 
 	if cfgValid && cfg.ReverseProxy {
 		r.line("OK", "reverse-proxy", "plain loopback listener accepts allowlisted public hosts; keep it reachable only through a trusted loopback proxy")
+		if cfg.RequirePoP {
+			r.line("WARN", "relay-confidentiality", "require_pop is on but reverse_proxy terminates TLS at the relay and trusts relay-delivered JS; for confidential use run the TLS listener behind an opaque relay (ssh -R / TCP forwarding) or WireGuard instead")
+		} else {
+			r.line("WARN", "relay-confidentiality", "reverse_proxy mode trusts the terminating relay with plaintext and delivered JS; do not carry confidential sessions until opaque-TLS transport + require_pop are configured (see README)")
+		}
+	}
+	if cfgValid && cfg.RequirePoP {
+		r.line("OK", "proof-of-possession", "require_pop is on: paired devices must prove possession with their device key on every API request")
 	}
 
 	if dirErr == nil && dirInfo.IsDir() && dirInfo.Mode().Perm()&0o077 == 0 {
@@ -106,10 +114,22 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			if cfgValid {
 				ttl = time.Duration(cfg.DeviceTTLDays) * 24 * time.Hour
 			}
-			if _, err := NewStore(paths.State, ttl); err != nil {
+			st, err := NewStore(paths.State, ttl)
+			if err != nil {
 				r.line("FAIL", "state", err.Error())
 			} else {
 				r.line("OK", "state", paths.State+" (0600)")
+				if cfgValid && cfg.RequirePoP {
+					legacy := 0
+					for _, d := range st.ListDevices() {
+						if !d.HasKey {
+							legacy++
+						}
+					}
+					if legacy > 0 {
+						r.line("WARN", "proof-of-possession", fmt.Sprintf("%d paired device(s) have no device key and are locked out until re-paired with rc pair", legacy))
+					}
+				}
 			}
 		}
 	}
