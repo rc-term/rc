@@ -100,7 +100,9 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - **Cloudflare Tunnel Free (recommended, optional, external):** documented in
   README as the simplest deployment path. It is entirely external to `rc`: each
   user configures their own Cloudflare account, domain, tunnel UUID, credentials,
-  DNS, ingress and persistent `cloudflared` service. `rc` never creates tunnels,
+  DNS and ingress; the recommended lifecycle is a foreground
+  `cloudflared tunnel run` (Ctrl+C stops it), with a persistent service only as
+  an optional advanced alternative. `rc` never creates tunnels,
   modifies DNS or exposes itself, and remains fully functional without Cloudflare.
   Ingress points `https://rc.example.com` at the Mac's loopback HTTPS listener
   (`https://127.0.0.1:8788`, certificate covered/validated; `caPool` for Origin CA,

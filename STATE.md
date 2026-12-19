@@ -5,6 +5,25 @@
 - Release candidate implementation is locally validated; external reviews and
   remediation are in progress. Not approved for public deployment until reviews
   and manual Mac + Cloudflare + iPhone acceptance complete.
+- **Post-audit V1 finalization (not yet tagged/published; awaiting real-iPhone
+  acceptance and an independent delta review):** enrollment-secret transport
+  statements corrected everywhere (secret starts in the fragment, never appears
+  in a URL/query or rc log, and is sent exactly once in the enrollment POST body
+  over the configured TLS transport; the terminating edge/loopback hop is trusted
+  for that one body and external body logging is outside rc's control). Atomic
+  state writes now sync the parent directory after rename; a post-rename sync
+  failure commits the visible state (`errSyncUncertain`) instead of rolling back
+  to a snapshot disk no longer holds, so consumed enrollments/revocations are
+  never resurrected in memory (pre-rename failures still roll back; fault-injection
+  tested). Snapshot rendering parses ANSI once (`analyzeSnapshot`): styled
+  segments and the exact plain copy text derive from a single parse, wrap-mode
+  transforms run on segments, and the string path remains only as the
+  segment-bound fallback — measured 14.0ms → 8.1ms median on a 2000-line colored
+  fixture (headless Chrome, 5 runs). A dev-only Chrome/CDP regression harness is
+  now in the repo (`make browser-test`, python3 stdlib only, isolated
+  daemon/tmux; deliberately not part of `make check`). README tunnel lifecycle is
+  foreground-first (Ctrl+C disconnects; persistent LaunchAgent optional/advanced)
+  and every ```sh block pastes cleanly into zsh (no trailing comments).
 - **V1 security hardening + final mobile refinements (post-freeze, pending
   real-device re-check):** unauthenticated requests to the root, pairing
   routes, app assets and manifest now return one identical generic `404`;
@@ -324,8 +343,11 @@ sampled separately):
   per-IP due loopback tunnel source.
 - Same-user processes/root trusted; allowlisting is not an OS sandbox; local
   admin boundary is filesystem permissions/flock.
-- Failed persistence returns an error and leaves state/streams unchanged
-  (transactional rollback); revocation/share/off must be retried if disk fails.
+- Failed persistence before the rename returns an error and leaves
+  state/streams unchanged (transactional rollback); revocation/share/off must be
+  retried if disk fails. A directory-sync failure after a successful rename
+  instead commits the visible state (disk and memory agree; only that rename's
+  crash durability is uncertain).
 - Hard crash can leave one `rc-*` tmux paste buffer or ~/.rc/run/env-* 0600 env
   snapshot until cleanup; machine reboot kills tmux sessions (launchd restarts
   daemon; devices/shares/config persist).
@@ -335,7 +357,9 @@ sampled separately):
   lost-response manual retry with a new id can duplicate (UI warns/no auto-retry).
 - launchd install macOS-only; Linux daemon/CLI best-effort without systemd helper.
   `govulncheck` unavailable/not installed. No browser automation inside the Go
-  suite; mobile behavior was validated separately with local Chrome/CDP at
+  suite or `make check`; the optional dev-only `make browser-test` harness
+  (Chrome/CDP, python3 stdlib) covers the ANSI renderer, and mobile behavior was
+  validated separately with local Chrome/CDP at
   320×568/375×667/390×844, landscape, keyboard-height and desktop viewports
   against isolated fixtures. iOS Safari gestures, software keyboard and
   background/foreground behavior still require manual real-device acceptance.
@@ -352,4 +376,6 @@ sampled separately):
   not strict no-write-after-return.
 - Manual Mac + Cloudflare Tunnel + iPhone/Safari acceptance remains the user's
   final gate; external `cloudflared`/`sshd` are not installed or supervised by
-  rc.
+  rc. Post-audit finalization (secret-transport wording, directory sync,
+  single-pass ANSI, browser harness, docs) is committed on `main` but NOT tagged
+  or published yet; it still needs real-iPhone acceptance and a delta review.

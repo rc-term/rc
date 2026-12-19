@@ -96,13 +96,14 @@ run` user arguments are redacted).
 The normal workflow is to create sessions yourself and share them explicitly:
 
 ```sh
-# normal tmux (any terminal)
-tmux new-session -d -s myapp -c ~/projects/myapp   # detached; keeps running
-tmux attach -t myapp                               # reconnect; detach: Ctrl-b d
+# normal tmux (any terminal): create detached (keeps running), then attach
+tmux new-session -d -s myapp -c ~/projects/myapp
+tmux attach -t myapp
+# detach again with the tmux prefix: Ctrl-b d
 
 # iTerm2 control mode (native scrollback, selection and copy/paste)
-tmux -CC new-session -s myapp                      # create + attach in iTerm2
-tmux -CC attach-session -t myapp                   # reconnect later
+tmux -CC new-session -s myapp
+tmux -CC attach-session -t myapp
 
 # share with rc (explicit and local; nothing is shared automatically)
 rc discover
@@ -383,9 +384,11 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    ```
    The `curl` check must validate TLS (never use `-k`); without a paired
    cookie rc answers with a generic `404 Not Found`, which is expected. The
-   foreground `cloudflared tunnel run` above is only for this validation:
-   **Ctrl+C stops it**, and the tunnel stays down until you run it again (or
-   install the persistent service in step 9). Stopping the tunnel does not
+   recommended lifecycle is this foreground process: leave
+   `cloudflared tunnel run` running in its terminal while you use rc remotely,
+   and **Ctrl+C stops it** (the tunnel simply stays down until you run it
+   again). The optional persistent LaunchAgent in step 9 is an advanced
+   alternative for unattended always-on operation. Stopping the tunnel does not
    affect rc, its sessions or paired devices; restarting the tunnel needs no
    re-pairing, and enrollment links simply expire after 5 minutes whether or
    not the tunnel is up. Open the `rc pair` link on the iPhone. Keep `rc`
@@ -401,8 +404,11 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    its own paired device cookie, and Access availability depends on Cloudflare's
    account terms. Do not put personal email/domain/tunnel UUID constants in this
    repository or your application config examples.
-9. **Persistent macOS service for `cloudflared`** (external; do not add this to
-   `rc install`). Prefer a user LaunchAgent (no sudo), for example create
+9. **Optional advanced: persistent macOS service for `cloudflared`**
+   (external; do not add this to `rc install`). Only needed if you want the
+   tunnel up unattended without a terminal; the foreground
+   `cloudflared tunnel run` from step 7 remains the recommended workflow.
+   Prefer a user LaunchAgent (no sudo), for example create
    `~/Library/LaunchAgents/com.cloudflare.cloudflared.plist` with your paths:
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -643,7 +649,8 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
 - **Locked out / lost devices** — `rc off` revokes all devices and clears shares
   (tmux sessions remain); pair again with `rc pair`.
 - **External tunnel keeps reconnecting** — for Cloudflare inspect your
-  `cloudflared` LaunchAgent/service logs, credentials-file path, ingress
+  foreground `cloudflared tunnel run` output (or its LaunchAgent/service logs
+  if you installed the optional step 9 service), credentials-file path, ingress
   validation and `cloudflared tunnel info`; for SSH inspect your own `ssh`
   process/service, key permissions (`0600`), `known_hosts` and remote port bind
   permissions (`GatewayPorts`). `rc` does not manage these processes.
@@ -662,9 +669,12 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
 
 ## Uninstall
 
+Plain `rc uninstall` stops/removes the LaunchAgent and `~/.local/bin/rc` and
+keeps `~/.rc`; `--purge` also removes `~/.rc` (devices, config, state, log):
+
 ```sh
-rc uninstall          # stops/removes LaunchAgent and ~/.local/bin/rc, keeps ~/.rc
-rc uninstall --purge  # also removes ~/.rc (devices, config, state, log)
+rc uninstall
+rc uninstall --purge
 ```
 
 `--purge` validates the data directory before touching the LaunchAgent/binary and
@@ -678,15 +688,22 @@ DNS/firewall entries separately on the relay host.
 ## Development
 
 ```sh
-make help        # list targets
-make build       # go build -trimpath -o rc .
-make check       # gofmt check + go vet + go test + go test -race
-make test        # go test ./...
-make race        # go test -race ./...
-make coverage    # statement coverage summary
-make fuzz        # bounded fuzz targets (2s each)
-make run CMD="opencode"   # build + rc run
+make help
+make build
+make check
+make test
+make race
+make coverage
+make fuzz
+make browser-test
+make run CMD="opencode"
 ```
+
+`make check` runs the gofmt check, `go vet`, the test suite and the race
+detector. `make browser-test` is an optional, dev-only Chrome/CDP regression
+test for the terminal ANSI renderer (python3 stdlib plus a local
+Chrome/Chromium; isolated daemon and tmux, never your live sessions) and is
+deliberately not part of `make check`.
 
 Tests use isolated disposable `TMUX_TMPDIR` servers under `/tmp` and never touch
 existing user sessions. Automated Go tests cover the application, TLS origin,

@@ -156,7 +156,9 @@ history. Machine-specific configuration and credentials live outside the repo.
 - **Cloudflare Tunnel Free (recommended, optional, external)**: user creates and
   owns account/domain/tunnel/credentials/DNS/ingress/service; `rc` never creates
   tunnels, edits DNS, installs/starts `cloudflared`, or exposes itself. README
-  covers install/login/create/DNS/ingress/validation/Access/persistent LaunchAgent.
+  covers install/login/create/DNS/ingress/validation/Access; the recommended
+  lifecycle is a foreground `cloudflared tunnel run` (Ctrl+C stops it), with a
+  persistent LaunchAgent documented only as an optional advanced alternative.
   Ingress must target the Mac loopback HTTPS listener (`https://127.0.0.1:8788`)
   with a certificate covering the public host; `cloudflared` validates it (public
   roots or Cloudflare Origin CA via `originRequest.caPool`; `noTLSVerify` is not
@@ -252,8 +254,8 @@ history. Machine-specific configuration and credentials live outside the repo.
 | CSRF/Origin/Host/CORS/API validation | `TestHostOriginCSRFAndValidation`, `TestStaticAssetsAndHeaders`, `TestHostOriginHelpers` |
 | Session auth/isolation/identity pin/rename/reuse | `TestSessionsIsolationRenameAndReuse`, `TestStoreShareIdentityPin`, `TestMaliciousSessionNameIsData` |
 | CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, `TestDaemonStartReleasesLockOnUnixListenFailure`, `TestWaitForDaemonGoneStaleSocket` |
-| Terminal safety, injection, paste/control/bracket/keys, dedupe/concurrency, transactional state | `TestTmuxPasteKeysAndInjection`, `TestPasteAndKeysAPI`, `TestInputDedupeAndSerialization`, `TestConcurrentRequestsAndBuffers`, `TestTmuxCaptureBounds`, `TestTailBuffer`, `TestTrimTailLines`, `TestRedactDebugArgs`, `TestStoreMutationsRollbackOnPersistenceFailure`, `TestOffPersistenceFailureKeepsConsistentState` |
-| XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders` |
+| Terminal safety, injection, paste/control/bracket/keys, dedupe/concurrency, transactional state | `TestTmuxPasteKeysAndInjection`, `TestPasteAndKeysAPI`, `TestInputDedupeAndSerialization`, `TestConcurrentRequestsAndBuffers`, `TestTmuxCaptureBounds`, `TestTailBuffer`, `TestTrimTailLines`, `TestRedactDebugArgs`, `TestStoreMutationsRollbackOnPersistenceFailure`, `TestOffPersistenceFailureKeepsConsistentState`, `TestWriteFileAtomicDirSyncFailure`, `TestStoreDirSyncFailureCommitsVisibleState` |
+| XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+tmux end to end |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
 | TLS cert/key/host coverage/key perms, TLS1.3 minimum, verification failures, Secure cookie/HSTS, plain-HTTP public Host rejection | `TestLoadTLSValidation`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonTLSRepeatedShutdown`, `TestPublicHostNotAcceptedOnPlainHTTP` |
