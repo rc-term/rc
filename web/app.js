@@ -47,7 +47,6 @@
   let viewGen = 0;
   let restoreScrollTop = null;
   let dashTimer = null;
-  let recentRequestIds = [];
   const viewState = new Map();
 
   function initialWrap() {
@@ -196,7 +195,7 @@
     }
     if (res.status === 401) {
       teardown();
-      window.location.replace('/pair');
+      setNotice('Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.');
       throw new Error('Authentication required');
     }
     if (!res.ok) {
@@ -1043,7 +1042,7 @@
     try { data = await res.json(); } catch (_) { /* ignore */ }
     if (res.status === 401) {
       teardown();
-      window.location.replace('/pair');
+      setNotice('Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.');
       return { ok: false, uncertain: false };
     }
     if (!res.ok) {
