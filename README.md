@@ -141,8 +141,11 @@ directories for testing or advanced setups.
 1. On the Mac run `rc pair`. It prints a high-entropy, single-use enrollment link
    valid for **5 minutes**, of the form `/pair/<capability>#<secret>`: the
    capability in the path lets the server gate the enrollment page, and the
-   enrollment secret in the URL fragment is never sent to the server in a URL,
-   query string or log. Redeeming the link (or its expiry) permanently
+   enrollment secret in the URL fragment never appears in a URL path, query
+   string or log: the pair page reads it from the fragment, removes it from
+   the address bar/history, and sends it exactly once in the enrollment POST
+   body over the configured TLS transport — the same trust boundary as every
+   later authenticated request. Redeeming the link (or its expiry) permanently
    invalidates both parts, and every invalid, expired, fabricated or consumed
    link produces the same generic `404 Not Found` page.
    `rc pair --qr` additionally prints a scannable QR code when the optional
@@ -160,11 +163,17 @@ assets, manifest and icons all return the same generic `404 Not Found` with
 no redirect and no identifying metadata. That reduced discoverability is a
 complement to, not a replacement for, authentication: security still rests
 entirely on the pairing secret, the device cookie, revocation and expiry.
-One infrastructure caveat: the capability travels in the URL path, so a
-reverse proxy or tunnel daemon that logs full request paths on your own
-machine can see a (single-use, 5-minute) capability in its logs; the
-fragment secret never reaches any server or proxy. Treat tunnel/proxy logs
-accordingly and rotate/revoke by simply letting links expire or running
+Two infrastructure caveats. First, the capability travels in the URL path,
+so a reverse proxy or tunnel daemon that logs full request paths on your own
+machine can see a (single-use, 5-minute) capability in its logs; it is useless
+after enrollment or expiry. Second, the fragment secret is sent once in the
+enrollment POST body: in tunnel mode the TLS-terminating edge sees that one
+request body (just as it sees the device cookie on later requests), and in
+certificate-free proxy mode it crosses the same-machine loopback hop in plain
+HTTP. rc never logs the secret and it never appears in any URL, but rc cannot
+control external proxy/edge body logging — the terminating edge is trusted for
+that single enrollment request. Protect tunnel/proxy logs accordingly;
+enrollment links expire in 5 minutes, and devices are managed with
 `rc devices`/`rc revoke`.
 3. The daemon sets an opaque, persistent cookie (`HttpOnly`, `SameSite=Strict`,
    and `Secure` over HTTPS) valid for the device lifetime (default 10 days,

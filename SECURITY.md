@@ -34,7 +34,7 @@ updates exist.
 | Threat | Actor / vector | Controls in RC | Residual / notes |
 | --- | --- | --- | --- |
 | Unauthenticated remote/local API access | Local process / LAN / Internet | Auth required for the app shell, all frontend assets and every web/API route; the only exception is the capability-gated enrollment surface; every other unauthenticated route returns one identical generic 404 (no redirect, no identifying metadata); `/api/` keeps generic 401 JSON; no listeners on non-loopback; tests disclosure matrix over all routes | Discoverability reduction is not authentication: security rests on the enrollment secret/capability, device cookie, expiry and revocation; any local same-user process can read cookie? Cookie is in browser only; state has only token hash; same-user can use admin socket/files by design |
-| Enrollment theft/replay | Network observer / local user / browser history | Two independent 256-bit `crypto/rand` values: a path capability (server-verifiable gate for the enrollment page/assets, never consumed by GET/HEAD/prefetch) and a fragment secret (never sent in a URL); 5-minute TTL; atomic single-use under mutex; pair page scrubs capability+fragment from address bar/history immediately; enrollment rate limit 10/min; max 8 pending; only hashes stored (no capability/secret persisted); invalid/expired/fabricated/consumed/mismatched all return the identical generic 404; tests replay/expiry/race | Terminal output of `rc pair` includes the link by necessity; protect terminal/log screenshots; capability is visible in same-machine proxy/tunnel request-path logs (single-use, 5-minute, useless after enrollment/expiry) — an infrastructure logging limitation the fragment secret does not share |
+| Enrollment theft/replay | Network observer / local user / browser history | Two independent 256-bit `crypto/rand` values: a path capability (server-verifiable gate for the enrollment page/assets, never consumed by GET/HEAD/prefetch) and a fragment secret (never sent in a URL); 5-minute TTL; atomic single-use under mutex; pair page scrubs capability+fragment from address bar/history immediately; enrollment rate limit 10/min; max 8 pending; only hashes stored (no capability/secret persisted); invalid/expired/fabricated/consumed/mismatched all return the identical generic 404; tests replay/expiry/race | Terminal output of `rc pair` includes the link by necessity; protect terminal/log screenshots; capability is visible in same-machine proxy/tunnel request-path logs (single-use, 5-minute, useless after enrollment/expiry); the fragment secret is sent once in the enrollment POST body over the configured TLS transport, so the TLS-terminating edge (or the same-machine loopback hop in certificate-free proxy mode) sees that one body — rc never logs it and it never appears in a URL, but external proxy/edge body logging is outside rc's control and the terminating edge is trusted for that single request |
 | Enrollment brute force | Remote client / local process | 256-bit capability and secret + 5m TTL + 10/min global rate + 429; failed JSON/mutation headers folded into the same generic 404 before consume | Global limit can temporarily deny legitimate pairing during abuse (availability tradeoff); no per-IP due loopback tunnel source |
 | Device credential theft | Filesystem reader / log reader / XSS | Only SHA-256(token) in state.json 0600 in 0700 dir; raw token only in `HttpOnly; SameSite=Strict` cookie (Secure on TLS); no JS/localStorage/sessionStorage/service worker; no token in URLs/logs; strict CSP/no innerHTML; tests raw-token-not-in-state and log-secret scan | Same-user filesystem/browser compromise can read cookie/process memory; TLS terminates on Mac so relay cannot read cookie |
 | CSRF / cross-origin / DNS rebinding | Malicious website / malicious page / rebinding DNS | Host allowlist (loopback + configured public hosts, exact); Origin header required and exact on mutations; missing/mismatched Origin rejected; `X-RC-CSRF: 1` custom header forces CORS preflight; JSON Content-Type required; no CORS headers/OPTIONS; SameSite=Strict; tests Host/Origin/CSRF/CORS | P0-style local HTTP has no TLS; browser cross-origin protections still apply; local same-user curl can call API with stolen cookie only |
@@ -61,8 +61,14 @@ updates exist.
    5-minute TTL; max 8 pending; expired purged; `rc off` clears. The link is
    `public_url + /pair/<capability>#<secret>`: the capability in the path is
    server-verifiable so the enrollment page and its capability-scoped assets
-   are served only for a live enrollment, while the secret stays in the URL
-   fragment and is never sent to any server or proxy. The pair page scrubs
+   are served only for a live enrollment, while the secret starts in the URL
+   fragment so it never appears in a URL path, query or log; the pair page
+   sends it exactly once in the enrollment POST body over the configured TLS
+   transport (in tunnel mode the TLS-terminating edge sees that one body, as
+   it does the device cookie on later requests; in certificate-free proxy
+   mode it crosses the same-machine loopback hop in plain HTTP). rc makes no
+   claim about external proxy/edge logging of request bodies: the
+   terminating edge is trusted for that single enrollment request. The pair page scrubs
    both values from the address bar and history entry with
    `history.replaceState` immediately after reading them.
 2. **Enrollment**: POST `/enroll/<capability>` from the capability-gated pair
@@ -89,10 +95,13 @@ updates exist.
    `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
    `X-Robots-Tag: noindex, nofollow, noarchive`. This reduces service
    discoverability only — it is not an authentication mechanism. Documented
-   infrastructure limitation: the path capability appears in request paths,
+   infrastructure limitations: the path capability appears in request paths,
    so same-machine proxy/tunnel access logs may contain a single-use,
-   5-minute capability; the fragment secret never appears in any log the
-   server or proxy can see.
+   5-minute capability; and the secret is visible once — inside the
+   enrollment POST body — to the TLS-terminating edge (or on the plaintext
+   same-machine loopback hop in certificate-free proxy mode). It never
+   appears in any URL and rc never logs it; external body logging by the
+   terminating infrastructure is outside rc's control.
 4. **Requests**: `store.Authenticate` hashes cookie and rejects missing/malformed/
    unknown/expired tokens (fail closed). Middleware records auth failures (30/min
    global) and returns 401/429. Mutations re-auth under `authGate.RLock` and again
@@ -206,7 +215,8 @@ history. Machine-specific configuration and credentials live outside the repo.
 7. Untrusted output/names rendered only via JSON + `textContent`; CSP/no inline/no
    external assets; no service worker caching of terminal/auth data.
 8. No credentials in logs, state plaintext, query strings, browser storage or
-   localStorage; enrollment secret only in fragment/`rc pair` stdout and the
+   localStorage; enrollment secret only in the URL fragment/`rc pair` stdout
+   and, once, in the enrollment POST body (never in a URL or rc log) and the
    single-use path capability only in the printed link (and potentially
    same-machine proxy/tunnel path logs); state hashes tokens and enrollment
    values; raw device tokens only in HttpOnly cookie; debug logs redact secrets.

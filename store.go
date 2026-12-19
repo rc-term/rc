@@ -276,7 +276,8 @@ func validateDeviceName(name string) (string, error) {
 // a high-entropy capability carried in the URL path (server-verifiable, so
 // the enrollment page can be gated without consuming anything) plus the
 // enrollment secret carried in the URL fragment (never sent to the server
-// in a URL). Only hashes are stored.
+// in a URL; transmitted once in the enrollment POST body). Only hashes are
+// stored.
 func (s *Store) CreateEnrollment() (string, string, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
