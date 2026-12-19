@@ -4,7 +4,7 @@ BIN ?= rc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test race vet fmt fmt-check check coverage fuzz install uninstall start stop restart status doctor pair run clean
+.PHONY: help build test race vet fmt fmt-check check coverage fuzz browser-test install uninstall start stop restart status doctor pair run clean
 
 help: ## Show available targets
 	@printf 'rc — common commands\n\n'
@@ -16,6 +16,7 @@ help: ## Show available targets
 	@printf '  make check      fmt-check + vet + test + race\n'
 	@printf '  make coverage   Print statement coverage summary\n'
 	@printf '  make fuzz       Run bounded fuzz targets (2s each)\n'
+	@printf '  make browser-test  Optional Chrome/CDP ANSI regression test (dev-only)\n'
 	@printf '  make install    Build and run ./rc install (macOS launchd)\n'
 	@printf '  make uninstall  Run ./rc uninstall (keeps ~/.rc state)\n'
 	@printf '  make start|stop|restart|status|doctor\n'
@@ -51,6 +52,9 @@ fuzz: ## Bounded fuzz runs
 	$(GO) test -run='^$$' -fuzz='^FuzzValidKey$$' -fuzztime=2s .
 	$(GO) test -run='^$$' -fuzz='^FuzzParsePublicURL$$' -fuzztime=2s .
 	$(GO) test -run='^$$' -fuzz='^FuzzDecodeEnv$$' -fuzztime=2s .
+
+browser-test: ## Optional dev-only Chrome/CDP ANSI regression test (python3 stdlib + local Chrome; not part of check)
+	python3 tools/ansi_browser_test.py
 
 check: fmt-check vet test race ## Full local validation
 
