@@ -242,3 +242,55 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Independent review findings through the final delta cycle were triaged and
   fixed in this candidate; manual Mac + Cloudflare Tunnel + iPhone deployment
   acceptance was completed successfully by the maintainer (see STATE.md).
+
+### Post-V1 hardening and comfort ideas (maintainer TODO, not implemented)
+
+Evaluated for a future release only; none of this is in V1, and each item
+must keep the stdlib-only / vanilla-JS / no-mandatory-dependency constraints
+and must not weaken the current invariants (no IP-bound auth, no silent
+forwarded-header trust, explicit local sharing only).
+
+- **Biometric app lock (Face ID / fingerprint on reopen):** desired UX is a
+  lock screen whenever the phone app returns to foreground (like native
+  mobile agent apps). Two very different strengths must not be confused:
+  (a) a client-side overlay lock with no server verification is only
+  friction against a casually unlocked phone — vanilla JS can do it
+  (lock on `visibilitychange` after an idle timeout), but it must be
+  labeled honestly as convenience, not authentication; (b) real proof
+  requires WebAuthn/passkeys: enroll a platform credential at pair time,
+  server-issued challenge on unlock, Go-stdlib verification of the
+  assertion (no new dependencies needed for the crypto, but real protocol
+  work: credential storage, counters, migration, recovery). iOS standalone
+  PWA WebAuthn behavior must be validated on a real device first (historical
+  platform-authenticator quirks in installed web apps). Suggested first
+  step: spike (b) on a branch with a real iPhone, including the
+  no-biometric fallback path; only ship if it is auditable end to end.
+- **Password-style login ("like webmail"):** evaluated and currently
+  rejected in favor of the pair-cookie model. A password verifier adds
+  reset, lockout, reuse and phishing surface that a single-operator device
+  tool does not need; the modern form of this idea is passkeys (above),
+  which are passwordless and phishing-resistant. If login UX is revisited,
+  prefer passkey-as-second-factor alongside (not instead of, initially)
+  the existing paired-device cookie, with instant revocation retained.
+- **Geo/IP restriction (operator stays in one home country on LAN/cellular):**
+  preferred placement is the Cloudflare edge (Access geo/country rules),
+  not rc: rc sits behind the tunnel and deliberately never reads client IPs
+  or forwarded headers, and cellular egress is dynamic/CGNAT (IP allowlists
+  are unusable; country-level is the practical ceiling, and carriers can
+  occasionally egress via a neighboring country). An rc-side opt-in based
+  on the edge-supplied country header would be a deliberate, documented
+  trust change (spoofable on the plaintext loopback hop in `reverse_proxy`
+  mode) and should only be considered if edge rules prove insufficient.
+  Authentication itself must stay IP-independent.
+- **Small PWA comfort/safety wins to evaluate:** Wake Lock while viewing a
+  session (`navigator.wakeLock`, vanilla, no deps); idle auto-lock overlay
+  (see biometric note (a) for honesty limits); clearer expired/revoked
+  recovery already lands on guidance text. Web Push completion
+  notifications, install prompts and icon badging were considered and are
+  out of scope unless a future release explicitly budgets the server-side
+  machinery (VAPID/subscription storage) and iOS PWA limitations.
+- **Operational hygiene reminders (docs-only, no code):** periodic
+  `rc devices` review and prompt revocation of stale devices; keep the
+  tunnel foreground-first (`cloudflared tunnel run`, Ctrl+C stops it);
+  enrollment links are never bookmarkable — only the permanent address
+  landed on after pairing is (see README pairing notes).
