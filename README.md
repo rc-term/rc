@@ -217,7 +217,9 @@ The web API never exposes device/pair/share administration endpoints.
   terminal filling almost all remaining space, and a single-line composer.
   The `⋯` menu holds Follow, Wrap, font size (A−/A+), the copy actions below,
   Refresh, a reading-only mode that hides the composer, and session info
-  (dimensions, updated time, paste mode).
+  (dimensions, updated time, paste mode). The header and composer are fixed
+  bars that stay visible in both views (compact buttons; the page itself
+  never scrolls).
 - Terminal output is tmux-rendered text (`<pre>`), selectable/copyable.
   ANSI styling from the pane (standard/bright, 256-color and truecolor,
   bold, dim, italic, underline, inverse — e.g. agent prompts, syntax
@@ -228,8 +230,9 @@ The web API never exposes device/pair/share administration endpoints.
   text. Copying is in the `⋯` menu: **Select & copy** freezes the current
   snapshot in memory as tappable lines (live output keeps streaming to the
   session in the background, but the frozen view does not change, so native
-  long-press selection and scrolling stay stable even during streaming; tap a
-  start line and an end line, or long-press text, then Copy range/Copy all —
+  long-press selection and scrolling stay stable even during streaming; one
+  tap on a line selects from there to the end of the buffer (tap again for a
+  shorter end, or long-press text), then Copy range/Copy all —
   **Exit** resumes live output and Follow). **Copy last 200 lines** and
   **Copy entire buffer** copy plain text with styling stripped and no
   display wrapping, and the confirmation names the exact line range copied
