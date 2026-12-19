@@ -267,7 +267,7 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
-			d.logger.Printf("session shared: %s %s", resp.Share.SessionID, resp.Share.Name)
+			d.logger.Printf("session shared: %s", resp.Share.SessionID)
 			writeJSON(w, http.StatusOK, resp)
 		case "/admin/unshare":
 			if r.Method != http.MethodPost {
@@ -290,7 +290,7 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
-			d.logger.Printf("session unshared: %s", req.Session)
+			d.logger.Printf("session unshared: removed %d", n)
 			writeJSON(w, http.StatusOK, map[string]int{"removed": n})
 		case "/admin/off":
 			if r.Method != http.MethodPost {

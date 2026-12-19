@@ -365,12 +365,28 @@ func (s *Store) ConsumeEnrollment(capability, secret, name string) (Device, stri
 	delete(s.enrollments, h)
 	restoreEnrollment := func() { s.enrollments[h] = e }
 
-	idBytes := make([]byte, 9)
-	if _, err := rand.Read(idBytes); err != nil {
-		restoreEnrollment()
-		return Device{}, "", fmt.Errorf("secure random: %w", err)
+	// Regenerate on the (astronomically unlikely) ID collision: load()
+	// rejects duplicate IDs, so persisting a duplicate would brick the
+	// next daemon start.
+	var deviceID string
+	for {
+		idBytes := make([]byte, 9)
+		if _, err := rand.Read(idBytes); err != nil {
+			restoreEnrollment()
+			return Device{}, "", fmt.Errorf("secure random: %w", err)
+		}
+		deviceID = "dev-" + hex.EncodeToString(idBytes)
+		collision := false
+		for _, existing := range s.state.Devices {
+			if existing.ID == deviceID {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			break
+		}
 	}
-	deviceID := "dev-" + hex.EncodeToString(idBytes)
 	rawToken, err := randomToken(32)
 	if err != nil {
 		restoreEnrollment()
