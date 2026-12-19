@@ -208,10 +208,11 @@
   }
 
   function authFailureNotice(popRequired) {
-    // Also used when this browser holds a device key but the server rejects
-    // the signed request outright (e.g. device revoked): guidance should
-    // name the device key either way.
-    if (popRequired || popKey) {
+    // The server sets X-RC-PoP-Required only when PoP is required for this
+    // device and proof is missing/invalid (lost key, cleared storage, or a
+    // signed request the server rejected). A revoked/expired device fails
+    // cookie authentication earlier, without the header.
+    if (popRequired) {
       return 'This browser lost its device key or it no longer matches the server (site storage cleared?). Re-pair this device from your Mac with rc pair.';
     }
     return 'Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.';
@@ -244,23 +245,47 @@
     }
   });
 
+  // The server binds the decoded request path plus the raw query string.
+  // Callers pass the percent-encoded fetch URL (session IDs like "$0" arrive
+  // as %240), so decode escapes in the path portion before signing; the
+  // query portion stays raw, matching the server exactly.
+  function popSignPath(p) {
+    const q = p.indexOf('?');
+    const head = q >= 0 ? p.slice(0, q) : p;
+    const tail = q >= 0 ? p.slice(q) : '';
+    try { return decodeURIComponent(head) + tail; } catch (_) { return p; }
+  }
+
   async function signPop(path, method, bodyStr) {
     await popReady;
     if (!popKey || !popDeviceID) return null;
     const deviceID = popDeviceID;
-    const chalRes = await fetch('/api/challenge');
-    if (!chalRes.ok) throw new Error('challenge failed');
-    const chal = await chalRes.json();
-    const enc = new TextEncoder();
-    const bodyHashBuf = await crypto.subtle.digest('SHA-256', enc.encode(bodyStr || ''));
-    const bodyHash = Array.from(new Uint8Array(bodyHashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-    const canonical = 'rc-pop-v1\n' + method + '\n' + path + '\n' + bodyHash + '\n' + deviceID + '\n' + chal.nonce + '\n' + chal.boot;
-    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, popKey, enc.encode(canonical));
-    return {
-      'X-RC-Pop-Nonce': chal.nonce,
-      'X-RC-Pop-Boot': chal.boot,
-      'X-RC-Pop-Sig': b64uEncode(sig),
-    };
+    try {
+      const chalRes = await fetch('/api/challenge');
+      if (!chalRes.ok) {
+        const err = new Error('challenge failed');
+        err.popTransport = true;
+        err.httpStatus = chalRes.status;
+        throw err;
+      }
+      const chal = await chalRes.json();
+      const enc = new TextEncoder();
+      const bodyHashBuf = await crypto.subtle.digest('SHA-256', enc.encode(bodyStr || ''));
+      const bodyHash = Array.from(new Uint8Array(bodyHashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const canonical = 'rc-pop-v1\n' + method + '\n' + popSignPath(path) + '\n' + bodyHash + '\n' + deviceID + '\n' + chal.nonce + '\n' + chal.boot;
+      const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, popKey, enc.encode(canonical));
+      return {
+        'X-RC-Pop-Nonce': chal.nonce,
+        'X-RC-Pop-Boot': chal.boot,
+        'X-RC-Pop-Sig': b64uEncode(sig),
+      };
+    } catch (err) {
+      if (err && err.popTransport) throw err;
+      const wrapped = new Error('signing challenge failed');
+      wrapped.popTransport = true;
+      wrapped.cause = err;
+      throw wrapped;
+    }
   }
 
   async function api(path, options) {
@@ -272,7 +297,20 @@
           headers: Object.assign({}, options.headers || {}, popHeaders),
         });
       }
-    } catch (_) { /* unsigned attempt; the server decides */ }
+    } catch (err) {
+      // A bound device that cannot obtain a challenge (429/503/network)
+      // must not fall through to an unsigned request: that would 401 and
+      // falsely report a lost device key. Surface a transient error; the
+      // session and stream are left untouched.
+      if (err && err.popTransport && popKey) {
+        const e = new Error('Could not obtain a signing challenge from the server' +
+          (err.httpStatus ? ' (HTTP ' + err.httpStatus + ')' : '') +
+          '. Retrying shortly; your session was not touched.');
+        if (err.httpStatus) e.httpStatus = err.httpStatus;
+        throw e;
+      }
+      /* unsigned attempt; the server decides */
+    }
     const res = await fetch(path, options);
     let data = null;
     if (res.status !== 204) {
@@ -815,8 +853,8 @@
     setStatus('connecting…', 'warn');
 
     const url = '/api/sessions/' + encodeURIComponent(id) + '/events';
-    // Sign exactly the URL being fetched (the server binds the escaped
-    // request path, so the encoded form is what must be signed).
+    // Sign the URL being fetched; signPop canonicalizes it to the decoded
+    // path the server binds.
     const signedPath = url;
     const ac = new AbortController();
     streamAbort = ac;
@@ -859,7 +897,16 @@
         try {
           const popHeaders = await signPop(signedPath, 'GET', '');
           if (popHeaders) headers = popHeaders;
-        } catch (_) { /* unsigned attempt; the server decides */ }
+        } catch (err) {
+          if (err && err.popTransport && popKey) {
+            if (streamDead()) return;
+            setStatus('reconnecting…', 'warn');
+            setError('Could not obtain a signing challenge; retrying.');
+            scheduleRetry();
+            return;
+          }
+          /* unsigned attempt; the server decides */
+        }
         const res = await fetch(url, { headers, signal: ac.signal });
         if (streamDead()) return;
         if (res.status === 401) {
@@ -1319,7 +1366,13 @@
       try {
         const popHeaders = await signPop(path, 'POST', bodyStr);
         if (popHeaders) Object.assign(headers, popHeaders);
-      } catch (_) { /* unsigned attempt; the server decides */ }
+      } catch (err) {
+        if (err && err.popTransport && popKey) {
+          setError('Not sent: could not obtain a signing challenge from the server. Nothing was submitted — check the connection and retry.');
+          return { ok: false };
+        }
+        /* unsigned attempt; the server decides */
+      }
       res = await fetch(path, {
         method: 'POST',
         headers,

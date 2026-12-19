@@ -14,7 +14,7 @@ subscription. No telemetry, no LLM tokens, no automatic remote updates.
 - Go **1.24 or newer** (tested with Go 1.27.5) — install from <https://go.dev/dl/>
   or `brew install go`
 - `tmux` **3.2 or newer** (tested with tmux 3.8a) — `brew install tmux`
-- Optional for remote access: Cloudflare Tunnel (external, recommended) or a
+- Optional for remote access: Cloudflare Tunnel (external, convenient) or a
   user-managed OpenSSH reverse forward + TLS certificate (see
   [Remote connectivity](#remote-connectivity)). `rc` has no built-in tunnel
   supervisor and works fully without any tunnel.
@@ -332,7 +332,7 @@ authenticated UI/API on loopback (`http://127.0.0.1:8787`) and the iPhone can
 reach it on the same Mac/local setup only through a tunnel you configure yourself.
 Two deployment patterns are supported; both are **optional and external to rc**:
 
-### A. Cloudflare Tunnel Free (recommended, optional)
+### A. Cloudflare Tunnel Free (optional)
 
 Cloudflare Tunnel is an external third-party service. **You must configure your
 own Cloudflare account, domain, tunnel, DNS and credentials.** `rc` never creates
@@ -650,7 +650,7 @@ Key points:
   revoke + re-pair.
   Authorization is re-checked against pinned tmux session identity
   (tmux server PID + session ID + creation time + name) on every request/poll.
-- Remote access is optional and external: Cloudflare Tunnel (recommended, user
+- Remote access is optional and external: Cloudflare Tunnel (convenient, user
   owned; Cloudflare terminates browser TLS at its edge and is trusted there) or
   your own external OpenSSH reverse forward to rc's loopback HTTPS listener
   terminating TLS on the Mac. `rc` runs no tunnel supervisor and creates/exposes

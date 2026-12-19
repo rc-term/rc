@@ -899,6 +899,30 @@ def run_pop_e2e(tmp, repo, ws):
         check("pop: pair link carries capability+secret+Mac pubkey fragment",
               bool(pair_url) and pair_url.count(".") >= 1, pair_out[:160])
 
+        # Tampered Mac public key in the fragment (wrong Ed25519 key) must
+        # hard-abort enrollment: no redirect, explicit mismatch error.
+        secret_part = pair_url.split("#")[1].split(".")[0]
+        bad_url = pair_url.split("#")[0] + "#" + secret_part + "." + ("A" * 43)
+        ws.call("Network.clearBrowserCookies")
+        ws.call("Page.navigate", {"url": bad_url})
+        wait_until(ws, """
+(() => { const s = document.getElementById('pairStatus');
+  return s && s.textContent.includes('Device key') ? 'ready' : null; })()""", timeout=20)
+        ws.evaluate("document.getElementById('enroll').click()")
+        aborted = wait_until(ws, """
+(() => { const e = document.getElementById('pairError');
+  return e && e.textContent.includes('Mac identity signature mismatch') ? 'aborted' : null; })()""", timeout=20)
+        check("pop: tampered Mac pubkey aborts enrollment", aborted == 'aborted', aborted)
+        still_pair = ws.evaluate("location.pathname.startsWith('/pair')")
+        check("pop: tampered enrollment does not redirect to app", bool(still_pair), still_pair)
+
+        # Fresh pair link for the happy path (the tampered attempt consumed
+        # the first enrollment server-side).
+        pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
+                                  capture_output=True, text=True).stdout
+        for line in pair_out.splitlines():
+            if "/pair/" in line and "#" in line:
+                pair_url = line.strip()
         ws.call("Network.clearBrowserCookies")
         ws.call("Page.navigate", {"url": pair_url})
         probe = wait_until(ws, """
@@ -936,6 +960,17 @@ def run_pop_e2e(tmp, repo, ws):
                                " return t && t.textContent.includes('POP-FIXTURE-MARKER'); })()")
         check("pop: signed snapshot+stream render fixture output", bool(shown))
 
+        # Browser Send under PoP: signed paste + keys over the
+        # percent-encoded session URL must reach the pane (regression for
+        # the decoded-vs-encoded canonical path mismatch).
+        ws.evaluate("""(() => { const p = document.getElementById('prompt');
+          p.value = 'echo POP-SEND-MARKER';
+          p.dispatchEvent(new Event('input', { bubbles: true }));
+          document.getElementById('send').click(); return true; })()""")
+        sent = wait_until(ws, "(() => { const t = document.getElementById('terminal');"
+                              " return t && t.textContent.includes('POP-SEND-MARKER'); })()")
+        check("pop: browser Send (signed paste+enter) reaches pane", bool(sent))
+
         cookies = ws.call("Network.getAllCookies")["result"]["cookies"]
         token = next((c["value"] for c in cookies if c["name"] == "rc_session"), "")
         check("pop: enrollment issued device cookie", bool(token))
@@ -951,15 +986,24 @@ def run_pop_e2e(tmp, repo, ws):
         check("pop: challenge bootstrap still requires only the cookie",
               raw_get("/api/challenge", token) == 200)
 
+        # Lost device key (cookie intact, IndexedDB cleared): PoP-required
+        # 401 guidance, distinct from revocation below.
+        ws.call("Storage.clearDataForOrigin", {"origin": base, "storageTypes": "indexeddb"})
+        ws.call("Page.navigate", {"url": base + "/"})
+        lost = wait_until(ws, "document.body.innerText.includes('lost its device key')", timeout=15)
+        check("pop: cleared device key surfaces lost-key guidance", bool(lost))
+
         devices_out = subprocess.run([rc_bin, "devices"], env=env, check=True,
                                      capture_output=True, text=True).stdout
-        dev_id = devices_out.splitlines()[1].split()[0]
+        # Last device: the happy-path enrollment (the tampered attempt also
+        # created a device server-side earlier in the list).
+        dev_id = devices_out.splitlines()[-1].split()[0]
         subprocess.run([rc_bin, "revoke", dev_id], env=env, check=True, capture_output=True)
         ws.evaluate("(() => { const m = document.getElementById('overflowMenu');"
                     " if (m.classList.contains('hidden')) document.getElementById('menuBtn').click();"
                     " document.getElementById('menuRefresh').click(); return true; })()")
-        guided = wait_until(ws, "document.body.innerText.includes('device key')", timeout=15)
-        check("pop: revocation surfaces device-key guidance", bool(guided))
+        revoked = wait_until(ws, "document.body.innerText.includes('Session expired or revoked')", timeout=15)
+        check("pop: revocation surfaces expired/revoked guidance", bool(revoked))
     finally:
         daemon.terminate()
         try:
