@@ -34,7 +34,7 @@ DAILY USE
   rc attach [<session>] | rc attach --pid <pid>
   rc unshare <session>
   rc list
-  rc pair
+  rc pair [--qr]
   rc devices
   rc revoke <device-id-or-prefix>
   rc off
@@ -80,6 +80,10 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "rc: version takes no arguments\n")
+			return 2
+		}
 		fmt.Fprintf(stdout, "rc %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0
 	case "daemon":
@@ -88,16 +92,23 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdInstall(paths, args[1:], stdout, stderr)
 	case "uninstall":
 		return cmdUninstall(paths, args[1:], stdout, stderr)
-	case "start":
-		return cmdStart(paths, stdout, stderr)
-	case "stop":
-		return cmdStop(paths, stdout, stderr)
-	case "restart":
-		return cmdRestart(paths, stdout, stderr)
-	case "status":
-		return cmdStatus(paths, stdout, stderr)
-	case "doctor":
-		return runDoctor(paths, stdout, stderr)
+	case "start", "stop", "restart", "status", "doctor":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "rc: %s takes no arguments\n", args[0])
+			return 2
+		}
+		switch args[0] {
+		case "start":
+			return cmdStart(paths, stdout, stderr)
+		case "stop":
+			return cmdStop(paths, stdout, stderr)
+		case "restart":
+			return cmdRestart(paths, stdout, stderr)
+		case "status":
+			return cmdStatus(paths, stdout, stderr)
+		default:
+			return runDoctor(paths, stdout, stderr)
+		}
 	case "pair":
 		return cmdPair(paths, args[1:], stdout, stderr)
 	case "devices":
@@ -643,10 +654,12 @@ func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			i++
-			if _, err := fmt.Sscanf(args[i], "%d", &pid); err != nil || pid <= 1 {
+			parsed, aerr := strconv.Atoi(args[i])
+			if aerr != nil || parsed <= 1 {
 				fmt.Fprintf(stderr, "rc: invalid pid %q\n", args[i])
 				return 2
 			}
+			pid = parsed
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				fmt.Fprintf(stderr, "rc: unknown attach option %q\n", args[i])

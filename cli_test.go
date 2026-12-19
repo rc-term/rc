@@ -110,6 +110,7 @@ func TestCLICommandsWithoutDaemon(t *testing.T) {
 		{"attach none", func() int { return cmdAttach(paths, nil, &out, &errOut) }},
 		{"attach both", func() int { return cmdAttach(paths, []string{"--pid", "2", "s"}, &out, &errOut) }},
 		{"attach bad pid", func() int { return cmdAttach(paths, []string{"--pid", "abc"}, &out, &errOut) }},
+		{"attach pid garbage", func() int { return cmdAttach(paths, []string{"--pid", "123abc"}, &out, &errOut) }},
 		{"attach missing pid", func() int { return cmdAttach(paths, []string{"--pid"}, &out, &errOut) }},
 		{"attach bad opt", func() int { return cmdAttach(paths, []string{"--bad"}, &out, &errOut) }},
 		{"unshare args", func() int { return cmdUnshare(paths, nil, &out, &errOut) }},
@@ -546,6 +547,25 @@ func TestAttachInteractiveNoSessions(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := cmdAttach(paths, nil, &out, &errOut); code != 1 || !strings.Contains(out.String(), "No tmux sessions found") {
 		t.Fatalf("empty interactive code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+// Lifecycle commands take no arguments: extras (including --help) must be
+// rejected with exit 2 instead of silently executing the command.
+func TestLifecycleCommandsRejectExtraArgs(t *testing.T) {
+	t.Setenv("RC_HOME", t.TempDir())
+	t.Setenv("RC_BIN_DIR", t.TempDir())
+	for _, cmd := range []string{"start", "stop", "restart", "status", "doctor", "version"} {
+		for _, extra := range [][]string{{"--help"}, {"extra"}} {
+			var out, errOut bytes.Buffer
+			if code := runCLI(append([]string{cmd}, extra...), &out, &errOut); code != 2 {
+				t.Errorf("%s %v: code=%d want 2 out=%q err=%q", cmd, extra, code, out.String(), errOut.String())
+			}
+		}
+	}
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"version"}, &out, &errOut); code != 0 {
+		t.Errorf("version: code=%d want 0", code)
 	}
 }
 
