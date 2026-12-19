@@ -13,8 +13,16 @@
   config with no legacy downgrade, and doctor warnings for
   TLS-terminating + `require_pop` and legacy cookie-only devices.
   Adversarial opaque-relay Go test (recording/tampering proxy sees only
-  ciphertext) and a browser-harness PoP enrollment/stolen-cookie scenario
-  pass; full `make check` + `make browser-test` green (see Verification).
+  ciphertext in both directions, PoP-signed paste + snapshot read-back) and
+  browser-harness PoP scenarios pass (pairing, tampered-fragment abort,
+  signed Send, stolen cookie, lost-key vs revoked guidance); full
+  `make check` + `make browser-test` green (see Verification). Two
+  independent adversarial reviews of the branch were reconciled: Ember
+  (CONDITIONAL PASS) and Neon via `agy` (initially BLOCKED — its critical
+  decoded-vs-encoded canonical-path breakage of browser input, enrollment
+  signature bypasses, identity-loader and doctor gaps were confirmed and
+  fixed with regression tests; delta review followed). No merge to `main`
+  has happened; merge remains the maintainer's explicit decision.
   **Unverified pending real iPhone:** iOS IndexedDB/WebCrypto key
   persistence and eviction (Safari tab vs Home Screen vs Brave), enlarged
   QR scan, long-lived fetch streaming over sleep/network changes.
