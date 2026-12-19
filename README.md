@@ -27,12 +27,17 @@ whole UI is embedded in the Go binary.
 **Build, install, run, pair**
 
 ```sh
-go build -trimpath -o rc .     # or: make build
-./rc install                   # installs ~/.local/bin/rc + LaunchAgent, starts daemon
-rc run opencode                # or: rc run codex, rc run pi, rc run claude, ...
-rc pair                        # open the one-time link on your iPhone
-# rc pair --qr                 # same, plus a scannable QR code (needs optional qrencode)
+go build -trimpath -o rc .
+./rc install
+rc run opencode
+rc pair
+rc pair --qr
 ```
+
+`./rc install` installs `~/.local/bin/rc` plus the LaunchAgent and starts the
+daemon. `rc run opencode` works the same for `codex`, `pi`, `claude`, ….
+`rc pair --qr` additionally prints a scannable QR code (needs the optional
+`qrencode`, see Requirements).
 
 `rc install` prints a `PATH` hint if `~/.local/bin` is not in your shell path.
 `rc run` opens the normal interactive application inside a tmux session managed
@@ -107,12 +112,20 @@ rc unshare myapp
 ```
 
 Optional convenience: name sessions after the current directory with a shell
-function you control (rc does not modify your shell or tmux configuration):
+function you control (rc does not modify your shell or tmux configuration).
+This uses normal tmux mode (no `-CC`):
 
 ```sh
-rcnew() { tmux new-session -d -s "$(basename "$PWD")" -c "$PWD"; }
-# iTerm2 variant: tmux -CC new-session -s "$(basename "$PWD")"
+tmc() { tmux new-session -d -s "$(basename "$PWD")" -c "$PWD" && tmux attach -t "$(basename "$PWD")"; }
 ```
+
+For iTerm2 native control mode instead, create the session with
+`tmux -CC new-session -s "$(basename "$PWD")"` inside iTerm2.
+
+Optional personal tmux preference (not required by rc, and rc never changes
+your tmux configuration): if you prefer native terminal text selection over
+tmux mouse handling in normal macOS Terminal usage, you may set
+`set -g mouse off` in your own `~/.tmux.conf`.
 
 Multiple projects then look like `rc attach myapp`, `rc attach notes`, with one
 dashboard on the phone. `rc run --name myapp -- <command>` remains the shortcut
@@ -135,7 +148,9 @@ directories for testing or advanced setups.
    for a device name and posts the code once.
 3. The daemon sets an opaque, persistent cookie (`HttpOnly`, `SameSite=Strict`,
    and `Secure` over HTTPS) valid for the device lifetime (default 10 days,
-   configurable via `device_ttl_days`). Only
+   configurable via `device_ttl_days`; changing the configured default applies
+   to newly enrolled devices only — it does not migrate existing configuration
+   values or revoke/extend credentials that were already issued). Only
    a SHA-256 hash of the token is persisted in `state.json`; the raw token exists
    only in the browser cookie. No credentials are stored in `localStorage` or
    `sessionStorage` and nothing is logged.
@@ -165,31 +180,44 @@ The web API never exposes device/pair/share administration endpoints.
 
 ## PWA and mobile UX
 
-- Mobile-first layout for iPhone portrait and landscape; native light/dark CSS
-  (`prefers-color-scheme`); installable Home Screen metadata/manifest/icons.
+- Mobile-first layout for iPhone portrait and landscape (320–390 CSS px
+  first); native light/dark CSS (`prefers-color-scheme`); installable Home
+  Screen metadata/manifest/icons. The session screen is edge-to-edge: one
+  compact header (back, session name, connection indicator, `⋯` menu), the
+  terminal filling almost all remaining space, and a single-line composer.
+  The `⋯` menu holds Follow, Wrap, font size (A−/A+), Copy snapshot, Refresh,
+  a reading-only mode that hides the composer, and session info (dimensions,
+  updated time, paste mode).
 - Terminal output is tmux-rendered plain text (`<pre>`), selectable/copyable;
-  **Copy snapshot** copies the whole snapshot. On phone-width viewports
-  snapshot lines soft-wrap instead of requiring horizontal scrolling; wider
-  viewports keep exact pane columns.
-- **Follow: on/off** controls auto-scrolling. If you scroll up or select text,
-  output updates preserve your position; while a text selection is active, new
-  snapshots are held and applied when the selection collapses, so reading/copying
-  is not disrupted. Scrolling away from the bottom turns Follow off and holds
-  updates until you return to the bottom; **Wrap: on/off** switches soft-wrapping
-  off to restore exact terminal columns (with horizontal scrolling). The copy
-  button copies the current terminal selection when there is one, otherwise the
-  whole snapshot. Very long separator lines are shortened for display only;
-  copied output always stays verbatim. A **stale** badge and dimmed terminal
-  appear on disconnect.
+  **Copy snapshot** copies the raw snapshot verbatim (or the current terminal
+  selection when there is one). With Wrap on, phone-width viewports soft-wrap
+  snapshot lines instead of requiring horizontal scrolling; Wrap off restores
+  exact pane columns (with horizontal scrolling).
+- **Follow is on by default** whenever a session opens and lands on the
+  latest output. While it is on, every snapshot keeps the latest output
+  visible. Follow suspends only when you deliberately scroll up (or select
+  text); programmatic updates, reconnects and resizes never silently turn it
+  off or move you to the middle of the history. While suspended, your reading
+  position is preserved across new snapshots and reconnects, and a small
+  **↓ Latest** chip appears; tapping it resumes Follow at the bottom. The
+  menu **Refresh** forces a reconnect without discarding an unsent draft or
+  your reading position. While a text selection is active, new snapshots are
+  held and applied when the selection collapses, so reading/copying is not
+  disrupted. With Wrap on, long decorative separator lines are clamped for
+  display and runs of blank lines collapse (raw snapshot and copies stay
+  verbatim; Wrap off shows exact columns). A **stale** chip and dimmed
+  terminal appear on disconnect.
 - The **Sessions** dashboard lists explicitly shared sessions with name,
   current command and recent-activity indicators (recent output activity only;
   inactivity never implies completion) and auto-refreshes as sessions are
   shared or unshared. Opening a session preserves its draft, scroll position
   and viewing preferences (wrap, font size via **A−/A+**) in memory.
-- Multiline composer supports long pasted reports and auto-expands. **Send**
-  pastes then submits as one ordered action with partial-failure reporting;
-  **Paste** sends literal text without Enter and **Enter** submits separately.
-  Esc, Ctrl+C, Tab and arrow keys live in the expandable **Keys** toolbar. Multiline paste requires the target application to enable
+- The composer is a single line by default and auto-expands for long pasted
+  reports. **Send** sits next to **Enter** and a compact **Keys** toggle:
+  Send pastes then submits as one ordered action with partial-failure
+  reporting; **Enter** submits separately; **Paste** (in the Keys row) sends
+  literal text without Enter. Esc, Ctrl+C, Tab and arrow keys live in the
+  expandable Keys row. Multiline paste requires the target application to enable
   bracketed paste; otherwise it is refused (`409`) rather than risking accidental
   submission. CR and NUL are rejected. If the pane is in tmux copy mode,
   Paste/keys exit it only when no local selection is active; with an active
@@ -239,8 +267,8 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    under `~/.cloudflared/`; keep that directory private):
    ```sh
    cloudflared tunnel create YOUR_TUNNEL_NAME
-   # Note the printed UUID and use it below as YOUR_TUNNEL_UUID.
    ```
+   Note the printed UUID and use it below as `YOUR_TUNNEL_UUID`.
 4. **Associate DNS** for `rc.example.com` using **your** Cloudflare DNS (run this
    yourself; `rc` never edits DNS):
    ```sh
@@ -308,9 +336,9 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    ```sh
    cloudflared tunnel ingress validate
    cloudflared tunnel ingress rule https://rc.example.com
-   cloudflared tunnel run YOUR_TUNNEL_NAME   # foreground test; Ctrl+C after check
-   curl -sSI https://rc.example.com/pair     # must validate TLS; never use -k
-   rc pair                                   # prints https://rc.example.com/pair#...
+   cloudflared tunnel run YOUR_TUNNEL_NAME
+   curl -sSI https://rc.example.com/pair
+   rc pair
    ```
    Open the `rc pair` link on the iPhone. Keep `rc` device authentication enabled;
    Cloudflare Tunnel alone does not replace rc's pairing/cookie auth.
@@ -468,20 +496,27 @@ the external `ssh` process; monitor your own LaunchAgent/SSH logs.
 ## Daily-use cheat sheet
 
 ```sh
-tmux new-session -d -s myapp -c ~/projects/myapp   # or: tmux -CC new-session -s myapp
-rc discover                                        # local sessions + shared status
-rc attach myapp                                    # share (explicit, local)
-rc list                                            # shared vs discoverable
-rc run --name myapp -- opencode                    # or: create + share + attach in one step
-rc pair [--qr]                                     # pair/re-pair a device (single-use link)
-rc devices                                         # paired devices, last seen, expiry
-rc revoke <device-id-prefix>                       # revoke one device now
-rc unshare myapp                                   # stop sharing (session keeps running)
-rc status / rc doctor                              # daemon health
-rc restart                                         # restart daemon after config changes
-rc off                                             # emergency: revoke all devices + shares
-cloudflared tunnel --config ~/.cloudflared/config.yml run   # external tunnel (if used)
+tmux new-session -d -s myapp -c ~/projects/myapp
+rc discover
+rc attach myapp
+rc list
+rc run --name myapp -- opencode
+rc pair --qr
+rc devices
+rc revoke <device-id-prefix>
+rc unshare myapp
+rc status
+rc doctor
+rc restart
+rc off
+cloudflared tunnel --config ~/.cloudflared/config.yml run
 ```
+
+Notes: `tmux -CC new-session -s myapp` inside iTerm2 is the control-mode
+variant of the first line. `rc run --name myapp -- opencode` creates, shares
+and attaches in one step. `rc off` is the emergency stop (revokes all devices
+and shares; tmux sessions keep running). The last line is your external
+tunnel, only if you use one.
 
 ## Security and trust model
 

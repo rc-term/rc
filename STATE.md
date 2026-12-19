@@ -5,6 +5,19 @@
 - Release candidate implementation is locally validated; external reviews and
   remediation are in progress. Not approved for public deployment until reviews
   and manual Mac + Cloudflare + iPhone acceptance complete.
+- **P0 mobile UX pass (post-freeze, pending V1 tag):** radical compact UI —
+  single compact header (back/session name/status/`⋯` menu), terminal
+  edge-to-edge, single-line composer with Send/Enter/Keys on one row,
+  Follow/Wrap/font/Copy/Refresh/reading-mode/info in the overflow menu,
+  jump-to-bottom chip, robust Follow (on by default, lands on latest output,
+  suspends only on deliberate scroll-up/selection, survives reconnects and
+  resizes), menu Refresh preserving draft and reading position, display-only
+  separator clamp/blank-collapse with verbatim raw copy. Validated with local
+  Chrome/CDP against isolated fixtures (before/after screenshots and DOM
+  measurements recorded in the handoff): terminal utilization at 375×667
+  improved from 40.6% to 82.6% of viewport height (composer collapsed,
+  keyboard closed). Real iPhone SE acceptance remains the user's final gate
+  before tagging V1.
 - **First external review cycle reviewed commit
   `94f6823d04d80746d6312f6d0e1a60af24632a35`.** Reviews were independent,
   read-only, isolated, and ran in parallel against disposable clones:
@@ -173,8 +186,10 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
   redacted tmux invocation logging.
 - **PWA/UI**: mobile-first responsive portrait/landscape (320px+), native
   light/dark, manifest/icons/Home Screen meta, no service worker, selectable
-  `<pre>`, copy selection-or-snapshot, Follow toggle with scroll/selection
-  hold, stale badge/dim, per-session drafts/scroll/view prefs in memory,
+  `<pre>`, copy selection-or-snapshot, compact header + overflow menu
+  (Follow/Wrap/font/Copy/Refresh/reading mode/info), Follow on by default
+  landing on latest output with deliberate-scroll suspension, jump-to-bottom
+  chip, stale chip/dim, per-session drafts/scroll/view prefs in memory,
   Sessions dashboard (current command + recent-activity dot, never a
   completion claim), ordered Send (Paste+Enter with partial-failure
   reporting) beside standalone Paste/Enter, expandable Keys toolbar,
@@ -303,9 +318,12 @@ sampled separately):
   restores exact columns) while wider viewports keep exact columns; local input concurrent with remote input is not atomic; uncertain
   lost-response manual retry with a new id can duplicate (UI warns/no auto-retry).
 - launchd install macOS-only; Linux daemon/CLI best-effort without systemd helper.
-  `govulncheck` unavailable/not installed. No real browser/Safari automation in Go
-  suite; manual Safari matrix required. Terminal is not an aria-live region by
-  design (avoids noisy announcements).
+  `govulncheck` unavailable/not installed. No browser automation inside the Go
+  suite; mobile behavior was validated separately with local Chrome/CDP at
+  320×568/375×667/390×844, landscape, keyboard-height and desktop viewports
+  against isolated fixtures. iOS Safari gestures, software keyboard and
+  background/foreground behavior still require manual real-device acceptance.
+  Terminal is not an aria-live region by design (avoids noisy announcements).
 
 ## Reviewer handoff (ready for manual acceptance)
 
