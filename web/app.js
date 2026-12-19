@@ -815,7 +815,9 @@
     setStatus('connecting…', 'warn');
 
     const url = '/api/sessions/' + encodeURIComponent(id) + '/events';
-    const signedPath = '/api/sessions/' + id + '/events';
+    // Sign exactly the URL being fetched (the server binds the escaped
+    // request path, so the encoded form is what must be signed).
+    const signedPath = url;
     const ac = new AbortController();
     streamAbort = ac;
     const streamDead = () => streamAbort !== ac;

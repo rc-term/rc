@@ -212,8 +212,11 @@ enrollment without a key is rejected; there is no cookie-only fallback and
 no silent downgrade). Legacy V1 devices have no registered key: with
 `require_pop` on they stop working until revoked and re-paired — that is
 intentional and fail-closed; `rc doctor` reports both the mode and the
-number of legacy cookie-only devices. If you clear browser storage (or the
-browser evicts it), the device key is gone and cannot be recovered: revoke
+number of legacy cookie-only devices. One browser profile holds one device
+key (the most recent enrollment); pairing another device from the same
+browser reuses that key — revoke the superseded device on the Mac. If you
+clear browser storage (or the browser evicts it), the device key is gone
+and cannot be recovered: revoke
 the device on the Mac (`rc devices`, `rc revoke`) and pair again. PoP proves
 key possession; it does not encrypt payloads — see the trust-model notes
 under Remote connectivity for what each transport does and does not protect.
@@ -309,7 +312,8 @@ The web API never exposes device/pair/share administration endpoints.
 - No service worker is registered: terminal output, authentication responses,
   credentials and API data are never cached by a service worker. All responses
   use `Cache-Control: no-store`.
-- Web APIs used: EventSource/SSE, Fetch, Clipboard, Page Visibility, Selection,
+- Web APIs used: Fetch (including authenticated streaming SSE responses),
+  Clipboard, Page Visibility, Selection, IndexedDB (device key only),
   `crypto.randomUUID`/`getRandomValues` (for optional idempotency request ids).
 
 **Snapshot limitations:** rc is not a full terminal emulator. It renders the
@@ -573,7 +577,7 @@ the relay account/key and firewall, and expose only the chosen relay port.
    revoke and re-pair older ones). `rc doctor` confirms the mode.
    Every non-loopback `public_hosts` entry requires an `https` `public_url` with
    local `tls_listen`/cert/key. Unknown config fields fail closed.
-5. Run `rc pair`; the link uses `https://rc.example.com:8443/pair/<capability>#<secret>`.
+5. Run `rc pair`; the link uses `https://rc.example.com:8443/pair/<capability>#<secret>.<macPub>`.
    Open it on the iPhone over Wi-Fi or cellular.
 
 To keep the external `ssh` command alive across reboots, wrap it in your own

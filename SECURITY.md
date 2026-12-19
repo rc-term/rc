@@ -61,7 +61,7 @@ updates exist.
    a **capability** stored (as hash) in an in-memory single-use enrollment
    record, and an enrollment **secret** whose hash is stored alongside it;
    5-minute TTL; max 8 pending; expired purged; `rc off` clears. The link is
-   `public_url + /pair/<capability>#<secret>`: the capability in the path is
+   `public_url + /pair/<capability>#<secret>.<macPub>`: the capability in the path is
    server-verifiable so the enrollment page and its capability-scoped assets
    are served only for a live enrollment, while the secret starts in the URL
    fragment so it never appears in a URL path, query or log; the pair page
@@ -113,8 +113,13 @@ updates exist.
    carries the Mac's Ed25519 **identity public key** (`<secret>.<macPub>`):
    `rc pair` prints its fingerprint on the terminal, and the pair page
    verifies an Ed25519 signature over the enrollment response, aborting
-   enrollment on mismatch — the QR/terminal channel is local, so a network
+   enrollment on mismatch or a missing signature whenever a Mac key is
+   pinned (fail closed) — the QR/terminal channel is local, so a network
    attacker cannot substitute a different endpoint's key at pairing time.
+   The sole exception is a browser whose WebCrypto has no Ed25519 at all:
+   verification is then impossible, the page warns, and enrollment
+   continues over TLS (an attacker cannot induce that condition without
+   already controlling the delivered JS).
 4. **Requests**: `store.Authenticate` hashes cookie and rejects missing/malformed/
    unknown/expired tokens (fail closed). Middleware records auth failures (30/min
    global) and returns 401/429. When PoP applies (point 10) the request must also
@@ -154,21 +159,28 @@ updates exist.
    "P0 — Relay confidentiality"): at enrollment the pair page generates a
    P-256 ECDSA key pair with WebCrypto (`extractable=false`), keeps the
    private key and device ID only in IndexedDB, and submits the public key
-   (JWK) with the enrollment POST. Every `/api/*` read and mutation —
+   (SPKI DER, base64url) with the enrollment POST. One browser profile
+   holds one device key (the most recent enrollment from that browser);
+   pairing another device from the same browser reuses that key and
+   repoints the record — revoke the superseded device on the Mac. Every
+   `/api/*` read and mutation —
    including the streaming snapshot channel (now authenticated `fetch`
    streaming, no cookie-only `EventSource` path) — is then signed: the
    client fetches a server-issued, single-use, 60-second challenge
    (`GET /api/challenge`, cookie-authenticated bootstrap) and signs the
-   canonical string `rc-pop-v1\nMETHOD\nPATH\nhex(sha256(body))\ndeviceID\nnonce\nboot`.
+   canonical string `rc-pop-v1\nMETHOD\nPATH\nhex(sha256(body))\ndeviceID\nnonce\nboot`
+   where PATH includes the query string when present.
    The server consumes each nonce once, per daemon boot, under lock.
    Enforcement is a server-side decision with **no downgrade**: PoP is
    required when the device has a registered public key, or for all
    devices when `require_pop` is set in config (in which case enrollment
    without a key is rejected). A stolen cookie alone therefore cannot
-   read or mutate; PoP failures return 401 with `X-RC-PoP-Required: 1`,
-   which the UI uses to distinguish a lost browser key (revoke and
-   re-pair) from a revoked device. There is no insecure key recovery and
-   no cookie-only fallback once a device is bound.
+   read or mutate; PoP failures return 401 with `X-RC-PoP-Required: 1`.
+   There is no insecure key recovery and no cookie-only fallback once a
+   device is bound. Together with the locally stored key record, that
+   header lets the UI present lost-key guidance (revoke + re-pair) instead
+   of a generic auth error. (The header also reveals PoP-required status
+   to any cookie holder — post-authentication only.)
    `rc pair --qr` only renders the existing enrollment link via the optional
    external `qrencode` tool; the QR fragment additionally carries the Mac
    identity public key (point 1) so pairing-time endpoint substitution is
@@ -313,7 +325,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 | XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+tmux end to end |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
-| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoP*` (challenge/sign/verify, replay, cross-device, body tamper), `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
+| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
 | TLS cert/key/host coverage/key perms, TLS1.3 minimum, verification failures, Secure cookie/HSTS, plain-HTTP public Host rejection | `TestLoadTLSValidation`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonTLSRepeatedShutdown`, `TestPublicHostNotAcceptedOnPlainHTTP` |
 | Install/lifecycle/plist/doctor/perms/purge-safety | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdPrintErrorFailsClosed`, `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestUninstallPurgePreflightPreservesInstall`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestWaitForDaemonGoneStaleSocket`, `TestWaitHelpersBoundedWithHangingSocket`, `TestDocsDoNotClaimRemovedSSHIntegration`, `TestDoctorBaselineAndProblems`, `TestDoctorTLSValidation`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
 | Run env/cwd/args/helper/reuse/PID ancestry/nested attach | `TestStartOrReuseSessionPreservesEnvCwdArgs`, `TestExecHelper`, `TestEncodeDecodeEnv`, `TestResolveSessionNameAndPID`, `TestTmuxRunHelpersAndCleanup`, `TestAttachArgsNestedTmux`, `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |

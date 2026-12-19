@@ -71,8 +71,9 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - `rc pair` (only via 0600 Unix admin socket) creates an in-memory enrollment
   with 5-minute TTL (max 8 pending): a 256-bit path capability gating the
   enrollment page (`/pair/<capability>`, GET/HEAD never consume) plus a
-  256-bit fragment secret (`#<secret>`, never in a URL/query or rc logs;
-  sent once in the enrollment POST body over the configured TLS transport);
+  256-bit fragment secret (`#<secret>.<macPub>` on the relay-confidentiality
+  branch, never in a URL/query or rc logs; sent once in the enrollment POST
+  body over the configured TLS transport);
   pair page scrubs both from history. Unauthenticated UI/assets return an
   identical generic 404; the app is served only to authenticated devices.
 - Device enrollment creates an independent `dev-*` identity and 256-bit opaque
