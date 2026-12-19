@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 FAILURES = []
@@ -441,7 +442,7 @@ def run_e2e(tmp, repo):
                 daemon.kill()
             subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
 
-        return port, token, stop
+        return port, token, stop, env, rc_bin
     except Exception:
         daemon.terminate()
         try:
@@ -521,6 +522,269 @@ def run_e2e_browser_checks(ws, port, token):
               result["imgCount"] == 0 and result["pwned"] == 0, result)
 
 
+def wait_until(ws, expr, timeout=25):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            value = ws.evaluate(expr)
+        except Exception:
+            value = None
+        if value:
+            return value
+        time.sleep(0.25)
+    return None
+
+
+def api_get_json(port, token, path):
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path),
+                                 headers={"Cookie": "rc_session=" + token})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.load(resp)
+
+
+def run_stream_checks(ws, port, token, env, rc_bin):
+    """Select & Copy mode against a continuously streaming pane."""
+    subprocess.run(["tmux", "new-session", "-d", "-s", "streamer", "-x", "100", "-y", "30"],
+                   env=env, check=True, capture_output=True)
+    subprocess.run([rc_bin, "attach", "streamer"], env=env, check=True, capture_output=True)
+    subprocess.run(["tmux", "send-keys", "-t", "streamer",
+                    "for ((i=1;i<=260;i++)); do echo STREAM-LINE-$i; done; "
+                    "for ((i=261;;i++)); do echo STREAM-LINE-$i; sleep 0.5; done", "Enter"],
+                   env=env, check=True, capture_output=True)
+    # Back to dashboard, open the streamer session.
+    ws.evaluate("(() => { const b = document.getElementById('backBtn');"
+                " if (b && !b.classList.contains('hidden')) b.click(); return true; })()")
+    opened = wait_until(ws, """
+(() => {
+  const rows = Array.from(document.querySelectorAll('.session-row'));
+  const row = rows.find((r) => r.textContent.includes('streamer'));
+  if (row) { row.click(); return 'clicked'; }
+  const t = document.getElementById('terminal');
+  return t && t.textContent.includes('STREAM-LINE-259') ? 'shown' : null;
+})()""")
+    check("stream: streamer session opens and streams", opened is not None)
+    shown = wait_until(ws, "(() => { const t = document.getElementById('terminal');"
+                           " return t && t.textContent.includes('STREAM-LINE-259'); })()")
+    check("stream: burst output rendered live", bool(shown))
+
+    # Clipboard capture stub (records exactly what the app writes).
+    ws.evaluate("""
+(() => {
+  window.__copied = [];
+  const cap = (t) => { window.__copied.push(t); return Promise.resolve(); };
+  try { navigator.clipboard.writeText = cap; }
+  catch (e) { Object.defineProperty(navigator, 'clipboard', { value: { writeText: cap }, configurable: true }); }
+  window.__origExec = document.execCommand ? document.execCommand.bind(document) : null;
+  const p = document.getElementById('prompt');
+  p.value = 'draft-keep-me';
+  p.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+})()""")
+
+    def menu_click(item_id):
+        ws.evaluate("(() => { const m = document.getElementById('overflowMenu');"
+                    " if (m.classList.contains('hidden')) document.getElementById('menuBtn').click();"
+                    " document.getElementById('%s').click(); return true; })()" % item_id)
+
+    # Quick actions: entire buffer + last 200 lines.
+    menu_click("copyBuffer")
+    time.sleep(0.5)
+    res = ws.evaluate("(() => ({ n: window.__copied.length,"
+                      " has: window.__copied.length ? window.__copied[0].includes('STREAM-LINE-250') : false,"
+                      " esc: window.__copied.length ? window.__copied[0].includes('\\x1b') : true,"
+                      " fb: document.getElementById('feedback').textContent }))()")
+    check("copy: entire buffer is plain text with feedback",
+          res["n"] == 1 and res["has"] and not res["esc"] and "entire available buffer" in res["fb"], res)
+    menu_click("copyLast")
+    time.sleep(0.5)
+    res = ws.evaluate("(() => { const t = window.__copied.length > 1 ? window.__copied[1] : '';"
+                      " return { lines: t ? t.split('\\n').length : 0,"
+                      " head: t.split('\\n').find((l) => l.startsWith('STREAM-LINE-')) || '',"
+                      " esc: t.includes('\\x1b'),"
+                      " fb: document.getElementById('feedback').textContent }; })()")
+    check("copy: last 200 lines slices exactly 200 plain lines",
+          res["lines"] == 200 and res["head"].startswith("STREAM-LINE-") and not res["esc"]
+          and "Copied last 200 lines" in res["fb"], res)
+
+    # Enter select mode and capture the frozen lines.
+    menu_click("selectCopy")
+    time.sleep(0.4)
+    frozen = ws.evaluate(r"""
+(() => {
+  const t = document.getElementById('terminal');
+  const bar = document.getElementById('selectBar');
+  const lines = Array.from(t.querySelectorAll('.select-line'))
+    .map((el) => el.textContent.replace(/\u00A0/g, ''));
+  window.__frozenLines = lines;
+  const nums = lines.map((l) => { const m = l.match(/^STREAM-LINE-(\d+)$/); return m ? Number(m[1]) : -1; });
+  return { barVisible: !bar.classList.contains('hidden'), count: lines.length,
+           maxNum: Math.max.apply(null, nums), info: document.getElementById('selectInfo').textContent };
+})()""")
+    check("select: mode freezes snapshot as tappable lines",
+          frozen["barVisible"] and frozen["count"] > 200 and frozen["maxNum"] >= 260, frozen)
+
+    # Tap start/end lines and copy the range.
+    picked = ws.evaluate(r"""
+(() => {
+  const lines = window.__frozenLines;
+  const idxs = lines.map((l, i) => l.startsWith('STREAM-LINE-') ? i : -1).filter((i) => i >= 0);
+  const a = idxs[10], b = idxs[14];
+  document.querySelector('.select-line[data-line="' + a + '"]').click();
+  document.querySelector('.select-line[data-line="' + b + '"]').click();
+  document.getElementById('selectCopyRange').click();
+  window.__rangeAB = [a, b];
+  return { a: a, b: b };
+})()""")
+    time.sleep(0.5)
+    res = ws.evaluate(r"""
+(() => {
+  const a = window.__rangeAB[0], b = window.__rangeAB[1];
+  const expected = window.__frozenLines.slice(a, b + 1).join('\n');
+  const got = window.__copied.length > 2 ? window.__copied[2] : '';
+  return { exact: got === expected, gotHead: got.split('\n')[0] || '',
+           fb: document.getElementById('feedback').textContent,
+           info: document.getElementById('selectInfo').textContent };
+})()""")
+    check("select: range copy is exact plain lines with feedback",
+          res["exact"] and "Copied lines" in res["fb"] and "selected" in res["info"], res)
+
+    time.sleep(2.0)  # streaming must continue server-side while DOM stays frozen
+    res = ws.evaluate(r"""
+(() => {
+  const t = document.getElementById('terminal');
+  const now = Array.from(t.querySelectorAll('.select-line'))
+    .map((el) => el.textContent.replace(/\u00A0/g, ''));
+  return { unchanged: JSON.stringify(now) === JSON.stringify(window.__frozenLines),
+           stillFrozen: t.querySelectorAll('.select-line').length === window.__frozenLines.length };
+})()""")
+    sessions = api_get_json(port, token, "/api/sessions")["sessions"]
+    streamer_id = next(s["id"] for s in sessions if s["name"] == "streamer")
+    snap_text = api_get_json(port, token,
+                             "/api/sessions/" + urllib.parse.quote(streamer_id, safe="") + "/snapshot")["text"]
+    advanced = ("STREAM-LINE-%d" % (frozen["maxNum"] + 2)) in snap_text
+    check("select: DOM frozen while live session keeps advancing",
+          res["unchanged"] and res["stillFrozen"] and advanced, (res, frozen["maxNum"]))
+
+    # Copy-all from frozen state.
+    ws.evaluate("document.getElementById('selectCopyAll').click()")
+    time.sleep(0.5)
+    res = ws.evaluate(r"""
+(() => {
+  const expected = window.__frozenLines.join('\n');
+  const got = window.__copied.length > 3 ? window.__copied[3] : '';
+  return { exact: got === expected,
+           fb: document.getElementById('feedback').textContent };
+})()""")
+    check("select: copy-all copies the frozen buffer exactly",
+          res["exact"] and "frozen buffer" in res["fb"], res)
+
+    # Clipboard failure surfaces honestly.
+    ws.evaluate(r"""
+(() => {
+  window.__origWrite = navigator.clipboard.writeText;
+  navigator.clipboard.writeText = () => Promise.reject(new Error('denied'));
+  document.execCommand = () => false;
+  document.getElementById('selectCopyAll').click();
+  return true;
+})()""")
+    time.sleep(0.5)
+    res = ws.evaluate(r"""
+(() => {
+  navigator.clipboard.writeText = window.__origWrite;
+  if (window.__origExec) document.execCommand = window.__origExec;
+  return { err: document.getElementById('error').textContent };
+})()""")
+    check("copy: clipboard failure is reported, not faked", "Copy failed" in res["err"], res)
+
+    # Exit: live rendering + Follow resume, draft preserved.
+    ws.evaluate("document.getElementById('selectExit').click()")
+    time.sleep(1.5)
+    res = ws.evaluate(r"""
+(() => {
+  const t = document.getElementById('terminal');
+  const m = t.textContent.match(/STREAM-LINE-(\d+)/g) || [];
+  const last = m.length ? Number(m[m.length - 1].split('-')[2]) : -1;
+  return { barHidden: document.getElementById('selectBar').classList.contains('hidden'),
+           selectLines: t.querySelectorAll('.select-line').length,
+           lastNum: last,
+           atBottom: t.scrollHeight - t.scrollTop - t.clientHeight < 80,
+           draft: document.getElementById('prompt').value };
+})()""")
+    check("select: exit resumes live follow output, draft kept",
+          res["barHidden"] and res["selectLines"] == 0 and res["lastNum"] > frozen["maxNum"]
+          and res["atBottom"] and res["draft"] == "draft-keep-me", res)
+
+    # No horizontal overflow at phone widths (portrait + landscape).
+    overflow_bad = []
+    for width, height in [(320, 568), (375, 667), (390, 844), (430, 932), (844, 390)]:
+        ws.call("Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": height, "deviceScaleFactor": 2, "mobile": True})
+        time.sleep(0.4)
+        geo = ws.evaluate("(() => ({ sw: document.documentElement.scrollWidth,"
+                          " iw: window.innerWidth }))()")
+        if geo["sw"] > geo["iw"] + 1:
+            overflow_bad.append((width, geo))
+    ws.call("Emulation.clearDeviceMetricsOverride")
+    check("layout: no horizontal overflow at 320/375/390/430 + landscape",
+          not overflow_bad, overflow_bad)
+
+    # Session switch clears frozen selection state.
+    menu_click("selectCopy")
+    time.sleep(0.3)
+    ws.evaluate("document.getElementById('backBtn').click()")
+    time.sleep(0.5)
+    res = ws.evaluate("(() => ({ barHidden: document.getElementById('selectBar').classList.contains('hidden') }))()")
+    reopened = wait_until(ws, """
+(() => {
+  const rows = Array.from(document.querySelectorAll('.session-row'));
+  const row = rows.find((r) => r.textContent.includes('streamer'));
+  if (row) { row.click(); return 'clicked'; }
+  return null;
+})()""")
+    time.sleep(0.8)
+    res2 = ws.evaluate(r"""
+(() => {
+  const t = document.getElementById('terminal');
+  return { barHidden: document.getElementById('selectBar').classList.contains('hidden'),
+           selectLines: t.querySelectorAll('.select-line').length,
+           live: t.textContent.includes('STREAM-LINE-'),
+           draft: document.getElementById('prompt').value };
+})()""")
+    check("select: session switch clears frozen state, no cross-session leak",
+          res["barHidden"] and reopened is not None and res2["barHidden"]
+          and res2["selectLines"] == 0 and res2["live"] and res2["draft"] == "draft-keep-me",
+          (res, res2))
+
+    # Revocation while selecting clears frozen state and shows guidance.
+    menu_click("selectCopy")
+    time.sleep(0.3)
+    devices_out = subprocess.run([rc_bin, "devices"], env=env, check=True,
+                                 capture_output=True, text=True).stdout
+    dev_id = devices_out.splitlines()[1].split()[0]
+    subprocess.run([rc_bin, "revoke", dev_id], env=env, check=True, capture_output=True)
+    cleared = wait_until(ws, r"""
+(() => {
+  const bar = document.getElementById('selectBar');
+  const t = document.getElementById('terminal');
+  const msg = document.body.innerText.includes('expired or revoked');
+  return !bar.classList.contains('hidden') ? null
+    : (t.querySelectorAll('.select-line').length === 0 && msg ? true : null);
+})()""", timeout=15)
+    if not cleared:
+        try:
+            dbg = ws.evaluate(
+                "JSON.stringify({barHidden: document.getElementById('selectBar').classList.contains('hidden'),"
+                " selectLines: document.getElementById('terminal').querySelectorAll('.select-line').length,"
+                " err: document.getElementById('error').textContent,"
+                " dashErr: document.getElementById('dashError').textContent,"
+                " status: document.getElementById('statusText').textContent,"
+                " body: document.body.innerText.slice(0, 300)})")
+            print("DEBUG revoke state:", dbg)
+        except Exception as exc:  # diagnostics only
+            print("DEBUG revoke failed:", exc)
+    check("select: revocation clears frozen state with re-pair guidance", bool(cleared))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--parser-only", action="store_true")
@@ -538,10 +802,11 @@ def main():
         if "newMs" in perf:
             print("PERF single-pass median:   %s ms" % perf["newMs"])
         if not args.parser_only:
-            port, token, stop = run_e2e(tmp, repo)
+            port, token, stop, env, rc_bin = run_e2e(tmp, repo)
             try:
                 if token:
                     run_e2e_browser_checks(ws, port, token)
+                    run_stream_checks(ws, port, token, env, rc_bin)
             finally:
                 stop()
     finally:
