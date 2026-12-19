@@ -318,7 +318,12 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "The enrollment secret is in the URL fragment, so it never appears in a URL path, query or log; the pair page sends it exactly once, in the enrollment POST body, over the configured TLS transport. The path capability is single-use and stops working once this link is enrolled or expires.")
 	if qr {
 		if bin, err := exec.LookPath("qrencode"); err == nil {
-			if out, err := exec.Command(bin, "-t", "UTF8", resp.URL).Output(); err == nil {
+			// Feed the enrollment URL via stdin, never argv: process
+			// arguments are visible to other local processes and audit
+			// logs while the child runs.
+			qrCmd := exec.Command(bin, "-t", "UTF8")
+			qrCmd.Stdin = strings.NewReader(resp.URL)
+			if out, err := qrCmd.Output(); err == nil {
 				fmt.Fprintln(stdout, "\nScan with your phone camera:")
 				fmt.Fprint(stdout, string(out))
 			} else {

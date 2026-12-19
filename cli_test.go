@@ -555,7 +555,10 @@ func TestPairQRCode(t *testing.T) {
 	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	binDir := t.TempDir()
 	qrPath := filepath.Join(binDir, "qrencode")
-	if err := os.WriteFile(qrPath, []byte("#!/bin/sh\necho QRDATA\n"), 0o755); err != nil {
+	argvFile := filepath.Join(binDir, "argv.txt")
+	stdinFile := filepath.Join(binDir, "stdin.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argvFile + "'\ncat > '" + stdinFile + "'\necho QRDATA\n"
+	if err := os.WriteFile(qrPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -565,6 +568,28 @@ func TestPairQRCode(t *testing.T) {
 	}
 	if s := out.String(); !strings.Contains(s, "/pair/") || !strings.Contains(s, "QRDATA") {
 		t.Fatalf("pair --qr out=%q err=%q", s, errOut.String())
+	}
+	// The enrollment URL (capability + secret) must travel via stdin only:
+	// argv is visible to other local processes and audit logs.
+	argvData, err := os.ReadFile(argvFile)
+	if err != nil {
+		t.Fatalf("read recorded qrencode argv: %v", err)
+	}
+	if string(argvData) != "-t\nUTF8\n" {
+		t.Fatalf("qrencode argv = %q; want only -t UTF8 (URL must not be an argument)", argvData)
+	}
+	stdinData, err := os.ReadFile(stdinFile)
+	if err != nil {
+		t.Fatalf("read recorded qrencode stdin: %v", err)
+	}
+	printedURL := ""
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "/pair/") {
+			printedURL = strings.TrimSpace(line)
+		}
+	}
+	if printedURL == "" || string(stdinData) != printedURL {
+		t.Fatalf("qrencode stdin = %q; want the printed enrollment URL %q", stdinData, printedURL)
 	}
 }
 
