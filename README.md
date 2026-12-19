@@ -139,13 +139,33 @@ directories for testing or advanced setups.
 ## Device pairing and authentication
 
 1. On the Mac run `rc pair`. It prints a high-entropy, single-use enrollment link
-   valid for **5 minutes**. The code is in the URL fragment (`/pair#...`), so it
-   is not sent to the server in requests, query strings or logs.
+   valid for **5 minutes**, of the form `/pair/<capability>#<secret>`: the
+   capability in the path lets the server gate the enrollment page, and the
+   enrollment secret in the URL fragment is never sent to the server in a URL,
+   query string or log. Redeeming the link (or its expiry) permanently
+   invalidates both parts, and every invalid, expired, fabricated or consumed
+   link produces the same generic `404 Not Found` page.
    `rc pair --qr` additionally prints a scannable QR code when the optional
    `qrencode` tool is installed; without it, the command prints a hint and the
    link still works.
-2. Open the link on the iPhone. The page clears the fragment from history, asks
-   for a device name and posts the code once.
+2. Open the link on the iPhone. The page immediately removes both the
+   capability and the fragment secret from the address bar and history entry,
+   asks for a device name and posts the secret once to the capability-scoped
+   enrollment route. Opening or previewing the link (GET/HEAD) never uses it
+   up; only a successful enrollment consumes it.
+
+**Authenticated-only UI:** to anyone without a paired-device cookie, the
+public URL itself is indistinguishable from an empty host — the root, app
+assets, manifest and icons all return the same generic `404 Not Found` with
+no redirect and no identifying metadata. That reduced discoverability is a
+complement to, not a replacement for, authentication: security still rests
+entirely on the pairing secret, the device cookie, revocation and expiry.
+One infrastructure caveat: the capability travels in the URL path, so a
+reverse proxy or tunnel daemon that logs full request paths on your own
+machine can see a (single-use, 5-minute) capability in its logs; the
+fragment secret never reaches any server or proxy. Treat tunnel/proxy logs
+accordingly and rotate/revoke by simply letting links expire or running
+`rc devices`/`rc revoke`.
 3. The daemon sets an opaque, persistent cookie (`HttpOnly`, `SameSite=Strict`,
    and `Secure` over HTTPS) valid for the device lifetime (default 10 days,
    configurable via `device_ttl_days`; changing the configured default applies
@@ -188,11 +208,18 @@ The web API never exposes device/pair/share administration endpoints.
   The `⋯` menu holds Follow, Wrap, font size (A−/A+), Copy snapshot, Refresh,
   a reading-only mode that hides the composer, and session info (dimensions,
   updated time, paste mode).
-- Terminal output is tmux-rendered plain text (`<pre>`), selectable/copyable;
-  **Copy snapshot** copies the raw snapshot verbatim (or the current terminal
-  selection when there is one). With Wrap on, phone-width viewports soft-wrap
-  snapshot lines instead of requiring horizontal scrolling; Wrap off restores
-  exact pane columns (with horizontal scrolling).
+- Terminal output is tmux-rendered text (`<pre>`), selectable/copyable.
+  ANSI styling from the pane (standard/bright, 256-color and truecolor,
+  bold, dim, italic, underline, inverse — e.g. agent prompts, syntax
+  highlighting and Git diffs) is rendered with a small safe client-side
+  parser: terminal bytes are treated as untrusted text, styled via text
+  nodes only, and unsupported sequences (OSC, hyperlinks, clipboard
+  operations) are dropped; beyond a segment bound it falls back to plain
+  text. **Copy snapshot** copies the plain snapshot text with styling
+  stripped (or the current terminal selection when there is one). With Wrap
+  on, phone-width viewports soft-wrap snapshot lines instead of requiring
+  horizontal scrolling; Wrap off restores exact pane columns (with
+  horizontal scrolling).
 - **Follow is on by default** whenever a session opens and lands on the
   latest output. While it is on, every snapshot keeps the latest output
   visible. Follow suspends only when you deliberately scroll up (or select
@@ -235,9 +262,13 @@ The web API never exposes device/pair/share administration endpoints.
   `crypto.randomUUID`/`getRandomValues` (for optional idempotency request ids).
 
 **Snapshot limitations:** rc is not a full terminal emulator. It renders the
-tmux-visible plain-text snapshot (last 2000 rows and 256 KiB by default, tail
-preserved). Full-screen TUIs that redraw or use the alternate screen may collapse
-content or have no tmux scrollback; cursors/colors are not reproduced.
+tmux-visible snapshot (last 2000 rows and 256 KiB by default, tail preserved)
+including SGR colors/attributes captured with `capture-pane -e`; cursor
+movement, alternate-screen semantics and other control sequences are not
+reproduced (styled runs are flattened into flowing text). Full-screen TUIs
+that redraw or use the alternate screen may collapse content or have no tmux
+scrollback. Snapshot text is held to a segment bound for styled rendering;
+beyond it, output falls back to plain text.
 
 ## Remote connectivity (optional, external)
 
@@ -321,9 +352,10 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    `Secure` cookies/HSTS/Origin checks stay sound without trusting
    forwarded headers. The `cloudflared`↔Mac hop is local but TLS certificate
    validation remains mandatory; see [SECURITY.md](SECURITY.md) for the trust
-   rationale. After connecting, verify `https://rc.example.com/pair` loads over
-   valid TLS with no warnings and, on the origin, that TLS, `Host`, `Origin` and
-   the certificate SAN all agree.
+   rationale. After connecting, verify `https://rc.example.com/` answers over
+   valid TLS with no warnings (a generic `404 Not Found` before pairing is
+   expected — only a live `rc pair` link serves the enrollment page) and, on
+   the origin, that TLS, `Host`, `Origin` and the certificate SAN all agree.
    **Certificate-free alternative (opt-in):** if your tunnel daemon runs on the
    same machine, set `"reverse_proxy": true` with an `https` `public_url` and no
    `tls_*` fields, and point the ingress at the plain loopback listener
@@ -337,17 +369,26 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    cloudflared tunnel ingress validate
    cloudflared tunnel ingress rule https://rc.example.com
    cloudflared tunnel run YOUR_TUNNEL_NAME
-   curl -sSI https://rc.example.com/pair
+   curl -sSI https://rc.example.com/
    rc pair
    ```
-   Open the `rc pair` link on the iPhone. Keep `rc` device authentication enabled;
-   Cloudflare Tunnel alone does not replace rc's pairing/cookie auth.
+   The `curl` check must validate TLS (never use `-k`); without a paired
+   cookie rc answers with a generic `404 Not Found`, which is expected. The
+   foreground `cloudflared tunnel run` above is only for this validation:
+   **Ctrl+C stops it**, and the tunnel stays down until you run it again (or
+   install the persistent service in step 9). Stopping the tunnel does not
+   affect rc, its sessions or paired devices; restarting the tunnel needs no
+   re-pairing, and enrollment links simply expire after 5 minutes whether or
+   not the tunnel is up. Open the `rc pair` link on the iPhone. Keep `rc`
+   device authentication enabled; Cloudflare Tunnel alone does not replace
+   rc's pairing/cookie auth.
 8. **Cloudflare Access (recommended additional edge gate)**: in your Cloudflare
    dashboard, go to **Zero Trust → Access → Applications → Add a self-hosted
    application** for `rc.example.com`; add a policy allowing only your identity
    (e.g. `YOUR_EMAIL` or your SSO group) with MFA, and save. Verify an
-   unauthenticated request to `https://rc.example.com/pair` redirects to the
-   Cloudflare Access login. Access is optional and independent; rc still requires
+   unauthenticated request to `https://rc.example.com/` redirects to the
+   Cloudflare Access login at the edge (rc itself simply answers with a
+   generic `404 Not Found` and exposes no login page). Access is optional and independent; rc still requires
    its own paired device cookie, and Access availability depends on Cloudflare's
    account terms. Do not put personal email/domain/tunnel UUID constants in this
    repository or your application config examples.
@@ -466,8 +507,8 @@ the relay account/key and firewall, and expose only the chosen relay port.
    ```
    Every non-loopback `public_hosts` entry requires an `https` `public_url` with
    local `tls_listen`/cert/key. Unknown config fields fail closed.
-5. Run `rc pair`; the link uses `https://rc.example.com:8443/pair#...`. Open it
-   on the iPhone over Wi-Fi or cellular.
+5. Run `rc pair`; the link uses `https://rc.example.com:8443/pair/<capability>#<secret>`.
+   Open it on the iPhone over Wi-Fi or cellular.
 
 To keep the external `ssh` command alive across reboots, wrap it in your own
 user LaunchAgent (RunAtLoad/KeepAlive) or another supervisor; `rc install` only
@@ -524,8 +565,11 @@ See [SECURITY.md](SECURITY.md) for the full threat model, credential lifecycle,
 transport assumptions, invariants, known limitations and security test matrix.
 Key points:
 
-- Authentication is required on every web/API route except the public pair/enroll
-  surface; authorization is re-checked against pinned tmux session identity
+- Authentication is required on every web/API route and for the app shell and
+  its assets; the only exception is the capability-gated enrollment surface
+  (a live single-use capability in the path plus the fragment secret), and
+  everything else unauthenticated receives an identical generic `404`.
+  Authorization is re-checked against pinned tmux session identity
   (tmux server PID + session ID + creation time + name) on every request/poll.
 - Remote access is optional and external: Cloudflare Tunnel (recommended, user
   owned; Cloudflare terminates browser TLS at its edge and is trusted there) or
@@ -640,7 +684,8 @@ existing user sessions. Automated Go tests cover the application, TLS origin,
 auth, stores, lifecycle, tmux integration and CLI helpers; there is **no
 automated test for external `cloudflared` or `sshd`** because those services are
 external and not supervised by rc. Validate them manually: run your tunnel,
-confirm `https://rc.example.com/pair` loads with valid TLS and no warnings,
+confirm `https://rc.example.com/` answers over valid TLS with no warnings
+(a generic `404 Not Found` before pairing is expected),
 confirm the origin sees the expected `Host`/`Origin` (pinning `httpHostHeader`
 for Cloudflare), then complete `rc pair` and a Paste/Enter smoke test from the
 iPhone. `govulncheck` is not installed by this repository; if you have it, run

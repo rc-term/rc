@@ -33,16 +33,16 @@ updates exist.
 
 | Threat | Actor / vector | Controls in RC | Residual / notes |
 | --- | --- | --- | --- |
-| Unauthenticated remote/local API access | Local process / LAN / Internet | Auth required on every web/API route except public pair/assets/enroll; no listeners on non-loopback; fail-closed 401/404; tests unauthorized all routes | Any local same-user process can read cookie? Cookie is in browser only; state has only token hash; same-user can use admin socket/files by design |
-| Enrollment theft/replay | Network observer / local user / browser history | 256-bit `crypto/rand` code; 5-minute TTL; single-use under mutex; link code in URL fragment (not sent in HTTP/logs); pair.js clears fragment; enrollment rate limit 10/min; max 8 pending; only hash/token stored (no code persisted); tests replay/expiry | Terminal output of `rc pair` includes the link by necessity; protect terminal/log screenshots; code unused after use/expiry |
-| Enrollment brute force | Remote client / local process | 256-bit entropy + 5m TTL + 10/min global rate + 429; failed JSON/mutation headers rejected before consume | Global limit can temporarily deny legitimate pairing during abuse (availability tradeoff); no per-IP due loopback tunnel source |
+| Unauthenticated remote/local API access | Local process / LAN / Internet | Auth required for the app shell, all frontend assets and every web/API route; the only exception is the capability-gated enrollment surface; every other unauthenticated route returns one identical generic 404 (no redirect, no identifying metadata); `/api/` keeps generic 401 JSON; no listeners on non-loopback; tests disclosure matrix over all routes | Discoverability reduction is not authentication: security rests on the enrollment secret/capability, device cookie, expiry and revocation; any local same-user process can read cookie? Cookie is in browser only; state has only token hash; same-user can use admin socket/files by design |
+| Enrollment theft/replay | Network observer / local user / browser history | Two independent 256-bit `crypto/rand` values: a path capability (server-verifiable gate for the enrollment page/assets, never consumed by GET/HEAD/prefetch) and a fragment secret (never sent in a URL); 5-minute TTL; atomic single-use under mutex; pair page scrubs capability+fragment from address bar/history immediately; enrollment rate limit 10/min; max 8 pending; only hashes stored (no capability/secret persisted); invalid/expired/fabricated/consumed/mismatched all return the identical generic 404; tests replay/expiry/race | Terminal output of `rc pair` includes the link by necessity; protect terminal/log screenshots; capability is visible in same-machine proxy/tunnel request-path logs (single-use, 5-minute, useless after enrollment/expiry) — an infrastructure logging limitation the fragment secret does not share |
+| Enrollment brute force | Remote client / local process | 256-bit capability and secret + 5m TTL + 10/min global rate + 429; failed JSON/mutation headers folded into the same generic 404 before consume | Global limit can temporarily deny legitimate pairing during abuse (availability tradeoff); no per-IP due loopback tunnel source |
 | Device credential theft | Filesystem reader / log reader / XSS | Only SHA-256(token) in state.json 0600 in 0700 dir; raw token only in `HttpOnly; SameSite=Strict` cookie (Secure on TLS); no JS/localStorage/sessionStorage/service worker; no token in URLs/logs; strict CSP/no innerHTML; tests raw-token-not-in-state and log-secret scan | Same-user filesystem/browser compromise can read cookie/process memory; TLS terminates on Mac so relay cannot read cookie |
 | CSRF / cross-origin / DNS rebinding | Malicious website / malicious page / rebinding DNS | Host allowlist (loopback + configured public hosts, exact); Origin header required and exact on mutations; missing/mismatched Origin rejected; `X-RC-CSRF: 1` custom header forces CORS preflight; JSON Content-Type required; no CORS headers/OPTIONS; SameSite=Strict; tests Host/Origin/CSRF/CORS | P0-style local HTTP has no TLS; browser cross-origin protections still apply; local same-user curl can call API with stolen cookie only |
 | Session data leak / unauthorized session | Enrolled device asking for another session | Explicit share list; each share pinned to tmux server PID + session ID + creation time + name; revalidated from live metadata every request/poll and immediately before input; list filters; missing/unshared/renamed/recreated return 404; tests isolation+rename+reuse | Authorized device can read/control all explicitly shared sessions; share management is local CLI only |
 | Session/pane identity reuse | Session recreated/renamed or tmux server restarted | Identity includes server PID, session ID, session_created and name; recreated same-name session not auto-shared; reattach explicitly; pane derived from authorized session's live active pane (validated `%N`) | Pane switching within a shared session is allowed (active pane); same tmux server/session identity assumed trusted |
 | Command/argument injection | Session names, paste text, keys, PID, config paths, `__exec` env file | All subprocesses argv-only (`exec.CommandContext`); fixed daemon tmux command set; targets validated `$N`/`%N`; names compared in Go never interpolated; buffer names daemon-generated; stdin for paste; key whitelist; PID parsed integer; `__exec` validates private parent dir/file owner/mode; no shell APIs; tests malicious session name/paste/PID/env helper | tmux binaries trusted; config paths trusted user files; `rc run` user command/args intentional; same-user env files are within trust boundary |
 | Terminal escape/control injection | Pasted text / terminal output | tmux default vis sanitization retained (no `-S`): ESC/C0 rendered visible; CR and NUL rejected; multiline requires target bracketed paste; no raw text through `send-keys`; paste never appends Enter; tests ESC/CR/NUL/control bytes and bracketed markers | Target app receiving bracketed paste content is trusted to handle it; local terminal user can still type control chars directly |
-| Stored/reflected XSS in UI | Terminal output, session/device names, API errors | JSON encoding; all untrusted DOM writes via `textContent`; no `innerHTML`/`eval`/`Function`/`document.write`; strict CSP `default-src 'self'`, `script-src 'self'`, no inline; `nosniff`; pair page/PWA static checks; tests untrusted `<script>`/img output | Browser/CSP engine trusted; no third-party scripts; no service worker cache |
+| Stored/reflected XSS in UI | Terminal output, session/device names, API errors | JSON encoding; all untrusted DOM writes via `textContent`/text nodes; ANSI SGR styling rendered only as validated `element.style` values on created spans (OSC/hyperlinks/clipboard ops dropped, malformed sequences ignored, segment-count fallback to plain text); no `innerHTML`/`eval`/`Function`/`document.write`; strict CSP `default-src 'self'`, `script-src 'self'`, no inline; `nosniff`; pair page/PWA static checks; tests untrusted `<script>`/img output and hostile ANSI fixtures | Browser/CSP engine trusted; no third-party scripts; no service worker cache |
 | Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); `authGate` write lock ensures revoke waits for in-flight input, then removes device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
 | Input replay / duplicate execution | Reconnect, retry, browser/network ambiguity | No persisted queues or automatic replay; UI never auto-retries; composer preserved; explicit feedback distinguishes rejected vs uncertain; optional `X-RC-Request-Id` bounded TTL deduper waits on concurrent duplicate and records only success; per-session input mutex; tests duplicate concurrent same-id executes once | If client loses response after execution and manually retries with a new id, text can duplicate; UI warns to check terminal; local input is not atomic with remote input |
 | Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon never attaches/resizes/kills/renames tmux sessions; only short-lived read/paste/key commands; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; no built-in tunnel supervisor; tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve tmux sessions; hard crash mid-paste can leave one `rc-*` tmux paste buffer or one `~/.rc/run/env-*` 0600 snapshot until cleanup (>1h opportunistic) |
@@ -55,43 +55,70 @@ updates exist.
 ## Authentication, authorization and credential lifecycle
 
 1. **Pairing**: local `rc pair` over 0600 Unix socket calls admin `/admin/pair`.
-   Daemon generates 32 random bytes (`crypto/rand`, base64url) into an in-memory
-   single-use enrollment record with 5-minute TTL; max 8 pending; expired purged;
-   `rc off` clears. The link `public_url + /pair#<code>` puts the code in the URL
-   fragment only; JS clears the fragment with `history.replaceState`.
-2. **Enrollment**: POST `/api/enroll` from the public pair page requires Origin,
-   CSRF header, JSON Content-Type, valid name (≤64 runes, no controls), unused
-   unexpired code; enrollment rate-limited globally (10/min); code consumed before
-   state changes; new device gets `dev-<random>` ID and 32-byte session token;
-   only SHA-256 token hash persists; cookie `rc_session` Value=raw token, Path=/,
-   HttpOnly, SameSite=Strict, Secure iff request TLS, Max-Age/Expires=device expiry
-   (default 10 days, configurable 1..3650 days). Invalid name does not consume code.
-3. **Requests**: `store.Authenticate` hashes cookie and rejects missing/malformed/
+   Daemon generates two independent 32-byte secrets (`crypto/rand`, base64url):
+   a **capability** stored (as hash) in an in-memory single-use enrollment
+   record, and an enrollment **secret** whose hash is stored alongside it;
+   5-minute TTL; max 8 pending; expired purged; `rc off` clears. The link is
+   `public_url + /pair/<capability>#<secret>`: the capability in the path is
+   server-verifiable so the enrollment page and its capability-scoped assets
+   are served only for a live enrollment, while the secret stays in the URL
+   fragment and is never sent to any server or proxy. The pair page scrubs
+   both values from the address bar and history entry with
+   `history.replaceState` immediately after reading them.
+2. **Enrollment**: POST `/enroll/<capability>` from the capability-gated pair
+   page requires Origin, CSRF header, JSON Content-Type, valid name (≤64
+   runes, no controls) and the fragment secret; enrollment rate-limited
+   globally (10/min). Redemption is atomic under the store lock (capability
+   lookup, expiry check, constant-time secret-hash comparison, delete before
+   device creation, restore only on persistence failure), so concurrent
+   attempts produce exactly one device. GET/HEAD on pair/enroll routes never
+   consume the enrollment (prefetch/link-preview safe), and a mismatched
+   secret or invalid name does not consume it either. Every failure before
+   successful redemption — invalid, expired, fabricated, consumed, mismatched
+   secret, malformed body — returns the identical generic `404 Not Found`.
+   New device gets `dev-<random>` ID and 32-byte session token; only SHA-256
+   token hash persists; cookie `rc_session` Value=raw token, Path=/,
+   HttpOnly, SameSite=Strict, Secure iff request TLS (or explicit
+   reverse-proxy mode), Max-Age/Expires=device expiry (default 10 days,
+   configurable 1..3650 days).
+3. **Authenticated-only surface**: the app shell (`/`), CSS, JS, manifest and
+   icons are served only with a valid persistent device cookie. Every other
+   unauthenticated request (root, old/pair paths without a live capability,
+   assets, unknown routes) returns the same generic `404 Not Found` with no
+   redirect and no identifying metadata; all responses carry
+   `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
+   `X-Robots-Tag: noindex, nofollow, noarchive`. This reduces service
+   discoverability only — it is not an authentication mechanism. Documented
+   infrastructure limitation: the path capability appears in request paths,
+   so same-machine proxy/tunnel access logs may contain a single-use,
+   5-minute capability; the fragment secret never appears in any log the
+   server or proxy can see.
+4. **Requests**: `store.Authenticate` hashes cookie and rejects missing/malformed/
    unknown/expired tokens (fail closed). Middleware records auth failures (30/min
    global) and returns 401/429. Mutations re-auth under `authGate.RLock` and again
    under session lock before tmux execution. Admin routes are not installed on TCP.
-4. **Revocation**: `rc revoke ID` (unique prefix/full) or `rc off` acquires
+5. **Revocation**: `rc revoke ID` (unique prefix/full) or `rc off` acquires
    `authGate.Lock` (waits for in-flight mutations), updates persisted state, closes
    matching stream channels (`revocationHub.revokeDevice/revokeAll`), returns.
    Active SSE handlers return immediately; token no longer authenticates. `rc off`
    also clears shares and pending enrollments; tmux sessions remain.
-5. **Expiry**: devices fail auth after `ExpiresAt`; active SSE sets a timer until
+6. **Expiry**: devices fail auth after `ExpiresAt`; active SSE sets a timer until
    expiry and closes; `rc devices` marks expired. Re-pair/revoke removes records.
-6. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes; loose
+7. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes; loose
    permissions cause startup/load error with chmod remediation. State JSON rejects
    malformed/duplicate/unknown fields and versions; `rc uninstall --purge` removes
    data only after safe-path checks.
-7. **Local administration**: Unix socket `~/.rc/rc.sock` mode 0600 in 0700 dir;
+8. **Local administration**: Unix socket `~/.rc/rc.sock` mode 0600 in 0700 dir;
    CLI refuses non-socket, non-0600 or wrong-owner sockets. Server `prepareSocket`
    refuses a live daemon and non-socket path, removes stale socket after failed
    dial; socket removed on shutdown only if owned. Admin handler has bounded body
    parsing, strict JSON and no terminal-content logging. Root/same-user access to
    files/socket is outside the boundary.
-8. **WebAuthn/passkeys/mTLS**: evaluated; not implemented in this candidate (no
+9. **WebAuthn/passkeys/mTLS**: evaluated; not implemented in this candidate (no
    partial stack, no custom biometric protocol). Passkeys are a documented future
    enhancement; mTLS rejected for Safari/iPhone certificate UX. The server never
    receives biometric data.
-9. **Device-bound WebCrypto proof of possession**: assessed and not adopted for
+10. **Device-bound WebCrypto proof of possession**: assessed and not adopted for
    v1. It would add a new enrollment/challenge protocol (key generation, storage,
    signing and migration) to defend against cookie exfiltration from an already
    unlocked, same-user browser profile — inside the existing trust boundary —
@@ -179,8 +206,10 @@ history. Machine-specific configuration and credentials live outside the repo.
 7. Untrusted output/names rendered only via JSON + `textContent`; CSP/no inline/no
    external assets; no service worker caching of terminal/auth data.
 8. No credentials in logs, state plaintext, query strings, browser storage or
-   localStorage; enrollment code only in fragment/`rc pair` stdout; state hashes
-   tokens; raw device tokens only in HttpOnly cookie; debug logs redact secrets.
+   localStorage; enrollment secret only in fragment/`rc pair` stdout and the
+   single-use path capability only in the printed link (and potentially
+   same-machine proxy/tunnel path logs); state hashes tokens and enrollment
+   values; raw device tokens only in HttpOnly cookie; debug logs redact secrets.
 9. Revocation/expiry closes active streams (prioritized checks/re-auth before
    consuming/writing events) and blocks further input; store mutations are
    transactional and roll back on persistence failure (error means no change);
@@ -202,6 +231,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 | Area / threat | Tests |
 | --- | --- |
 | Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional`, `TestConsumeEnrollmentRollbackOnPersistenceFailure`, `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
+| Authenticated-only surface, capability gating, disclosure indistinguishability, concurrent consumption | `TestUnauthenticatedDisclosureMatrix`, `TestEnrollmentConcurrentConsumption`, `TestStaticAssetsAndHeaders`, `TestReverseProxyMode`, `TestCaptureIncludesANSIStyling`, `TestUntrustedTerminalOutput` |
 | CSRF/Origin/Host/CORS/API validation | `TestHostOriginCSRFAndValidation`, `TestStaticAssetsAndHeaders`, `TestHostOriginHelpers` |
 | Session auth/isolation/identity pin/rename/reuse | `TestSessionsIsolationRenameAndReuse`, `TestStoreShareIdentityPin`, `TestMaliciousSessionNameIsData` |
 | CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, `TestDaemonStartReleasesLockOnUnixListenFailure`, `TestWaitForDaemonGoneStaleSocket` |

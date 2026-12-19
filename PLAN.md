@@ -67,9 +67,12 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 
 ### Authentication and devices (P1)
 
-- `rc pair` (only via 0600 Unix admin socket) creates an in-memory 256-bit
-  single-use enrollment code with 5-minute TTL (max 8 pending). Link puts code in
-  the URL fragment (`/pair#code`), never query or logs; pair page clears fragment.
+- `rc pair` (only via 0600 Unix admin socket) creates an in-memory enrollment
+  with 5-minute TTL (max 8 pending): a 256-bit path capability gating the
+  enrollment page (`/pair/<capability>`, GET/HEAD never consume) plus a
+  256-bit fragment secret (`#<secret>`, never query or server/proxy logs);
+  pair page scrubs both from history. Unauthenticated UI/assets return an
+  identical generic 404; the app is served only to authenticated devices.
 - Device enrollment creates an independent `dev-*` identity and 256-bit opaque
   session token; only SHA-256(token) is stored in `state.json` (0600, dir 0700).
   Cookie: `HttpOnly`, `SameSite=Strict`, `Secure` over TLS, Max-Age to expiry;

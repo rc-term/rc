@@ -5,6 +5,22 @@
 - Release candidate implementation is locally validated; external reviews and
   remediation are in progress. Not approved for public deployment until reviews
   and manual Mac + Cloudflare + iPhone acceptance complete.
+- **V1 security hardening + final mobile refinements (post-freeze, pending
+  real-device re-check):** unauthenticated requests to the root, pairing
+  routes, app assets and manifest now return one identical generic `404`;
+  the UI is served only to authenticated devices; enrollment is gated by a
+  single-use path capability (`/pair/<capability>#<secret>`, GET/HEAD never
+  consume, atomic redeem, indistinguishable failures) with the
+  `X-Robots-Tag: noindex, nofollow, noarchive` header added. Terminal ANSI
+  SGR styling (standard/bright/256/truecolor, bold/dim/italic/underline/
+  inverse) is rendered safely from `capture-pane -e` via text nodes and
+  validated styles only, with plain-text fallback and plain-text copy. Home
+  header clipping on iPhone SE/Brave addressed (single safe-area source,
+  standalone minimum top inset, non-shrinking header). Validated by Go tests
+  (disclosure matrix, concurrent consumption, ANSI capture) and Chrome/CDP
+  (pairing flow, header geometry at 320/375/390/430px portrait+landscape,
+  colored/hostile ANSI fixtures, ~79–83% terminal utilization unchanged);
+  Brave standalone status-bar behavior still needs the real-device check.
 - **P0 mobile UX pass (post-freeze, pending V1 tag):** radical compact UI —
   single compact header (back/session name/status/`⋯` menu), terminal
   edge-to-edge, single-line composer with Send/Enter/Keys on one row,
