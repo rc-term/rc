@@ -188,7 +188,13 @@ enrollment links expire in 5 minutes, and devices are managed with
    reopen that permanent `public_url` bookmark/Home Screen app — the
    paired-device cookie (not the one-time link) authenticates you until it
    expires or is revoked, independent of daemon/tunnel restarts and network
-   changes.
+   changes. Notes: the one-time pair link itself can never be bookmarked or
+   reused (single-use, 5 minutes, scrubbed from the address bar) — always
+   save/bookmark the permanent address you land on after pairing. Brave on
+   iOS offers only a bookmark (no install / Add to Home Screen); that
+   bookmark of the permanent address works the same, or pair once in Safari
+   if you want the Home Screen icon (each browser keeps its own pairing
+   cookie, and multiple devices are supported).
 
 Multiple independent devices are supported. `rc devices` shows paired devices,
 last-seen time and expiry; `rc revoke <id-or-prefix>` removes one device and
