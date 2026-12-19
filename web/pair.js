@@ -1,80 +1,194 @@
-(() => {
-  'use strict';
+'use strict';
 
-  const form = document.getElementById('pairForm');
-  const nameInput = document.getElementById('deviceName');
-  const button = document.getElementById('enroll');
-  const statusEl = document.getElementById('pairStatus');
-  const errorEl = document.getElementById('pairError');
+const form = document.getElementById('pairForm');
+const statusEl = document.getElementById('pairStatus');
+const errorEl = document.getElementById('pairError');
+const macFpEl = document.getElementById('macFp');
+// The single-use capability lives in the path (/pair/<capability>); read it
+// before the fragment scrub below rewrites the address bar to plain /pair.
+const capMatch = window.location.pathname.match(/^\/pair\/([^/]+)/);
+const cap = capMatch ? capMatch[1] : '';
 
-  let code = '';
+const KEY_DB = 'rc-device-key';
+const KEY_STORE = 'keys';
+const KEY_ID = 'device';
+
+function setStatus(msg, kind) {
+  statusEl.textContent = msg;
+  statusEl.className = 'feedback' + (kind ? ' ' + kind : '');
+}
+function setErrorText(msg) { errorEl.textContent = msg; }
+
+function b64uEncode(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+function b64uDecode(s) {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// The enrollment fragment carries "<secret>.<macPubkeyB64u>": the secret
+// authenticates this one-time enrollment; the Mac public key (public by
+// design) pins which Mac the phone is pairing with.
+function parseFragment() {
+  const raw = (window.location.hash || '').replace(/^#/, '');
+  window.history.replaceState(window.history.state, document.title, '/pair');
+  const dot = raw.indexOf('.');
+  return {
+    secret: dot >= 0 ? raw.slice(0, dot) : raw,
+    macPub: dot >= 0 ? raw.slice(dot + 1) : '',
+  };
+}
+
+function openKeyDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(KEY_DB, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(KEY_STORE); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+function idbGet(db, id) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(KEY_STORE, 'readonly');
+    const req = tx.objectStore(KEY_STORE).get(id);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+function idbPut(db, id, value) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(KEY_STORE, 'readwrite');
+    tx.objectStore(KEY_STORE).put(value, id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+// Loads the stored device key pair, or generates and persistently stores a
+// new non-extractable ECDSA P-256 pair. Returns {pair, pubkeyB64u} or null
+// when WebCrypto/IndexedDB is unavailable (legacy cookie-only enrollment).
+async function getOrCreateDeviceKey() {
+  if (!window.crypto || !crypto.subtle || !window.indexedDB) return null;
+  const db = await openKeyDB();
+  const existing = await idbGet(db, KEY_ID);
+  if (existing && existing.privateKey && existing.publicKey) {
+    const spki = await crypto.subtle.exportKey('spki', existing.publicKey);
+    return { record: existing, pubkeyB64u: b64uEncode(spki), db };
+  }
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const record = { privateKey: pair.privateKey, publicKey: pair.publicKey, deviceID: '' };
+  await idbPut(db, KEY_ID, record);
+  const spki = await crypto.subtle.exportKey('spki', pair.publicKey);
+  return { record, pubkeyB64u: b64uEncode(spki), db };
+}
+
+async function showMacFingerprint(macPubB64u) {
+  if (!macPubB64u) return;
   try {
-    const raw = window.location.hash ? window.location.hash.slice(1) : '';
-    code = raw.startsWith('code=') ? decodeURIComponent(raw.slice(5)) : decodeURIComponent(raw);
+    const raw = b64uDecode(macPubB64u);
+    const digest = await crypto.subtle.digest('SHA-256', raw);
+    const hexs = Array.from(new Uint8Array(digest).slice(0, 8))
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
+    const grouped = hexs.match(/.{4}/g).join('-');
+    macFpEl.textContent = 'Mac identity fingerprint: ' + grouped +
+      ' (must match your Mac terminal)';
   } catch (_) {
-    code = '';
+    macFpEl.textContent = 'Mac identity fingerprint unavailable on this browser.';
   }
-  // The single-use capability lives in the path (/pair/<capability>). Keep
-  // it only in memory, then scrub both the fragment secret and the
-  // capability out of the address bar and history entry right away.
-  let capability = '';
-  try {
-    capability = decodeURIComponent((window.location.pathname.split('/')[2]) || '');
-  } catch (_) {
-    capability = '';
-  }
-  if (window.history && window.history.replaceState) {
-    window.history.replaceState(null, '', '/pair');
-  }
-  if (!capability) {
-    errorEl.textContent = 'Enrollment link invalid. Run rc pair on your Mac and open the new one-time link.';
-    button.disabled = true;
+}
+
+(async () => {
+  const { secret, macPub } = parseFragment();
+  if (!secret) {
+    setErrorText('Missing enrollment code. Open the one-time link printed by rc pair on the Mac.');
+    document.getElementById('enroll').disabled = true;
     return;
   }
-  if (!nameInput.value || nameInput.value === 'Device') {
-    if (/iPhone/i.test(navigator.userAgent)) nameInput.value = 'iPhone';
-    else if (/iPad/i.test(navigator.userAgent)) nameInput.value = 'iPad';
+  showMacFingerprint(macPub);
+  // Capability probe: exercise WebCrypto + IndexedDB key storage up front so
+  // an unsupported browser fails with a clear message, not mid-enroll.
+  let deviceKey = null;
+  try {
+    deviceKey = await getOrCreateDeviceKey();
+    setStatus(deviceKey
+      ? 'Device key supported: a signing key was created for proof of possession.'
+      : 'Device key unsupported on this browser; enrolling cookie-only (server may require proof of possession).',
+      deviceKey ? 'ok' : 'warn');
+  } catch (err) {
+    setStatus('Device key could not be stored on this browser (' + (err && err.name ? err.name : 'error') +
+      '); enrolling cookie-only (server may require proof of possession).', 'warn');
   }
-  if (!code) {
-    errorEl.textContent = 'Enrollment code missing. Run rc pair on your Mac and open the new one-time link.';
-    button.disabled = true;
-    return;
-  }
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const name = nameInput.value.trim();
-    if (!name) {
-      errorEl.textContent = 'Enter a device name.';
-      return;
-    }
-    button.disabled = true;
-    errorEl.textContent = '';
-    statusEl.textContent = 'Enrolling…';
+    const btn = document.getElementById('enroll');
+    const nameEl = document.getElementById('deviceName');
+    const name = (nameEl.value || 'Device').trim() || 'Device';
+    btn.disabled = true;
+    setErrorText('');
+    setStatus('Enrolling\u2026');
     try {
-      const res = await fetch('/enroll/' + encodeURIComponent(capability), {
+      const payload = { code: secret, name };
+      if (deviceKey) payload.pubkey = deviceKey.pubkeyB64u;
+      const res = await fetch('/enroll/' + encodeURIComponent(cap), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-RC-CSRF': '1' },
-        body: JSON.stringify({ code, name })
+        body: JSON.stringify(payload),
       });
-      let data = null;
-      try { data = await res.json(); } catch (_) { /* ignore */ }
       if (!res.ok) {
-        // The server answers every invalid enrollment identically; say the
-        // same to the user whatever the precise cause was.
-        errorEl.textContent = res.status === 404
-          ? 'This enrollment link is invalid or expired. Run rc pair on your Mac and open the new one-time link.'
-          : ((data && data.error) ? data.error : ('Enrollment failed (HTTP ' + res.status + ')'));
-        statusEl.textContent = '';
-        button.disabled = false;
+        setErrorText('Enrollment failed. The link may have expired or already been used; run rc pair on the Mac for a fresh one.');
+        btn.disabled = false;
         return;
       }
-      code = '';
-      statusEl.textContent = 'Paired. Opening rc…';
+      const body = await res.json().catch(() => ({}));
+      const verdict = await checkEnrollSignature(macPub, res, body);
+      if (verdict === 'bad') {
+        setErrorText('Mac identity signature mismatch (the server did not prove it is the Mac from the QR code). Not continuing \u2014 run rc pair on the Mac again.');
+        btn.disabled = false;
+        return;
+      }
+      if (verdict === 'unsupported' && macPub) {
+        setStatus('Enrolled. (This browser cannot verify the Mac signature; TLS still protects the connection.)', 'warn');
+      }
+      try {
+        const did = res.headers.get('X-RC-Device-Id');
+        if (deviceKey && did) {
+          deviceKey.record.deviceID = did;
+          await idbPut(deviceKey.db, KEY_ID, deviceKey.record);
+        }
+      } catch (_) { /* key record update is best-effort; signing needs the ID */ }
       window.location.replace('/');
-    } catch (_) {
-      errorEl.textContent = 'Could not reach rc. Check your connection and try again with a new pair link if needed.';
-      statusEl.textContent = '';
-      button.disabled = false;
+    } catch (err) {
+      setErrorText('Enrollment request failed. Check the connection and try again, or run rc pair on the Mac for a fresh link.');
+      btn.disabled = false;
     }
   });
 })();
+
+// Verifies X-RC-Enroll-Sig against the QR-pinned Mac Ed25519 public key.
+// The server returns expiresAtUnix in the enroll JSON body for this check.
+async function checkEnrollSignature(macPubB64u, res, body) {
+  const sigB64u = res.headers.get('X-RC-Enroll-Sig');
+  const deviceID = res.headers.get('X-RC-Device-Id');
+  if (!macPubB64u || !sigB64u || !deviceID || !body || typeof body.expiresAtUnix !== 'number') {
+    return sigB64u ? 'bad' : 'unsupported';
+  }
+  try {
+    const pub = await crypto.subtle.importKey('raw', b64uDecode(macPubB64u),
+      { name: 'Ed25519' }, false, ['verify']);
+    const canonical = 'rc-enroll-v1\n' + deviceID + '\n' + (body.pubkey || '') + '\n' + body.expiresAtUnix;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+    const ok = await crypto.subtle.verify('Ed25519', pub, b64uDecode(sigB64u), digest);
+    return ok ? 'ok' : 'bad';
+  } catch (_) {
+    return 'unsupported';
+  }
+}

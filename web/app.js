@@ -31,7 +31,9 @@
 
   let sessions = [];
   let currentId = null;
-  let source = null;
+  let streamAbort = null;
+  let popKey = null;
+  let popDeviceID = '';
   let retryTimer = null;
   let retryDelay = 1000;
   let snapshotText = '';
@@ -194,7 +196,83 @@
     return 'req-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
   }
 
+  // --- Device proof of possession -------------------------------------------
+  // The paired device key (non-extractable ECDSA P-256 in IndexedDB, created
+  // by the pair page) signs every API request over a server-issued
+  // single-use challenge. A stolen cookie alone then cannot read or write.
+  function b64uEncode(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function authFailureNotice(popRequired) {
+    // Also used when this browser holds a device key but the server rejects
+    // the signed request outright (e.g. device revoked): guidance should
+    // name the device key either way.
+    if (popRequired || popKey) {
+      return 'This browser lost its device key or it no longer matches the server (site storage cleared?). Re-pair this device from your Mac with rc pair.';
+    }
+    return 'Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.';
+  }
+
+  async function loadDeviceKey() {
+    try {
+      if (!window.crypto || !crypto.subtle || !window.indexedDB) return null;
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('rc-device-key', 1);
+        req.onupgradeneeded = () => { req.result.createObjectStore('keys'); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const stored = await new Promise((resolve, reject) => {
+        const req = db.transaction('keys', 'readonly').objectStore('keys').get('device');
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+      return stored && stored.privateKey ? stored : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const popReady = loadDeviceKey().then((record) => {
+    if (record) {
+      popKey = record.privateKey;
+      popDeviceID = record.deviceID || '';
+    }
+  });
+
+  async function signPop(path, method, bodyStr) {
+    await popReady;
+    if (!popKey || !popDeviceID) return null;
+    const deviceID = popDeviceID;
+    const chalRes = await fetch('/api/challenge');
+    if (!chalRes.ok) throw new Error('challenge failed');
+    const chal = await chalRes.json();
+    const enc = new TextEncoder();
+    const bodyHashBuf = await crypto.subtle.digest('SHA-256', enc.encode(bodyStr || ''));
+    const bodyHash = Array.from(new Uint8Array(bodyHashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    const canonical = 'rc-pop-v1\n' + method + '\n' + path + '\n' + bodyHash + '\n' + deviceID + '\n' + chal.nonce + '\n' + chal.boot;
+    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, popKey, enc.encode(canonical));
+    return {
+      'X-RC-Pop-Nonce': chal.nonce,
+      'X-RC-Pop-Boot': chal.boot,
+      'X-RC-Pop-Sig': b64uEncode(sig),
+    };
+  }
+
   async function api(path, options) {
+    options = options || {};
+    try {
+      const popHeaders = await signPop(path, (options.method || 'GET').toUpperCase(), options.body || '');
+      if (popHeaders) {
+        options = Object.assign({}, options, {
+          headers: Object.assign({}, options.headers || {}, popHeaders),
+        });
+      }
+    } catch (_) { /* unsigned attempt; the server decides */ }
     const res = await fetch(path, options);
     let data = null;
     if (res.status !== 204) {
@@ -203,7 +281,7 @@
     if (res.status === 401) {
       teardown();
       clearSelectState();
-      setNotice('Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.');
+      setNotice(authFailureNotice(res.headers.get('X-RC-PoP-Required') === '1'));
       throw new Error('Authentication required');
     }
     if (!res.ok) {
@@ -216,9 +294,9 @@
   }
 
   function teardown() {
-    if (source) {
-      source.close();
-      source = null;
+    if (streamAbort) {
+      streamAbort.abort();
+      streamAbort = null;
     }
     if (retryTimer) {
       clearTimeout(retryTimer);
@@ -737,36 +815,81 @@
     setStatus('connecting…', 'warn');
 
     const url = '/api/sessions/' + encodeURIComponent(id) + '/events';
-    const es = new EventSource(url);
-    source = es;
-    es.onopen = () => {
-      if (source !== es) return;
-      retryDelay = 1000;
-      setStatus('connected', 'ok');
-    };
-    es.addEventListener('snapshot', (event) => {
-      if (source !== es) return;
-      try {
-        applySnapshot(JSON.parse(event.data));
-      } catch (_) {
-        setError('Invalid snapshot from server');
+    const signedPath = '/api/sessions/' + id + '/events';
+    const ac = new AbortController();
+    streamAbort = ac;
+    const streamDead = () => streamAbort !== ac;
+    const onStreamGone = (unavailable) => {
+      if (streamDead()) return;
+      teardown();
+      setStale(true);
+      if (unavailable) {
+        setStatus('unavailable', 'err');
+        setError('Session unavailable');
+      } else {
+        setStatus('reconnecting…', 'warn');
       }
-    });
-    es.addEventListener('unavailable', () => {
-      if (source !== es) return;
-      teardown();
-      setStale(true);
-      setStatus('unavailable', 'err');
-      setError('Session unavailable');
-      scheduleRetry();
-    });
-    es.onerror = () => {
-      if (source !== es) return;
-      teardown();
-      setStale(true);
-      setStatus('reconnecting…', 'warn');
       scheduleRetry();
     };
+    const dispatchBlock = (block) => {
+      let event = 'message';
+      let data = '';
+      const lines = block.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('event:') === 0) event = lines[i].slice(6).trim();
+        else if (lines[i].indexOf('data:') === 0) data += (data ? '\n' : '') + lines[i].slice(5).replace(/^ /, '');
+      }
+      if (event === 'snapshot') {
+        try {
+          applySnapshot(JSON.parse(data));
+        } catch (_) {
+          setError('Invalid snapshot from server');
+        }
+      } else if (event === 'unavailable') {
+        onStreamGone(true);
+      }
+    };
+    // Authenticated fetch streaming replaces EventSource (which cannot send
+    // proof-of-possession headers): same SSE wire format, signed open.
+    (async () => {
+      try {
+        let headers = {};
+        try {
+          const popHeaders = await signPop(signedPath, 'GET', '');
+          if (popHeaders) headers = popHeaders;
+        } catch (_) { /* unsigned attempt; the server decides */ }
+        const res = await fetch(url, { headers, signal: ac.signal });
+        if (streamDead()) return;
+        if (res.status === 401) {
+          teardown();
+          clearSelectState();
+          setNotice(authFailureNotice(res.headers.get('X-RC-PoP-Required') === '1'));
+          return;
+        }
+        if (!res.ok || !res.body) throw new Error('bad stream');
+        retryDelay = 1000;
+        setStatus('connected', 'ok');
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buf += dec.decode(chunk.value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) >= 0) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            dispatchBlock(block);
+            if (streamDead()) return;
+          }
+        }
+        onStreamGone(false);
+      } catch (_) {
+        if (streamDead()) return;
+        onStreamGone(false);
+      }
+    })();
   }
 
   function activityLabel(s) {
@@ -897,7 +1020,7 @@
       closeSession('Session is no longer shared.');
       return;
     }
-    if (forceReconnect || !source) {
+    if (forceReconnect || !streamAbort) {
       connect(currentId);
     }
   }
@@ -1183,16 +1306,22 @@
 
   async function postInput(path, payload, successMsg) {
     const requestId = newRequestId();
+    const bodyStr = JSON.stringify(payload);
     let res;
     try {
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-RC-CSRF': '1',
+        'X-RC-Request-Id': requestId
+      };
+      try {
+        const popHeaders = await signPop(path, 'POST', bodyStr);
+        if (popHeaders) Object.assign(headers, popHeaders);
+      } catch (_) { /* unsigned attempt; the server decides */ }
       res = await fetch(path, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-RC-CSRF': '1',
-          'X-RC-Request-Id': requestId
-        },
-        body: JSON.stringify(payload)
+        headers,
+        body: bodyStr
       });
     } catch (_) {
       setError('Delivery uncertain — connection lost. Check the terminal before retrying; input was not auto-retried.');
@@ -1204,7 +1333,7 @@
     if (res.status === 401) {
       teardown();
       clearSelectState();
-      setNotice('Session expired or revoked. Re-pair this device from your Mac with rc pair, then reopen this page.');
+      setNotice(authFailureNotice(res.headers.get('X-RC-PoP-Required') === '1'));
       return { ok: false, uncertain: false };
     }
     if (!res.ok) {

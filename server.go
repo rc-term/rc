@@ -416,12 +416,14 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// cookie-only fallback exists once a device key is bound.
 	if strings.HasPrefix(path, "/api/") && path != "/api/challenge" {
 		if s.cfg.RequirePoP && device.PublicKey == "" {
+			w.Header().Set("X-RC-PoP-Required", "1")
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
 		if s.popRequired(device) {
 			bodyHash, herr := popBodyHash(r)
 			if herr != nil || !s.verifyPoP(r, device, bodyHash) {
+				w.Header().Set("X-RC-PoP-Required", "1")
 				writeError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
@@ -668,6 +670,7 @@ func (s *WebServer) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.cfg.RequirePoP && ai.device.PublicKey == "" {
+		w.Header().Set("X-RC-PoP-Required", "1")
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
@@ -757,7 +760,12 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 		w.Header().Set("X-RC-Enroll-Sig", base64.RawURLEncoding.EncodeToString(sig))
 	}
 	s.logger.Printf("device paired: %s", device.ID)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"expiresAtUnix":  device.ExpiresAt.Unix(),
+		"pubkey":         device.PublicKey,
+		"deviceId":       device.ID,
+	})
 }
 
 func (s *WebServer) authorizeMeta(ctx context.Context, id string) (SessionMeta, error) {

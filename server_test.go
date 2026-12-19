@@ -110,7 +110,7 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 
 	_, _, js := f.get("/app.js", nil)
 	jsStr := string(js)
-	for _, want := range []string{"textContent", "EventSource", "Delivery uncertain", "selectionchange", "pendingSnapshot", "Follow: on", "auto-retried", "requestId", "parseANSIRuns", "renderTerminal", "createElement", "replaceChildren"} {
+	for _, want := range []string{"textContent", "getReader", "signPop", "Delivery uncertain", "selectionchange", "pendingSnapshot", "Follow: on", "auto-retried", "requestId", "parseANSIRuns", "renderTerminal", "createElement", "replaceChildren"} {
 		if !strings.Contains(jsStr, want) {
 			t.Errorf("app.js missing UX/security behavior %q", want)
 		}
