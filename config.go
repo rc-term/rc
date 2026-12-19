@@ -129,6 +129,26 @@ func ensurePrivateDir(path string) error {
 	return nil
 }
 
+// errSyncUncertain means the atomic rename already replaced the file (the
+// new content is visible and in-memory state must match it) but syncing the
+// parent directory afterwards failed, so the rename may not survive a power
+// loss. Callers that roll back in-memory state on persistence errors must
+// special-case this error and commit instead of rolling back: restoring the
+// prior snapshot would resurrect consumed enrollments or revoked devices in
+// memory while disk already holds the new state.
+var errSyncUncertain = errors.New("file replaced but directory sync failed; change is visible but may not survive a crash")
+
+// syncDirHook syncs a directory so a rename inside it is crash-durable.
+// Overridable in tests for fault injection.
+var syncDirHook = func(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -152,7 +172,17 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	// The rename is visible from here on; only its crash durability depends
+	// on syncing the parent directory. A failure is reported as
+	// errSyncUncertain (never as a plain failure) so transactional callers
+	// commit rather than roll back to a state disk no longer holds.
+	if err := syncDirHook(dir); err != nil {
+		return fmt.Errorf("%w: sync directory %s: %v", errSyncUncertain, dir, err)
+	}
+	return nil
 }
 
 func loadOrCreateConfig(path string) (Config, error) {

@@ -113,7 +113,14 @@ updates exist.
    also clears shares and pending enrollments; tmux sessions remain.
 6. **Expiry**: devices fail auth after `ExpiresAt`; active SSE sets a timer until
    expiry and closes; `rc devices` marks expired. Re-pair/revoke removes records.
-7. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes; loose
+7. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes
+   (temp file synced, renamed, parent directory synced). If the directory
+   sync fails after a successful rename the new content is already visible,
+   so store mutations commit that visible state instead of rolling back to a
+   snapshot disk no longer holds — a consumed enrollment or revocation is
+   never resurrected in memory; only crash durability of that one rename is
+   uncertain (`errSyncUncertain`, fault-injection tested). Pre-rename
+   failures still roll back transactionally. Loose
    permissions cause startup/load error with chmod remediation. State JSON rejects
    malformed/duplicate/unknown fields and versions; `rc uninstall --purge` removes
    data only after safe-path checks.

@@ -205,6 +205,16 @@ func (s *Store) saveLocked() error {
 	}
 	b = append(b, '\n')
 	if err := writeFileAtomic(s.path, b, 0o600); err != nil {
+		if errors.Is(err, errSyncUncertain) {
+			// The rename already replaced state on disk, so the new
+			// in-memory state is the truthful one: commit it (mark
+			// clean) instead of letting callers roll back to a
+			// snapshot disk no longer holds. Only crash durability
+			// of that rename is uncertain.
+			s.dirty = false
+			s.lastPersist = s.now()
+			return nil
+		}
 		return fmt.Errorf("persist state: %w", err)
 	}
 	s.dirty = false

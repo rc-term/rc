@@ -324,6 +324,87 @@ func TestPrivateDirAndAtomicFile(t *testing.T) {
 	}
 }
 
+// TestWriteFileAtomicDirSyncFailure pins the post-rename contract: when the
+// parent-directory sync fails after a successful rename, the new content is
+// already on disk and the error is errSyncUncertain (so transactional
+// callers commit instead of rolling back to state disk no longer holds).
+func TestWriteFileAtomicDirSyncFailure(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, "file")
+	if err := writeFileAtomic(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orig := syncDirHook
+	syncDirHook = func(string) error { return errors.New("injected dir sync failure") }
+	defer func() { syncDirHook = orig }()
+
+	err := writeFileAtomic(path, []byte("new"), 0o600)
+	if !errors.Is(err, errSyncUncertain) {
+		t.Fatalf("writeFileAtomic err = %v; want errSyncUncertain", err)
+	}
+	b, rerr := os.ReadFile(path)
+	if rerr != nil || string(b) != "new" {
+		t.Fatalf("post-rename content = %q err=%v; rename must already be visible", b, rerr)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode after dir-sync failure = %o", fi.Mode().Perm())
+	}
+}
+
+// TestStoreDirSyncFailureCommitsVisibleState exercises the production store
+// paths with an injected directory-sync failure: enrollment consumption and
+// revocation must commit (disk and memory agree on the visible state) and
+// must never restore a consumed enrollment or a revoked device, while a
+// fresh reload from disk observes exactly the committed state.
+func TestStoreDirSyncFailureCommitsVisibleState(t *testing.T) {
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "state.json")
+	s, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := syncDirHook
+	syncDirHook = func(string) error { return errors.New("injected dir sync failure") }
+	defer func() { syncDirHook = orig }()
+
+	capability, code, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
+	if err != nil {
+		t.Fatalf("ConsumeEnrollment with dir-sync failure: %v", err)
+	}
+	if got, err := s.Authenticate(raw); err != nil || got.ID != dev.ID {
+		t.Fatalf("committed device does not authenticate in memory: %+v err=%v", got, err)
+	}
+	// The consumed enrollment must not have been restored: replay fails.
+	if _, _, err := s.ConsumeEnrollment(capability, code, "Again"); err == nil {
+		t.Fatal("enrollment replay succeeded after dir-sync-failure commit")
+	}
+	if s.ValidEnrollment(capability) {
+		t.Fatal("consumed enrollment visible again after dir-sync-failure commit")
+	}
+	// Revocation must commit too: no in-memory resurrection afterwards.
+	if _, err := s.Revoke(dev.ID); err != nil {
+		t.Fatalf("Revoke with dir-sync failure: %v", err)
+	}
+	if _, err := s.Authenticate(raw); err == nil {
+		t.Fatal("revoked device still authenticates after dir-sync-failure commit")
+	}
+
+	// A reload from disk observes the same visible state (device revoked,
+	// nothing resurrected).
+	syncDirHook = orig
+	s2, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.ListDevices(); len(got) != 0 {
+		t.Fatalf("reloaded devices = %+v; want none", got)
+	}
+}
+
 func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	dir := shortTempDir(t)
 	path := filepath.Join(dir, "state.json")
