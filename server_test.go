@@ -368,6 +368,31 @@ func TestEnrollmentRateLimit(t *testing.T) {
 	}
 }
 
+// Fabricated capabilities go through ValidEnrollment before the enroll rate
+// limiter, so unauthenticated probing must not exhaust the bucket that a
+// legitimate pairing depends on.
+func TestBogusEnrollmentsDoNotConsumeRateBucket(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	for i := 0; i < enrollRateLimit+5; i++ {
+		status, _, body := f.post("/enroll/bogus-capability-"+strings.Repeat("x", 20), `{"code":"bogus","name":"x"}`,
+			map[string]string{"NoCookie": "1", "Origin": f.baseURL, "X-RC-CSRF": "1"})
+		if status != 404 || string(body) != "Not Found\n" {
+			t.Fatalf("bogus enroll %d status=%d body=%q; want generic 404", i, status, body)
+		}
+	}
+	capability, code, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := mustJSON(t, map[string]string{"code": code, "name": "Phone"})
+	status, _, _ := f.post("/enroll/"+capability, body,
+		map[string]string{"NoCookie": "1", "Origin": f.baseURL, "X-RC-CSRF": "1"})
+	if status != http.StatusOK {
+		t.Fatalf("valid enroll after bogus flood = %d; want 200 (bogus probes must not consume the bucket)", status)
+	}
+}
+
 func TestHostOriginCSRFAndValidation(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	sid := e.startSession(t, "shared", 80, 12, "/bin/cat")
@@ -787,6 +812,10 @@ func TestSSEUpdatesDedupeAndUnavailable(t *testing.T) {
 
 	st := openSSEHeaders(t, f.baseURL+f.sessionURLPath(sid, "events"), map[string]string{"Cookie": cookieHeader(f.token)})
 	defer st.close()
+	// Live terminal output on SSE must never be stored by an intermediary.
+	if cc := st.header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("SSE Cache-Control = %q; want no-store", cc)
+	}
 	ev := waitSSE(t, st, "snapshot", 2*time.Second)
 	snap := decodeSnapshot(t, []byte(ev.Data))
 	if !strings.Contains(snap.Text, "INITIAL") || snap.BracketedPaste {
@@ -1091,6 +1120,10 @@ func TestLogsContainNoSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logBuf bytes.Buffer
+	var debugBuf bytes.Buffer
+	// Exercise the RC_DEBUG tmux debug path too: redacted argv must carry no
+	// paste text, env values or secrets (paste travels via stdin).
+	e.tm.DebugLog = func(s string) { debugBuf.WriteString(s + "\n") }
 	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: e.tm, Store: st, Logger: log.New(&logBuf, "", 0)})
 	if err != nil {
 		t.Fatal(err)
@@ -1128,7 +1161,19 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("paste status=%d", resp.StatusCode)
 	}
-	logs := logBuf.String()
+	// Snapshot the pane (cat echoes the pasted canary into it) so terminal
+	// output handling/logging is exercised with secret-bearing content.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/sessions/"+url.PathEscape(sid)+"/snapshot", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("snapshot status=%d", resp.StatusCode)
+	}
+	logs := logBuf.String() + debugBuf.String()
 	for _, secret := range []string{code, capability, token, "SUPER-SECRET-PROMPT"} {
 		if secret != "" && strings.Contains(logs, secret) {
 			t.Fatalf("log leaked secret data: %q", logs)
@@ -1313,6 +1358,9 @@ func TestReverseProxyMode(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(cookie, "; Secure") || !strings.Contains(cookie, "; HttpOnly") {
 		t.Fatalf("public enroll = %d cookie %q, want 200 with Secure+HttpOnly", status, cookie)
 	}
+	if hdr.Get("Strict-Transport-Security") == "" {
+		t.Fatal("public-host proxy response missing Strict-Transport-Security")
+	}
 	// A spoofed forwarded-proto header must not legitimize an http Origin.
 	if status, _ := enroll(map[string]string{
 		"Host": "rc.example.com", "Origin": "http://rc.example.com",
@@ -1324,6 +1372,9 @@ func TestReverseProxyMode(t *testing.T) {
 	status, hdr = enroll(map[string]string{"Host": loopbackHost, "Origin": f.baseURL, "NoCookie": "1"})
 	if status != http.StatusOK || strings.Contains(hdr.Get("Set-Cookie"), "; Secure") {
 		t.Fatalf("loopback enroll = %d cookie %q, want 200 without Secure", status, hdr.Get("Set-Cookie"))
+	}
+	if hdr.Get("Strict-Transport-Security") != "" {
+		t.Fatal("loopback response must not carry Strict-Transport-Security")
 	}
 
 	// Without reverse_proxy, the plain listener still rejects public hosts.

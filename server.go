@@ -752,6 +752,14 @@ func (s *WebServer) pruneActivity(alive map[string]bool) {
 func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
 	defer cancel()
+	// Re-authenticate under the gate (as paste/keys/SSE do) so a device
+	// revoked mid-request does not receive this list response.
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	if _, ok := s.reauthUnderGate(r); !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	raw, err := s.tmux.ListSessions(ctx)
 	if err != nil {
 		s.logger.Printf("list sessions failed: %v", err)
@@ -818,6 +826,14 @@ func (s *WebServer) writeSessionError(w http.ResponseWriter, err error) {
 func (s *WebServer) handleSnapshot(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
 	defer cancel()
+	// Re-authenticate under the gate (as paste/keys/SSE do) so a device
+	// revoked mid-request does not receive this snapshot.
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	if _, ok := s.reauthUnderGate(r); !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	snap, err := s.captureShared(ctx, id)
 	if err != nil {
 		s.writeSessionError(w, err)
@@ -1034,7 +1050,9 @@ func (s *WebServer) handleEvents(w http.ResponseWriter, r *http.Request, id stri
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	// Never let an intermediary store live terminal output: keep the global
+	// no-store posture instead of downgrading to revalidatable no-cache.
+	w.Header().Set("Cache-Control", "no-store, no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)

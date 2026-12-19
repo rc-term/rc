@@ -367,6 +367,7 @@ type sseStream struct {
 	events chan sseEvent
 	cancel context.CancelFunc
 	done   chan struct{}
+	header http.Header
 }
 
 func (s *sseStream) close() {
@@ -405,7 +406,7 @@ func openSSEHeaders(t *testing.T, url string, headers map[string]string) *sseStr
 		cancel()
 		t.Fatalf("sse status %d: %s", resp.StatusCode, data)
 	}
-	st := &sseStream{events: make(chan sseEvent, 32), cancel: cancel, done: make(chan struct{})}
+	st := &sseStream{events: make(chan sseEvent, 32), cancel: cancel, done: make(chan struct{}), header: resp.Header}
 	go func() {
 		defer close(st.done)
 		defer close(st.events)
