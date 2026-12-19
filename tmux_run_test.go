@@ -280,7 +280,7 @@ func TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure(t *testing.T)
 	}{
 		{"mark failure", "", true, ""},
 		{"malformed metadata", "bad\n", false, "session metadata empty"},
-		{"mismatched name", "%0|80|24|0|123|456|other\n", false, "session metadata mismatch"},
+		{"mismatched name", "%%0|80|24|0|123|456|other\n", false, "session metadata mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(logFile)
