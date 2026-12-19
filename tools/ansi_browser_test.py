@@ -351,12 +351,12 @@ PERF_JS_TMPL = r"""
 """
 
 
-def isolated_env(tmp, extra=None):
+def isolated_env(tmp, extra=None, sub=""):
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
-    env["TMUX_TMPDIR"] = os.path.join(tmp, "tmuxdir")
-    env["RC_HOME"] = os.path.join(tmp, "rc-home")
+    env["TMUX_TMPDIR"] = os.path.join(tmp, sub + "tmuxdir")
+    env["RC_HOME"] = os.path.join(tmp, sub + "rc-home")
     if extra:
         env.update(extra)
     return env
@@ -422,7 +422,10 @@ def run_e2e(tmp, repo):
                                   capture_output=True, text=True).stdout
         m = re.search(r"/pair/([^#\s]+)#([^\s]+)", pair_out)
         check("e2e: pair link issued", bool(m), pair_out[:200])
-        capability, secret = m.group(1), m.group(2)
+        capability = m.group(1)
+        # Fragment is "<secret>.<macPubkeyB64u>"; the enrollment secret is
+        # only the part before the dot (see web/pair.js parseFragment).
+        secret = m.group(2).split(".")[0]
         body = json.dumps({"code": secret, "name": "CDP Test"}).encode()
         req = urllib.request.Request(
             "http://127.0.0.1:%d/enroll/%s" % (port, capability), data=body,
@@ -847,6 +850,125 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     check("select: revocation clears frozen state with re-pair guidance", bool(cleared))
 
 
+def run_pop_e2e(tmp, repo, ws):
+    """require_pop daemon paired through the real browser pair page."""
+    env = isolated_env(tmp, sub="p-")
+    # Reuse the harness tmux server's socket dir: a second nested
+    # TMUX_TMPDIR exceeds the macOS unix-socket path limit.
+    env["TMUX_TMPDIR"] = os.path.join(tmp, "tmuxdir")
+    os.makedirs(env["TMUX_TMPDIR"], exist_ok=True)
+    os.makedirs(env["RC_HOME"], exist_ok=True)
+    os.chmod(env["RC_HOME"], 0o700)
+    port = free_port()
+    base = "http://127.0.0.1:%d" % port
+    rc_bin = os.path.join(tmp, "rc-pop")
+    subprocess.run(["go", "build", "-trimpath", "-o", rc_bin, "."],
+                   cwd=repo, env=env, check=True, capture_output=True)
+    with open(os.path.join(env["RC_HOME"], "config.json"), "w") as f:
+        json.dump({"listen": "127.0.0.1:%d" % port, "public_url": base,
+                   "require_pop": True}, f)
+    os.chmod(os.path.join(env["RC_HOME"], "config.json"), 0o600)
+    subprocess.run(["tmux", "new-session", "-d", "-s", "popfixture", "-x", "100", "-y", "30"],
+                   env=env, check=True, capture_output=True)
+    daemon = subprocess.Popen([rc_bin, "daemon"], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 20
+        up = False
+        while time.time() < deadline:
+            try:
+                urllib.request.urlopen(base + "/", timeout=2)
+                up = True
+                break
+            except urllib.error.HTTPError:
+                up = True
+                break
+            except Exception:
+                time.sleep(0.2)
+        check("pop: require_pop daemon starts isolated", up)
+        subprocess.run([rc_bin, "attach", "popfixture"], env=env, check=True, capture_output=True)
+        subprocess.run(["tmux", "send-keys", "-t", "popfixture",
+                        "echo POP-FIXTURE-MARKER", "Enter"],
+                       env=env, check=True, capture_output=True)
+        pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
+                                  capture_output=True, text=True).stdout
+        pair_url = None
+        for line in pair_out.splitlines():
+            if "/pair/" in line and "#" in line:
+                pair_url = line.strip()
+        check("pop: pair link carries capability+secret+Mac pubkey fragment",
+              bool(pair_url) and pair_url.count(".") >= 1, pair_out[:160])
+
+        ws.call("Network.clearBrowserCookies")
+        ws.call("Page.navigate", {"url": pair_url})
+        probe = wait_until(ws, """
+(() => {
+  const s = document.getElementById('pairStatus');
+  const fp = document.getElementById('macFp');
+  return s && s.textContent.includes('Device key supported') && fp && fp.textContent.includes('fingerprint')
+    ? s.textContent : null;
+})()""", timeout=20)
+        check("pop: browser probe creates device key and shows Mac fingerprint", bool(probe), probe)
+        ws.evaluate("document.getElementById('enroll').click()")
+        landed = wait_until(ws, """
+(() => {
+  const rows = Array.from(document.querySelectorAll('.session-row'));
+  const row = rows.find((r) => r.textContent.includes('popfixture'));
+  if (row) { row.click(); return 'row'; }
+  const t = document.getElementById('terminal');
+  return t && t.textContent.includes('POP-FIXTURE-MARKER') ? 'shown' : null;
+})()""", timeout=25)
+        if not landed:
+            try:
+                dbg = ws.evaluate(
+                    "JSON.stringify({url: location.href,"
+                    " err: (document.getElementById('pairError') || {}).textContent,"
+                    " status: (document.getElementById('pairStatus') || {}).textContent,"
+                    " dashErr: (document.getElementById('dashError') || {}).textContent,"
+                    " body: document.body.innerText.slice(0, 400)})")
+                print("DEBUG pop landing:", dbg)
+                devs = subprocess.run([rc_bin, "devices"], env=env, capture_output=True, text=True).stdout
+                print("DEBUG pop devices:", devs[:300])
+            except Exception as exc:
+                print("DEBUG pop failed:", exc)
+        check("pop: browser pairing lands on signed dashboard+session", landed is not None)
+        shown = wait_until(ws, "(() => { const t = document.getElementById('terminal');"
+                               " return t && t.textContent.includes('POP-FIXTURE-MARKER'); })()")
+        check("pop: signed snapshot+stream render fixture output", bool(shown))
+
+        cookies = ws.call("Network.getAllCookies")["result"]["cookies"]
+        token = next((c["value"] for c in cookies if c["name"] == "rc_session"), "")
+        check("pop: enrollment issued device cookie", bool(token))
+        def raw_get(path, cookie):
+            req = urllib.request.Request(base + path, headers={"Cookie": "rc_session=" + cookie})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        check("pop: stolen cookie alone is rejected (no key, no access)",
+              raw_get("/api/sessions", token) == 401)
+        check("pop: challenge bootstrap still requires only the cookie",
+              raw_get("/api/challenge", token) == 200)
+
+        devices_out = subprocess.run([rc_bin, "devices"], env=env, check=True,
+                                     capture_output=True, text=True).stdout
+        dev_id = devices_out.splitlines()[1].split()[0]
+        subprocess.run([rc_bin, "revoke", dev_id], env=env, check=True, capture_output=True)
+        ws.evaluate("(() => { const m = document.getElementById('overflowMenu');"
+                    " if (m.classList.contains('hidden')) document.getElementById('menuBtn').click();"
+                    " document.getElementById('menuRefresh').click(); return true; })()")
+        guided = wait_until(ws, "document.body.innerText.includes('device key')", timeout=15)
+        check("pop: revocation surfaces device-key guidance", bool(guided))
+    finally:
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=5)
+        except Exception:
+            daemon.kill()
+        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--parser-only", action="store_true")
@@ -869,6 +991,7 @@ def main():
                 if token:
                     run_e2e_browser_checks(ws, port, token)
                     run_stream_checks(ws, port, token, env, rc_bin)
+                    run_pop_e2e(tmp, repo, ws)
             finally:
                 stop()
     finally:
