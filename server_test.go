@@ -1300,12 +1300,20 @@ func TestMobileUXAssets(t *testing.T) {
 	if !strings.Contains(string(f.web.indexHTML), `id="wrap"`) {
 		t.Fatal("index missing wrap toggle")
 	}
+	for _, id := range []string{`id="jumpBtn"`, `id="menuBtn"`, `id="menuRefresh"`, `id="readingToggle"`, `id="headerTitle"`, `id="overflowMenu"`} {
+		if !strings.Contains(string(f.web.indexHTML), id) {
+			t.Fatalf("index missing %s", id)
+		}
+	}
 	css := string(f.web.appCSS)
 	if !strings.Contains(css, "pre-wrap") || !strings.Contains(css, ".terminal.nowrap") {
 		t.Fatal("css missing wrap rules")
 	}
+	if !strings.Contains(css, "100dvh") {
+		t.Fatal("css missing dynamic viewport sizing")
+	}
 	js := string(f.web.appJS)
-	for _, needle := range []string{"flushPending", "isAtBottom", "Selected text copied.", "pointerdown", "reading history"} {
+	for _, needle := range []string{"flushPending", "isAtBottom", "Selected text copied.", "pointerdown", "reading history", "updateJumpBtn", "lastContentScrollTop", "reconnectScrollTop"} {
 		if !strings.Contains(js, needle) {
 			t.Fatalf("app.js missing %q", needle)
 		}

@@ -14,8 +14,14 @@
   const dot = $('dot');
   const errorEl = $('error');
   const feedbackEl = $('feedback');
-  const terminalMeta = $('terminalMeta');
-  const pasteMode = $('pasteMode');
+  const terminalMeta = $('menuInfo');
+  const jumpBtn = $('jumpBtn');
+  const menuBtn = $('menuBtn');
+  const overflowMenu = $('overflowMenu');
+  const headerTitle = $('headerTitle');
+  const composerEl = $('composer');
+  const readingToggleBtn = $('readingToggle');
+  const menuRefreshBtn = $('menuRefresh');
   const staleBadge = $('staleBadge');
   const followBtn = $('follow');
   const wrapBtn = $('wrap');
@@ -99,6 +105,12 @@
   function updateFollowButton() {
     followBtn.setAttribute('aria-pressed', followOutput ? 'true' : 'false');
     followBtn.textContent = followOutput ? 'Follow: on' : 'Follow: off';
+    updateJumpBtn();
+  }
+
+  function updateJumpBtn() {
+    const scrollable = terminal.scrollHeight > terminal.clientHeight + 48;
+    jumpBtn.classList.toggle('hidden', followOutput || !scrollable);
   }
 
   function applyWrap() {
@@ -107,8 +119,9 @@
     wrapBtn.setAttribute('aria-pressed', wrapOn ? 'true' : 'false');
     if (snapshotText) {
       const top = terminal.scrollTop;
-      terminal.textContent = displayText(snapshotText);
-      setScrollTop(top);
+      const shown = displayText(snapshotText);
+      terminal.textContent = shown;
+      setScrollTop(followOutput ? lastContentScrollTop(shown) : top);
     }
   }
 
@@ -121,22 +134,25 @@
   }
 
   let expectedScrollTop = null;
+  let lastSetScrollAt = 0;
+  let reconnectScrollTop = null;
+  let lastResizeAt = 0;
 
   function setScrollTop(v) {
     expectedScrollTop = v;
+    lastSetScrollAt = Date.now();
     terminal.scrollTop = v;
   }
 
   function lastContentScrollTop(text) {
+    // Use the real laid-out height (wrapped lines count multiple visual
+    // rows), minus trailing blank rows from the capture padding.
     const lines = text.split('\n');
-    let idx = -1;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (lines[i].trim() !== '') { idx = i; break; }
-    }
-    if (idx < 0) return 0;
+    let trailing = 0;
+    for (let i = lines.length - 1; i >= 0 && lines[i].trim() === ''; i--) trailing++;
+    if (trailing >= lines.length) return 0;
     const lh = parseFloat(getComputedStyle(terminal).lineHeight) || 17;
-    const max = Math.max(0, terminal.scrollHeight - terminal.clientHeight);
-    return Math.min(max, Math.max(0, (idx + 1) * lh - terminal.clientHeight));
+    return Math.max(0, terminal.scrollHeight - terminal.clientHeight - trailing * lh);
   }
 
   function newRequestId() {
@@ -209,36 +225,46 @@
   }
 
   function displayText(text) {
-    if (!wrapOn) return text;
-    return text.split('\n').map((line) => {
-      // Collapse very long separator lines for display only; the raw
-      // snapshot text is preserved verbatim for copying.
-      if (line.length > 100 && /^[\s]*([-=_~─·•])\1{29,}\s*$/.test(line)) {
-        return line.slice(0, 100);
+    if (!wrapOn) return text.replace(/\t/g, '  ');
+    // Display-only presentation: collapse runs of blank lines and clamp
+    // long decorative separators. The raw snapshot is preserved verbatim
+    // for copying and for the exact (no-wrap) view.
+    const out = [];
+    let blanks = 0;
+    for (const line of text.split('\n')) {
+      if (/^\s*$/.test(line)) {
+        blanks += 1;
+        if (blanks <= 1) out.push('');
+        continue;
       }
-      return line;
-    }).join('\n');
+      blanks = 0;
+      if (line.length > 44 && /^\s*[-=_~*#+]{10,}\s*$/.test(line)) {
+        out.push(line.slice(0, 44).trimEnd() + ' …');
+      } else {
+        out.push(line);
+      }
+    }
+    return out.join('\n');
   }
 
   function applySnapshotNow(snap) {
     const text = typeof snap.text === 'string' ? snap.text : '';
-    const atBottom = isAtBottom();
     const oldTop = terminal.scrollTop;
     snapshotText = text;
-    terminal.textContent = displayText(text);
+    const shown = displayText(text);
+    terminal.textContent = shown;
     if (firstSnapshot) {
-      if (restoreScrollTop != null) {
-        setScrollTop(restoreScrollTop);
-      } else if (followOutput) {
-        // Land on the last content line so trailing blank pane lines do
-        // not push short captures out of view.
-        setScrollTop(lastContentScrollTop(text));
+      if (reconnectScrollTop != null && !followOutput) {
+        setScrollTop(reconnectScrollTop);
       } else {
-        setScrollTop(terminal.scrollHeight);
+        // Land on the last content line so trailing blank pane lines do
+        // not push the latest output out of view.
+        setScrollTop(lastContentScrollTop(shown));
       }
+      reconnectScrollTop = null;
       restoreScrollTop = null;
-    } else if (followOutput && atBottom) {
-      setScrollTop(terminal.scrollHeight);
+    } else if (followOutput) {
+      setScrollTop(lastContentScrollTop(shown));
     } else {
       setScrollTop(oldTop);
     }
@@ -248,8 +274,8 @@
     const updated = formatTime(snap.updatedAt);
     terminalMeta.textContent = (snap.sessionName || '') + ' · ' + dims +
       (updated ? ' · updated ' + updated : '') +
-      (snap.truncated ? ' · truncated' : '');
-    pasteMode.textContent = bracketedPaste ? 'Paste: bracketed' : 'Paste: raw (single-line)';
+      (snap.truncated ? ' · truncated' : '') +
+      (bracketedPaste ? ' · paste' : '');
     setStale(false);
   }
 
@@ -289,18 +315,34 @@
       expectedScrollTop = null;
       return;
     }
+    if (expectedScrollTop != null && Date.now() - lastSetScrollAt < 350) {
+      expectedScrollTop = null;
+      return;
+    }
     expectedScrollTop = null;
+    if (Date.now() - lastResizeAt < 300) return;
     if (!isAtBottom()) {
       if (followOutput) {
         followOutput = false;
         updateFollowButton();
       }
+      updateJumpBtn();
       return;
     }
+    updateJumpBtn();
     flushPending();
   }, { passive: true });
 
+  window.addEventListener('resize', () => {
+    lastResizeAt = Date.now();
+    if (followOutput && snapshotText) {
+      setScrollTop(lastContentScrollTop(displayText(snapshotText)));
+    }
+    updateJumpBtn();
+  });
+
   function connect(id) {
+    if (currentId === id) reconnectScrollTop = terminal.scrollTop;
     teardown();
     firstSnapshot = true;
     pendingSnapshot = null;
@@ -308,7 +350,6 @@
     snapshotText = '';
     terminal.textContent = '';
     terminalMeta.textContent = 'Connecting…';
-    pasteMode.textContent = '';
     setError('');
     setFeedback('');
     setStale(true);
@@ -403,6 +444,14 @@
     dashboardView.classList.toggle('hidden', v !== 'dashboard');
     sessionView.classList.toggle('hidden', v !== 'session');
     backBtn.classList.toggle('hidden', v !== 'session');
+    menuBtn.classList.toggle('hidden', v !== 'session');
+    if (overflowMenu) overflowMenu.classList.add('hidden');
+    if (v === 'session') {
+      const s = sessions.find((x) => x.id === currentId);
+      headerTitle.textContent = (s && s.name) || 'Session';
+    } else {
+      headerTitle.textContent = 'rc';
+    }
     if (v === 'dashboard') startDashPoll(); else stopDashPoll();
   }
 
@@ -416,10 +465,10 @@
     viewGen++;
     const p = prefsFor(id);
     currentId = id;
-    followOutput = p.followOutput;
+    followOutput = true;
     wrapOn = p.wrapOn;
     fontSize = p.fontSize;
-    restoreScrollTop = p.scrollTop;
+    restoreScrollTop = null;
     prompt.value = p.draft || '';
     autoGrow();
     applyWrap();
@@ -479,9 +528,43 @@
     closeSession('');
   });
 
-  $('refresh').addEventListener('click', () => {
+  menuRefreshBtn.addEventListener('click', () => {
     setError('');
-    refresh(false);
+    refresh(true);
+    closeMenu();
+  });
+
+  function closeMenu() {
+    overflowMenu.classList.add('hidden');
+    menuBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  menuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = overflowMenu.classList.toggle('hidden') === false;
+    menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  overflowMenu.addEventListener('click', (e) => { e.stopPropagation(); });
+  document.addEventListener('click', (e) => {
+    if (!overflowMenu.classList.contains('hidden') && !overflowMenu.contains(e.target)) closeMenu();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
+
+  jumpBtn.addEventListener('click', () => {
+    if (!followOutput) {
+      followOutput = true;
+      updateFollowButton();
+      savePrefsNow();
+    }
+    setScrollTop(lastContentScrollTop(displayText(snapshotText)));
+    flushPending();
+  });
+
+  readingToggleBtn.addEventListener('click', () => {
+    const hidden = composerEl.classList.toggle('hidden');
+    readingToggleBtn.setAttribute('aria-pressed', hidden ? 'true' : 'false');
+    readingToggleBtn.textContent = hidden ? 'Show composer' : 'Hide composer';
+    closeMenu();
   });
 
   followBtn.addEventListener('click', () => {
@@ -489,7 +572,7 @@
     updateFollowButton();
     savePrefsNow();
     if (followOutput) {
-      setScrollTop(terminal.scrollHeight);
+      setScrollTop(lastContentScrollTop(displayText(snapshotText)));
       flushPending();
     }
   });

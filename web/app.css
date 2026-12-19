@@ -245,3 +245,28 @@ textarea { min-height: 56px; max-height: 38dvh; }
 @media (orientation: landscape) and (max-height: 520px) {
   .session-row { min-height: 48px; padding: 8px 10px; }
 }
+header { position: relative; padding: 2px 6px; padding-top: max(2px, env(safe-area-inset-top)); gap: 6px; }
+.brand { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
+.status { font-size: 11px; min-width: 0; }
+.status span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.icon-btn { min-width: 40px; min-height: 40px; }
+main { padding: 4px; gap: 4px; }
+.menu { position: absolute; top: calc(100% + 2px); right: 6px; z-index: 30; display: flex; flex-direction: column; gap: 2px; min-width: 214px; max-width: calc(100vw - 16px); padding: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.menu-item { text-align: left; min-height: 40px; padding: 8px 10px; border: 1px solid transparent; background: transparent; border-radius: 8px; font-size: 14px; }
+.menu-item:active { background: var(--border); }
+.menu-info { font-size: 11px; color: var(--muted); font-family: var(--mono); padding: 6px 10px 2px; border-top: 1px solid var(--border); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+.terminal-wrap { position: relative; }
+.stale-chip { position: absolute; top: 6px; right: 6px; z-index: 6; margin: 0; }
+.jump-btn { position: absolute; right: 8px; bottom: 8px; z-index: 6; min-height: 36px; padding: 6px 12px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: var(--text); font-size: 12px; font-weight: 600; }
+.session-view { gap: 4px; }
+.composer { padding: 6px; padding-bottom: max(6px, env(safe-area-inset-bottom)); gap: 6px; }
+.composer-row { display: flex; gap: 6px; align-items: flex-end; }
+.composer-row textarea { flex: 1 1 auto; min-width: 0; }
+.composer-row button { flex: 0 0 auto; }
+.send-btn { flex: 0 0 auto; min-width: 62px; font-weight: 700; }
+textarea { min-height: 38px; max-height: 30dvh; font-size: 16px; }
+.feedback:empty, .error:empty { display: none; }
+@media (max-width: 699px) {
+  .terminal { padding: 4px; }
+  .composer { padding: 4px; padding-bottom: max(4px, env(safe-area-inset-bottom)); }
+}

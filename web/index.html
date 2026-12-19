@@ -19,13 +19,23 @@
 <body>
   <header>
     <button id="backBtn" type="button" class="icon-btn hidden" aria-label="Back to sessions" title="Back to sessions">&#8249;</button>
-    <div class="brand">rc</div>
+    <span id="headerTitle" class="brand">rc</span>
     <span id="status" class="status" role="status">
       <span id="dot" class="dot"></span>
       <span id="statusText">connecting…</span>
     </span>
     <span class="spacer"></span>
-    <button id="refresh" type="button" class="icon-btn" title="Refresh sessions" aria-label="Refresh sessions">&#8635;</button>
+    <button id="menuBtn" type="button" class="icon-btn hidden" aria-label="More options" aria-haspopup="menu" aria-expanded="false" title="More options">&#8943;</button>
+    <div id="overflowMenu" class="menu hidden" role="menu">
+      <button id="follow" type="button" class="menu-item toggle" aria-pressed="true">Follow: on</button>
+      <button id="wrap" type="button" class="menu-item toggle" aria-pressed="true">Wrap: on</button>
+      <button id="fontDown" type="button" class="menu-item">A− Smaller text</button>
+      <button id="fontUp" type="button" class="menu-item">A+ Larger text</button>
+      <button id="copy" type="button" class="menu-item">Copy snapshot</button>
+      <button id="menuRefresh" type="button" class="menu-item">Refresh</button>
+      <button id="readingToggle" type="button" class="menu-item" aria-pressed="false">Hide composer</button>
+      <div id="menuInfo" class="menu-info">No session</div>
+    </div>
   </header>
   <main>
     <section id="dashboardView" class="dashboard">
@@ -36,40 +46,26 @@
     </section>
     <section id="sessionView" class="session-view hidden">
       <section class="terminal-wrap">
-        <div class="terminal-bar">
-          <span id="terminalMeta" class="meta">No session</span>
-          <span id="staleBadge" class="badge hidden">stale</span>
-          <span class="spacer"></span>
-          <button id="follow" type="button" class="small-btn toggle" aria-pressed="true" title="Follow incoming output">Follow: on</button>
-          <button id="wrap" type="button" class="small-btn toggle" aria-pressed="true" title="Soft-wrap long lines">Wrap: on</button>
-          <button id="fontDown" type="button" class="small-btn" title="Decrease font size" aria-label="Decrease font size">A−</button>
-          <button id="fontUp" type="button" class="small-btn" title="Increase font size" aria-label="Increase font size">A+</button>
-          <button id="copy" type="button" class="small-btn" title="Copy snapshot">Copy</button>
-        </div>
+        <span id="staleBadge" class="badge stale-chip hidden">stale</span>
         <pre id="terminal" class="terminal" tabindex="0" aria-label="Terminal output"></pre>
+        <button id="jumpBtn" type="button" class="jump-btn hidden">↓ Latest</button>
       </section>
-      <section class="composer">
-        <div class="composer-head">
-          <label for="prompt">Message</label>
-          <span id="pasteMode" class="meta"></span>
-        </div>
-        <textarea id="prompt" rows="2" placeholder="Type a multiline prompt…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-        <div class="buttons primary-row">
+      <section class="composer" id="composer">
+        <div class="composer-row">
+          <textarea id="prompt" rows="1" placeholder="Message…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
           <button id="send" type="button" class="primary send-btn">Send</button>
-          <button id="paste" type="button">Paste</button>
           <button id="enter" type="button" class="submit">Enter</button>
+          <button id="keysToggle" type="button" class="small-btn toggle" aria-expanded="false" title="More keys">Keys</button>
         </div>
-        <div class="buttons adv-row">
-          <button id="keysToggle" type="button" class="small-btn toggle" aria-expanded="false" title="Terminal keys">Keys</button>
-          <span id="advKeys" class="adv-keys hidden">
-            <button id="escape" type="button">Esc</button>
-            <button id="ctrlc" type="button">Ctrl+C</button>
-            <button id="up" type="button" aria-label="Up">↑</button>
-            <button id="down" type="button" aria-label="Down">↓</button>
-            <button id="left" type="button" aria-label="Left">←</button>
-            <button id="right" type="button" aria-label="Right">→</button>
-            <button id="tab" type="button">Tab</button>
-          </span>
+        <div id="advKeys" class="buttons adv-row hidden">
+          <button id="paste" type="button">Paste</button>
+          <button id="escape" type="button">Esc</button>
+          <button id="ctrlc" type="button">Ctrl+C</button>
+          <button id="up" type="button" aria-label="Up">↑</button>
+          <button id="down" type="button" aria-label="Down">↓</button>
+          <button id="left" type="button" aria-label="Left">←</button>
+          <button id="right" type="button" aria-label="Right">→</button>
+          <button id="tab" type="button">Tab</button>
         </div>
         <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
         <div id="error" class="error" role="alert"></div>
