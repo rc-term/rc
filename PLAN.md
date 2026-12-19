@@ -32,9 +32,10 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 
 ### Snapshot polling via `capture-pane` (chosen)
 
-- `tmux capture-pane -p -t <pane> -S -<maxLines>` returns tmux-rendered plain text
-  (no ANSI attributes); results are trimmed to the last `max_lines` rows and a
-  bounded tail byte buffer. No ANSI terminal emulator.
+- `tmux capture-pane -p -e -t <pane> -S -<maxLines>` returns styled text (ANSI
+  SGR preserved); results are trimmed to the last `max_lines` rows and a
+  bounded tail byte buffer. The browser renders SGR styles safely (text nodes
+  and validated styles only); there is still no terminal emulator.
 - Spawns short-lived tmux clients; daemon never attaches a tmux client, never
   changes dimensions and owns no tmux session resources.
 - In-process hub polls only while at least one authenticated SSE subscriber exists;
@@ -78,8 +79,11 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
   session token; only SHA-256(token) is stored in `state.json` (0600, dir 0700).
   Cookie: `HttpOnly`, `SameSite=Strict`, `Secure` over TLS, Max-Age to expiry;
   default device TTL 10 days. No localStorage/sessionStorage/service worker.
-- Every API route except `/pair`, public assets and `/api/enroll` requires a valid
-  non-expired device cookie. Failed auth and enrollment are rate-limited; API
+- Every API route except the capability-gated enrollment surface
+  (`/pair/<capability>` page/assets, `POST /enroll/<capability>`) requires a
+  valid non-expired device cookie; the app shell and all other assets are
+  served only to authenticated devices (everything else is a generic 404).
+  Failed auth and enrollment are rate-limited; API
   requests have a bounded global rate and connection cap. Valid auth bypasses the
   failure limiter so broken clients cannot lock out paired devices.
 - `rc devices`, `rc revoke ID`, `rc off`; revocation/expiry immediately closes
@@ -210,7 +214,10 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
   preserves `Secure` cookies/HSTS/https Origin validation fail-closed; verified
   HTTPS on loopback is preferred over a proxy-header mode for this RC (Cloudflare
   edge trust is documented; users needing relay-safe plaintext use external
-  OpenSSH + TLS on Mac).
+  OpenSSH + TLS on Mac). A later opt-in `reverse_proxy` mode covers the
+  narrower same-machine case: loopback-only plain HTTP behind a local
+  tunnel/proxy daemon with an `https` public_url, scheme/`Secure` derived from
+  configuration plus the exact Host allowlist, and no forwarded-header trust.
 - Removed the integrated SSH tunnel supervisor (code/tests/config/doctor/status)
   in favor of external OpenSSH tooling, reducing lifecycle/attack surface.
 - Fixed transactional persistence/rollback for device/share/off mutations;

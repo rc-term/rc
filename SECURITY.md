@@ -2,10 +2,12 @@
 
 ## Status
 
-This is a local release candidate for independent review. It implements device
-authentication, explicit pairing/revocation, loopback-only daemon listeners and an
-optional OpenSSH reverse-forwarded TLS 1.3 remote path. It is **not approved for
-public deployment** until independent security/engineering review completes.
+This is a feature-frozen release candidate. It implements device
+authentication, explicit pairing/revocation, loopback-only daemon listeners and
+optional external remote paths (Cloudflare Tunnel or OpenSSH reverse-forwarded
+TLS 1.3). Independent adversarial reviews and real-device acceptance are
+complete; publication remains pending the maintainer's explicit approval (the
+repository is not yet tagged or published).
 Security checks fail closed; no telemetry, analytics, external assets or automatic
 updates exist.
 
@@ -249,7 +251,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 
 | Area / threat | Tests |
 | --- | --- |
-| Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional`, `TestConsumeEnrollmentRollbackOnPersistenceFailure`, `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
+| Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestBogusEnrollmentsDoNotConsumeRateBucket`, `TestPairQRCode`, `TestLifecycleCommandsRejectExtraArgs`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional`, `TestConsumeEnrollmentRollbackOnPersistenceFailure`, `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
 | Authenticated-only surface, capability gating, disclosure indistinguishability, concurrent consumption | `TestUnauthenticatedDisclosureMatrix`, `TestEnrollmentConcurrentConsumption`, `TestStaticAssetsAndHeaders`, `TestReverseProxyMode`, `TestCaptureIncludesANSIStyling`, `TestUntrustedTerminalOutput` |
 | CSRF/Origin/Host/CORS/API validation | `TestHostOriginCSRFAndValidation`, `TestStaticAssetsAndHeaders`, `TestHostOriginHelpers` |
 | Session auth/isolation/identity pin/rename/reuse | `TestSessionsIsolationRenameAndReuse`, `TestStoreShareIdentityPin`, `TestMaliciousSessionNameIsData` |
@@ -266,9 +268,10 @@ history. Machine-specific configuration and credentials live outside the repo.
 
 ## Known limitations, remaining risks and unresolved questions
 
-- Independent Muse/Luna reviews and final delta confirmation are documented in
-  the local review workspace; manual Mac + Cloudflare + iPhone acceptance is
-  still pending, so public deployment is not approved.
+- Independent adversarial reviews (multiple cycles, including a final dual
+  review at feature freeze with isolated canary/privacy probes) and manual
+  Mac + Cloudflare Tunnel + iPhone acceptance are complete; publication is
+  pending the maintainer's explicit approval and has not happened yet.
 - Revocation/expiry linearization: queued SSE snapshots are dropped after
   revocation/expiry checks, but an SSE write already in progress can complete
   after the administrative revoke call returns (at most one pre-revocation
@@ -298,8 +301,9 @@ history. Machine-specific configuration and credentials live outside the repo.
   user-managed; `rc install`/`uninstall` do not manage `cloudflared`, DNS or
   Cloudflare resources; `cloudflared` and Cloudflare terms are outside rc's trust
   and supply-chain boundary. Use external OpenSSH+TLS where edge plaintext
-  visibility is unacceptable. Mandatory loopback HTTPS origin (validated cert/key)
-  is retained; plain HTTP origin behind Cloudflare is unsupported and fails
+  visibility is unacceptable. Loopback HTTPS origin (validated cert/key) remains
+  the default for public hosts; a plain HTTP origin is supported only in the
+  explicit same-machine `reverse_proxy` mode above and otherwise fails
   Origin/scheme validation.
 - Hard crash mid-operation can leave one `rc-*` tmux paste buffer (contains pasted
   text) or one `~/.rc/run/env-*` 0600 env snapshot (contains environment) until

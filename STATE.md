@@ -2,11 +2,11 @@
 
 ## Status
 
-- Release candidate implementation is locally validated; external reviews and
-  remediation are in progress. Not approved for public deployment until reviews
-  and manual Mac + Cloudflare + iPhone acceptance complete.
-- **Post-audit V1 finalization (not yet tagged/published; awaiting real-iPhone
-  acceptance and an independent delta review):** enrollment-secret transport
+- Feature-frozen release candidate. Independent adversarial reviews (multiple
+  cycles, including a final dual review at freeze) and real-device
+  Mac + Cloudflare Tunnel + iPhone acceptance are complete. Publication is
+  pending the maintainer's explicit approval; nothing is tagged or pushed yet.
+- **Post-audit V1 finalization (not yet tagged/published):** enrollment-secret transport
   statements corrected everywhere (secret starts in the fragment, never appears
   in a URL/query or rc log, and is sent exactly once in the enrollment POST body
   over the configured TLS transport; the terminating edge/loopback hop is trusted
@@ -51,60 +51,27 @@
   Chrome/CDP against isolated fixtures (before/after screenshots and DOM
   measurements recorded in the handoff): terminal utilization at 375×667
   improved from 40.6% to 82.6% of viewport height (composer collapsed,
-  keyboard closed). Real iPhone SE acceptance remains the user's final gate
-  before tagging V1.
-- **First external review cycle reviewed commit
-  `94f6823d04d80746d6312f6d0e1a60af24632a35`.** Reviews were independent,
-  read-only, isolated, and ran in parallel against disposable clones:
-  - **Muse** (OpenCode CLI v2.5.1, model `opencode-go/muse-ember-1.1#max`, max
-    reasoning, existing OpenCode stored subscription, `--standalone --archived`):
-    adversarial security review; verdict **CONDITIONAL PASS** (no remote auth/
-    CSRF/injection/XSS bypass found; medium/low failure-handling and hardening
-    findings).
-  - **Luna** (Codex CLI 0.177.3, model `gpt-5.6-luna`, `model_reasoning_effort=max`,
-    existing Codex auth/provider openai, `--ephemeral`): engineering/architecture
-    review; verdict **BLOCKED** (four release blockers: uninstall bootout
-    fail-closed, transactional share/revoke persistence, post-revocation SSE race,
-    bounded shutdown flake).
-  - Review artifacts (prompts, invocation metadata, logs, reports) are preserved
-    outside the repository in the local review workspace under
-    `rc-reviews/94f6823/{muse,luna}/` (not tracked, not pushed).
-- **Remediation cycle 1** produced commit `19f7a6578936c6320f211448571c3c11cddce7db`.
-  Focused **delta review cycle 2** was then run independently against 19f7a65:
-  - Muse delta: **PASS** (all prior findings resolved; three low hardening notes
-    N1 start lock leak, N2 flush-before-unlock ordering, N3 stale-socket UX).
-  - Luna delta: **BLOCKED** (D-01 launchd probe error classification, D-02
-    destructive purge path safety, D-07 Cloudflare `httpHostHeader` docs; plus
-    D-03/D-04 rollback, D-05/D-06 cleanup, D-08 stale docs, D-09 SSE in-flight
-    residual, D-10 nested-tmux test gap).
-  - Delta review artifacts are preserved locally under
-    `rc-reviews/19f7a65/{muse,luna}/` (outside repo, not tracked).
-- **Delta remediation implemented** in commit
-  `c1f679d75a302b67ad06df1e8e41d6f8cc5d10f0`. A focused **final delta review
-  cycle 3** then ran independently against `c1f679d`:
-  - Muse final delta: **PASS** (all claimed fixes verified, including against
-    the real `launchctl` binary; no auth/CSRF/injection/XSS bypass; four
-    hardening/doc/test notes F-final-1..4).
-  - Luna final delta: **BLOCKED** on F-11 (`waitForDaemonGone` returned success
-    on absent socket without checking the daemon flock), plus lifecycle
-    hardening F-12 (hanging admin request ignored outer deadline), F-13
-    (unsafe purge validated after plist/binary removal), F-14 (stale PLAN
-    transport-validation claim).
-  - Cycle-3 review artifacts are preserved locally under
-    `rc-reviews/c1f679d/{muse,luna}/` (outside repo, not tracked).
-- **Cycle-3 remediation implemented in commit
-  `84502c7685306886e571da1abdc04a1924c517bd`** (all confirmed findings plus
-  Muse F-final-1..4 notes; table below) with regression tests. A final narrow
-  confirmation cycle 4 then ran independently on `84502c7`:
-  - Muse cycle-4: **PASS**, no remaining blocker; F-delta-1 Info (symlink-variant
-    fixture did not discriminate the Clean fix) fixed in the follow-up test/doc
-    commit; F-delta-2 Info (same-user unlink of daemon.lock) accepted/documented.
-  - Luna cycle-4: **CONDITIONAL PASS**, F-11 release blocker cleared, F-12/F-13/
-    F-14 and prior D-01/D-02/D-07 confirmed resolved; no release-blocking code
-    defect; N-01 Low test-evidence note (hanging-wait timing bound too broad)
-    fixed in the follow-up test/doc commit; public deployment conditional on the
-    external manual Mac + Cloudflare/OpenSSH + iPhone/Safari gate.
-  - Cycle-4 artifacts are preserved locally under `rc-reviews/84502c7/`.
+  keyboard closed). Real iPhone SE acceptance has since passed.
+- **Independent external review cycles (pre-freeze):** two independent
+  read-only reviewers examined early candidates in isolated disposable
+  clones. Cycle 1 returned CONDITIONAL PASS / BLOCKED; remediation and
+  focused delta cycles followed (transactional persistence, fail-closed
+  uninstall, bounded shutdown, pinned share identity, dedupe binding,
+  listener Host policy, TLS key validation). The final confirmation cycle
+  returned PASS / CONDITIONAL PASS with no release-blocking code defect;
+  remaining items were accepted same-user residuals documented in
+  SECURITY.md. Review artifacts (prompts, logs, reports) live in a local
+  review workspace outside the repository and are not tracked.
+- **Final dual independent review at feature freeze:** two fresh reviewers
+  with no shared conclusions re-audited HEAD `1846367` including isolated
+  canary/privacy probes; both CONDITIONAL PASS, no CRITICAL/HIGH findings.
+  Confirmed fixes applied on top: qrencode URL via stdin (was argv), SSE
+  Cache-Control restored to no-store, snapshot/list re-authentication under
+  the auth gate, session names removed from daemon logs, device-ID
+  collision regeneration, false-positive metadata-mismatch test corrected,
+  lifecycle commands reject extra arguments, expired-device UX no longer
+  redirects to the removed plain `/pair` route, and documentation
+  reconciled with current behavior.
 - Nothing has been pushed or published.
 - Existing default tmux sessions were never modified or terminated. All tests and
   reproductions use disposable isolated `TMUX_TMPDIR` servers under `/tmp` with
@@ -114,21 +81,21 @@
 
 | ID | Source | Finding | Status / fix | Regression tests |
 | --- | --- | --- | --- | --- |
-| F-01 | Luna | `rc uninstall`/`stop` ignored `launchctl bootout` errors; could remove plist/bin/data while daemon/tunnel kept running | Fixed: `bootout` returns sanitized error and verifies unloaded; Install/Stop/Uninstall fail closed; Uninstall waits for socket removal before deleting files | `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdInstallLifecycleFake` |
-| F-02/F-03/F1 | Luna/Muse | Failed persistence left mutated shares/devices in memory, could resurrect revoked device on restart, and `Off` returned before closing streams | Fixed: transactional store snapshot/commit/rollback for Revoke, RevokeAll, AddShare, RemoveShare, ClearShares; single-save `Store.Off`; failed mutation returns error and leaves memory/disk/streams unchanged (operator retries); successful revoke/Off closes streams | `TestStoreMutationsRollbackOnPersistenceFailure`, `TestRevokePersistenceFailureIsTransactional`, `TestOffPersistenceFailureKeepsConsistentState` |
-| F-04/T1 | Luna/Muse | Queued SSE snapshot could be written after revocation/expiry because `select` chose between ready channels | Fixed: SSE loop prioritizes revoked/expiry/done/context checks, reauthenticates before consuming/writing an event, and checks expiry time before every keepalive/snapshot | `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSEDeviceExpiryClosesStream` |
-| F-05 | Luna | `Daemon.Stop` blocked in hub close/tmux poll and flaky `TestDaemonTLS...` (2/10 failures); unbounded wait | Fixed: context-aware `hub.closeContext`/`WebServer.CloseContext`, shared shutdown context, short bounded graceful drain then forced server close, bounded serve wait; tunnel removed (below) | `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, repeated TLS test |
-| F-06 | Luna | `rc run` obtained pinned session identity then shared by mutable name | Fixed: admin `/admin/share` accepts exact `session_id/name/created/server_pid` and verifies live metadata atomically before sharing; `rc run` sends exact identity; cleanup kills only exact created identity | `TestAdminExactShareIdentity` |
-| F-07/F2 | Luna/Muse | Dedupe key ignored action/session/payload; same ID silently acknowledged different input; cancellation could emit implicit 200 | Fixed: request ID keyed per device and bound to action+session+SHA-256 payload fingerprint; mismatch returns `409`; all dedupe errors write explicit JSON status (`409`/`503`) | `TestInputDedupeAndSerialization`, `TestDedupeErrorStatuses`, `TestRequestDeduper` |
-| F-08 | Luna | `rc run` inside an existing tmux client invoked nested `attach-session` with warning | Fixed: `AttachSession` uses `switch-client -t <id>` when `TMUX` is present, else `attach-session`; helper tested | `TestAttachArgsNestedTmux` |
-| F-09/F5 | Luna/Muse | Config/state decoders accepted trailing JSON/text | Fixed: strict second decode requires `io.EOF` for both `config.json` and `state.json` | `TestLoadOrCreateConfig`, `TestStoreStateValidationAndPermissions` |
-| F-10/F3 | Luna/Muse | TLS private key permissions/ownership/symlink not checked despite docs | Fixed: `LoadTLS` requires regular file (no symlink), current-user ownership, no group/world bits; doctor fails via `LoadTLS` | `TestLoadTLSValidation`, `TestDoctorTLSValidation` |
-| F4 (Muse) | Muse/Luna | Plain HTTP listener accepted public Host names; loopback HTTP config could carry non-loopback public hosts | Fixed: HTTP listener accepts loopback Host names only; TLS listener uses allowlist; `ValidateConfig` rejects non-loopback `public_hosts` unless `https` + TLS; host port and bracketed IPv6 normalized | `TestPublicHostNotAcceptedOnPlainHTTP`, `TestHostOriginHelpers`, `TestConfigValidation` |
-| F6 (Muse) | Muse | P0 history still contained a personal remote identifier; our prior sanitization claim was inaccurate | Fixed: local history rewritten again with exact sanitization of P0 tree (remote identifier removed), generic author `rc maintainers <rc@example.invalid>`, old objects/reflogs purged; corrected audit uses explicit hyphen/username patterns across every reachable commit | Manual history scan (`git log --all -p`/`git grep` each commit) before push |
-| T2 | Muse | Stale-socket unlink/dial race between daemons | Fixed: exclusive non-blocking `flock` on `~/.rc/daemon.lock` held for daemon lifetime; second daemon fails without touching socket; lock released after shutdown | `TestDaemonAdminLifecycle`, stale socket test |
-| T3 | Muse | `__exec` accepted `env-*` files in any user-owned directory | Hardened: parent directory must also be private (no group/world bits) and current-user owned; symlink/file mode/owner checks retained; missing owner metadata fails closed | `TestExecHelper` (shared-dir case) |
-| T4 | Muse | Minor validation/hardening edges | Fixed: Host port numeric validation, bracketed IPv6 normalization, constant-time token-hash compare, doctor warning for >90-day device TTL; `plistPathEnv` no longer copies full user PATH; unused `apiSessionRef`/`recentRequestIds` removed | `TestHostOriginHelpers`, `TestRenderPlistAndPathEnv`, `TestDoctorTLSValidation` |
-| Arch | Luna/Muse | Integrated SSH tunnel supervisor added lifecycle/supervision/shutdown/attack surface; both reviewers recommended evaluating removal | **Removed** integrated tunnel code/config/CLI/doctor/status/tests (~650+ LOC); Cloudflare Tunnel remains recommended external, OpenSSH alternative documented as external command/LaunchAgent; rc serves only loopback HTTP/HTTPS | Removed obsolete tunnel tests; TLS tests remain |
+| F-01 | Reviewer B | `rc uninstall`/`stop` ignored `launchctl bootout` errors; could remove plist/bin/data while daemon/tunnel kept running | Fixed: `bootout` returns sanitized error and verifies unloaded; Install/Stop/Uninstall fail closed; Uninstall waits for socket removal before deleting files | `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdInstallLifecycleFake` |
+| F-02/F-03/F1 | Reviewer A/B | Failed persistence left mutated shares/devices in memory, could resurrect revoked device on restart, and `Off` returned before closing streams | Fixed: transactional store snapshot/commit/rollback for Revoke, RevokeAll, AddShare, RemoveShare, ClearShares; single-save `Store.Off`; failed mutation returns error and leaves memory/disk/streams unchanged (operator retries); successful revoke/Off closes streams | `TestStoreMutationsRollbackOnPersistenceFailure`, `TestRevokePersistenceFailureIsTransactional`, `TestOffPersistenceFailureKeepsConsistentState` |
+| F-04/T1 | Reviewer A/B | Queued SSE snapshot could be written after revocation/expiry because `select` chose between ready channels | Fixed: SSE loop prioritizes revoked/expiry/done/context checks, reauthenticates before consuming/writing an event, and checks expiry time before every keepalive/snapshot | `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSEDeviceExpiryClosesStream` |
+| F-05 | Reviewer B | `Daemon.Stop` blocked in hub close/tmux poll and flaky `TestDaemonTLS...` (2/10 failures); unbounded wait | Fixed: context-aware `hub.closeContext`/`WebServer.CloseContext`, shared shutdown context, short bounded graceful drain then forced server close, bounded serve wait; tunnel removed (below) | `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, repeated TLS test |
+| F-06 | Reviewer B | `rc run` obtained pinned session identity then shared by mutable name | Fixed: admin `/admin/share` accepts exact `session_id/name/created/server_pid` and verifies live metadata atomically before sharing; `rc run` sends exact identity; cleanup kills only exact created identity | `TestAdminExactShareIdentity` |
+| F-07/F2 | Reviewer A/B | Dedupe key ignored action/session/payload; same ID silently acknowledged different input; cancellation could emit implicit 200 | Fixed: request ID keyed per device and bound to action+session+SHA-256 payload fingerprint; mismatch returns `409`; all dedupe errors write explicit JSON status (`409`/`503`) | `TestInputDedupeAndSerialization`, `TestDedupeErrorStatuses`, `TestRequestDeduper` |
+| F-08 | Reviewer B | `rc run` inside an existing tmux client invoked nested `attach-session` with warning | Fixed: `AttachSession` uses `switch-client -t <id>` when `TMUX` is present, else `attach-session`; helper tested | `TestAttachArgsNestedTmux` |
+| F-09/F5 | Reviewer A/B | Config/state decoders accepted trailing JSON/text | Fixed: strict second decode requires `io.EOF` for both `config.json` and `state.json` | `TestLoadOrCreateConfig`, `TestStoreStateValidationAndPermissions` |
+| F-10/F3 | Reviewer A/B | TLS private key permissions/ownership/symlink not checked despite docs | Fixed: `LoadTLS` requires regular file (no symlink), current-user ownership, no group/world bits; doctor fails via `LoadTLS` | `TestLoadTLSValidation`, `TestDoctorTLSValidation` |
+| F4 (Reviewer A) | Reviewer A/B | Plain HTTP listener accepted public Host names; loopback HTTP config could carry non-loopback public hosts | Fixed: HTTP listener accepts loopback Host names only; TLS listener uses allowlist; `ValidateConfig` rejects non-loopback `public_hosts` unless `https` + TLS; host port and bracketed IPv6 normalized | `TestPublicHostNotAcceptedOnPlainHTTP`, `TestHostOriginHelpers`, `TestConfigValidation` |
+| F6 (Reviewer A) | Reviewer A | P0 history still contained a personal remote identifier; our prior sanitization claim was inaccurate | Fixed: local history rewritten again with exact sanitization of P0 tree (remote identifier removed), generic author `rc maintainers <rc@example.invalid>`, old objects/reflogs purged; corrected audit uses explicit hyphen/username patterns across every reachable commit | Manual history scan (`git log --all -p`/`git grep` each commit) before push |
+| T2 | Reviewer A | Stale-socket unlink/dial race between daemons | Fixed: exclusive non-blocking `flock` on `~/.rc/daemon.lock` held for daemon lifetime; second daemon fails without touching socket; lock released after shutdown | `TestDaemonAdminLifecycle`, stale socket test |
+| T3 | Reviewer A | `__exec` accepted `env-*` files in any user-owned directory | Hardened: parent directory must also be private (no group/world bits) and current-user owned; symlink/file mode/owner checks retained; missing owner metadata fails closed | `TestExecHelper` (shared-dir case) |
+| T4 | Reviewer A | Minor validation/hardening edges | Fixed: Host port numeric validation, bracketed IPv6 normalization, constant-time token-hash compare, doctor warning for >30-day device TTL; `plistPathEnv` no longer copies full user PATH; unused `apiSessionRef`/`recentRequestIds` removed | `TestHostOriginHelpers`, `TestRenderPlistAndPathEnv`, `TestDoctorTLSValidation` |
+| Arch | Reviewer A/B | Integrated SSH tunnel supervisor added lifecycle/supervision/shutdown/attack surface; both reviewers recommended evaluating removal | **Removed** integrated tunnel code/config/CLI/doctor/status/tests (~650+ LOC); Cloudflare Tunnel remains recommended external, OpenSSH alternative documented as external command/LaunchAgent; rc serves only loopback HTTP/HTTPS | Removed obsolete tunnel tests; TLS tests remain |
 | Cloudflare origin | Both | Verified loopback HTTPS origin vs authenticated loopback HTTP behind Cloudflare | **Decision: keep mandatory verified HTTPS origin for public HTTPS/Cloudflare.** Plain HTTP fails closed on Origin/scheme validation and never issues Secure/HSTS; HTTP-behind-proxy would need explicit trusted proxy mode/key derivation and adds permanent trust surface; `rc` never trusts forwarded/`Cf-*` headers. Cloudflare edge trust documented; external OpenSSH+TLS documented where relay must not see plaintext. | `TestPublicHostNotAcceptedOnPlainHTTP`, `TestDaemonTLSEnrollmentAndVerification` |
 
 Non-blocking review observations accepted for manual/browser acceptance: no real
@@ -140,33 +107,33 @@ behavior depends on iOS Safari. No unresolved reviewer disagreement remains.
 
 | ID | Source | Finding | Status / fix | Regression tests |
 | --- | --- | --- | --- | --- |
-| D-01 | Luna | `launchctl print` operational errors treated as job absent; Stop/Uninstall could proceed while unknown/loaded | Fixed: `launchd.loadState()` classifies only documented not-found markers as absent; all other errors propagate through Install/Start/Stop/Restart/Uninstall/bootout verification | `TestLaunchdPrintErrorFailsClosed`, `TestLaunchdBootoutFailureFailsClosed`, lifecycle test |
-| D-02/N3 | Luna/Muse | `--purge` only lexically blocked few roots; symlinks/`/private/tmp`/cwd broad dirs could be targeted; stale socket UX trap | Fixed: canonicalize paths/symlinks, reject roots/home/cwd ancestors/broad system dirs, require dedicated rc leaf under home or temp roots, reject symlinked data dir, distinguish stale socket when flock free, 6 s wait; docs recovery | `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestWaitForDaemonGoneStaleSocket` |
-| D-03 | Luna | Failed enrollment persistence consumed valid pairing code | Fixed: restore enrollment entry and dirty state on failure; code retryable | `TestConsumeEnrollmentRollbackOnPersistenceFailure` |
-| D-04 | Luna | Failed throttled LastSeen persistence left memory ahead of disk | Fixed: restore timestamp/dirty flag on save failure | `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
-| D-05/N1 | Luna/Muse | Unix-socket listen failure leaked daemon flock | Fixed: `cleanup()` on every Start failure path including unix listen | `TestDaemonStartReleasesLockOnUnixListenFailure` |
-| D-06 | Luna | Post-create tmux metadata failure/mismatch left created session alive | Fixed: cleanup exact newly created session ID on MarkManaged/metadata/mismatch failures | `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
-| D-07 | Luna | Cloudflare quick start did not pin Host header required by Origin validation | Fixed docs: sample includes `httpHostHeader: rc.example.com` (with port note), explicit TLS/Host/Origin validation step; no forwarded-header trust kept | `TestDaemonTLSEnrollmentAndVerification` (Origin/Host mismatch => 403), `TestPublicHostNotAcceptedOnPlainHTTP` |
-| D-08 | Luna | README/PLAN claimed automated sshd/cloudflared transport test that was removed | Fixed docs: removed stale claims; explicitly manual external tunnel validation checklist; no in-process supervision/test claimed | Documentation audit; `rg` no stale test claims |
-| D-09 | Luna/Muse | In-flight SSE write can complete after revoke call returns | Accepted/documented residual (at most one pre-revocation snapshot; queued snapshots blocked; no strict write-cancel linearization claimed). See SECURITY/STATE limitations | `TestSSENoSensitiveSnapshotAfterRevoke`, existing revocation/expiry tests |
-| D-10 | Luna | Nested tmux only helper-level tested | Improved: `AttachSession` executes fake tmux with/without TMUX and verifies actual `switch-client`/`attach-session` argv/env; real pty/device nested client remains manual acceptance (external); no defect observed | `TestAttachSessionExecutesSwitchClientInTmux`, `TestAttachArgsNestedTmux` |
-| N2 | Muse | `Stop` released socket/flock before state flush | Fixed: `store.Flush()` while flock still held, then remove socket/release lock; dedicated blocked-flush test proves lock/socket ownership cannot be released first | `TestDaemonStopFlushesBeforeUnlock`, shutdown tests |
-| R1–R7 | Muse/Luna | Micro-race/residual notes (share removal vs input, `__exec` parent not pinned to RunDir/loader vars, shared connection sem, chmod window, install writes before bootout, dedupe API semantic change) | Evaluated/accepted within documented single-user/same-user trust model; SSE write and share/unshare in-flight exceptions documented; no new feature added | Documented in SECURITY/STATE |
+| D-01 | Reviewer B | `launchctl print` operational errors treated as job absent; Stop/Uninstall could proceed while unknown/loaded | Fixed: `launchd.loadState()` classifies only documented not-found markers as absent; all other errors propagate through Install/Start/Stop/Restart/Uninstall/bootout verification | `TestLaunchdPrintErrorFailsClosed`, `TestLaunchdBootoutFailureFailsClosed`, lifecycle test |
+| D-02/N3 | Reviewer A/B | `--purge` only lexically blocked few roots; symlinks/`/private/tmp`/cwd broad dirs could be targeted; stale socket UX trap | Fixed: canonicalize paths/symlinks, reject roots/home/cwd ancestors/broad system dirs, require dedicated rc leaf under home or temp roots, reject symlinked data dir, distinguish stale socket when flock free, 6 s wait; docs recovery | `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestWaitForDaemonGoneStaleSocket` |
+| D-03 | Reviewer B | Failed enrollment persistence consumed valid pairing code | Fixed: restore enrollment entry and dirty state on failure; code retryable | `TestConsumeEnrollmentRollbackOnPersistenceFailure` |
+| D-04 | Reviewer B | Failed throttled LastSeen persistence left memory ahead of disk | Fixed: restore timestamp/dirty flag on save failure | `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
+| D-05/N1 | Reviewer A/B | Unix-socket listen failure leaked daemon flock | Fixed: `cleanup()` on every Start failure path including unix listen | `TestDaemonStartReleasesLockOnUnixListenFailure` |
+| D-06 | Reviewer B | Post-create tmux metadata failure/mismatch left created session alive | Fixed: cleanup exact newly created session ID on MarkManaged/metadata/mismatch failures | `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
+| D-07 | Reviewer B | Cloudflare quick start did not pin Host header required by Origin validation | Fixed docs: sample includes `httpHostHeader: rc.example.com` (with port note), explicit TLS/Host/Origin validation step; no forwarded-header trust kept | `TestDaemonTLSEnrollmentAndVerification` (Origin/Host mismatch => 403), `TestPublicHostNotAcceptedOnPlainHTTP` |
+| D-08 | Reviewer B | README/PLAN claimed automated sshd/cloudflared transport test that was removed | Fixed docs: removed stale claims; explicitly manual external tunnel validation checklist; no in-process supervision/test claimed | Documentation audit; `rg` no stale test claims |
+| D-09 | Reviewer A/B | In-flight SSE write can complete after revoke call returns | Accepted/documented residual (at most one pre-revocation snapshot; queued snapshots blocked; no strict write-cancel linearization claimed). See SECURITY/STATE limitations | `TestSSENoSensitiveSnapshotAfterRevoke`, existing revocation/expiry tests |
+| D-10 | Reviewer B | Nested tmux only helper-level tested | Improved: `AttachSession` executes fake tmux with/without TMUX and verifies actual `switch-client`/`attach-session` argv/env; real pty/device nested client remains manual acceptance (external); no defect observed | `TestAttachSessionExecutesSwitchClientInTmux`, `TestAttachArgsNestedTmux` |
+| N2 | Reviewer A | `Stop` released socket/flock before state flush | Fixed: `store.Flush()` while flock still held, then remove socket/release lock; dedicated blocked-flush test proves lock/socket ownership cannot be released first | `TestDaemonStopFlushesBeforeUnlock`, shutdown tests |
+| R1–R7 | Reviewer A/B | Micro-race/residual notes (share removal vs input, `__exec` parent not pinned to RunDir/loader vars, shared connection sem, chmod window, install writes before bootout, dedupe API semantic change) | Evaluated/accepted within documented single-user/same-user trust model; SSE write and share/unshare in-flight exceptions documented; no new feature added | Documented in SECURITY/STATE |
 
 
 ### Final delta review findings (cycle 3) and remediation
 
 | ID | Source | Finding | Status / fix | Regression tests |
 | --- | --- | --- | --- | --- |
-| F-11 | Luna | `waitForDaemonGone` treated absent admin socket as daemon-gone without checking daemon flock (startup/socket-removal window, `stop`/`uninstall --purge`) | Fixed: lock-aware wait checks `daemonLockHeld(dataDir)` first (no file/dir creation), keeps waiting while held, validates stale socket type/perms/owner fail-closed, fails at deadline; `Uninstall` keeps files/data while lock held | `TestWaitForDaemonGoneStaleSocket`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestWaitForDaemonHelpers` |
-| F-12 | Luna | Outer wait deadlines did not bound hanging Unix-socket admin requests (10 s client timeout per attempt) | Fixed: `adminClient.doContext` with per-attempt context derived from remaining outer deadline for `waitForDaemon`; `waitForDaemonGone` uses lock polling with deadline-bounded sleeps | `TestWaitHelpersBoundedWithHangingSocket` |
-| F-13/F-final-2 | Luna/Muse | Unsafe purge target rejected only after LaunchAgent/binary removal (partial uninstall); custom `RC_HOME` restriction undocumented | Fixed: `validatePurgePath` preflight runs before any uninstall removal; `safeRemoveDataDir` uses same validator; purge allowlist/refusal documented in README/SECURITY | `TestUninstallPurgePreflightPreservesInstall`, `TestSafeRemoveDataDirRefusesUnsafePaths` |
-| F-14/F-final-3 | Luna/Muse | PLAN still claimed removed disposable loopback sshd validation; SECURITY stale pending/purge descriptions | Fixed: PLAN separates TLS/mock tests from manual external Cloudflare/OpenSSH checks; SECURITY/STATE aligned; documentation audit test pins no stale sshd/cloudflared test claim | `TestDocsDoNotClaimRemovedSSHIntegration` |
-| F-final-1 | Muse | `safeRemoveDataDir` symlink refusal bypass via trailing `/` or `/.` for direct callers (production `RC_HOME` was already cleaned) | Fixed: `validatePurgePath` applies `filepath.Clean` before `Lstat` symlink check; test covers `link`, `link/`, `link/.` and target survival | `TestSafeRemoveDataDirRefusesUnsafePaths` |
-| F-final-4 | Muse | Test-strength claims: attach env unasserted, `MarkManaged` failure subcase missing, TLS error body not asserted, N2 ordering untested | Fixed: fake attach logs/asserts `TMUX` propagation; added `MarkManaged`-failure cleanup subcase; TLS 403 tests assert `invalid origin` body; added blocked-flush ordering test | `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonStopFlushesBeforeUnlock` |
-| F-delta-1 | Muse cycle 4 | Symlink purge test fixture pointed at `/private/tmp`, so it passed even if Clean-before-Lstat was removed | Fixed: added approved-leaf `rc-victim` fixture behind symlink; verifies refusal for `link`, `link/`, `link/.` and target marker survival | `TestSafeRemoveDataDirRefusesUnsafePaths` |
-| F-delta-2 | Muse cycle 4 | Same-user unlink of daemon.lock can hide live daemon from wait helper | Accepted same-user tamper residual (no new boundary vs killing daemon/reading state); documented in SECURITY | Documentation only |
-| N-01 | Luna cycle 4 | Hanging-wait timing assertion allowed 1500ms for 150ms outer deadline | Tightened both wait assertions to 750ms; still catches old 1s/10s regressions | `TestWaitHelpersBoundedWithHangingSocket` |
+| F-11 | Reviewer B | `waitForDaemonGone` treated absent admin socket as daemon-gone without checking daemon flock (startup/socket-removal window, `stop`/`uninstall --purge`) | Fixed: lock-aware wait checks `daemonLockHeld(dataDir)` first (no file/dir creation), keeps waiting while held, validates stale socket type/perms/owner fail-closed, fails at deadline; `Uninstall` keeps files/data while lock held | `TestWaitForDaemonGoneStaleSocket`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestWaitForDaemonHelpers` |
+| F-12 | Reviewer B | Outer wait deadlines did not bound hanging Unix-socket admin requests (10 s client timeout per attempt) | Fixed: `adminClient.doContext` with per-attempt context derived from remaining outer deadline for `waitForDaemon`; `waitForDaemonGone` uses lock polling with deadline-bounded sleeps | `TestWaitHelpersBoundedWithHangingSocket` |
+| F-13/F-final-2 | Reviewer A/B | Unsafe purge target rejected only after LaunchAgent/binary removal (partial uninstall); custom `RC_HOME` restriction undocumented | Fixed: `validatePurgePath` preflight runs before any uninstall removal; `safeRemoveDataDir` uses same validator; purge allowlist/refusal documented in README/SECURITY | `TestUninstallPurgePreflightPreservesInstall`, `TestSafeRemoveDataDirRefusesUnsafePaths` |
+| F-14/F-final-3 | Reviewer A/B | PLAN still claimed removed disposable loopback sshd validation; SECURITY stale pending/purge descriptions | Fixed: PLAN separates TLS/mock tests from manual external Cloudflare/OpenSSH checks; SECURITY/STATE aligned; documentation audit test pins no stale sshd/cloudflared test claim | `TestDocsDoNotClaimRemovedSSHIntegration` |
+| F-final-1 | Reviewer A | `safeRemoveDataDir` symlink refusal bypass via trailing `/` or `/.` for direct callers (production `RC_HOME` was already cleaned) | Fixed: `validatePurgePath` applies `filepath.Clean` before `Lstat` symlink check; test covers `link`, `link/`, `link/.` and target survival | `TestSafeRemoveDataDirRefusesUnsafePaths` |
+| F-final-4 | Reviewer A | Test-strength claims: attach env unasserted, `MarkManaged` failure subcase missing, TLS error body not asserted, N2 ordering untested | Fixed: fake attach logs/asserts `TMUX` propagation; added `MarkManaged`-failure cleanup subcase; TLS 403 tests assert `invalid origin` body; added blocked-flush ordering test | `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonStopFlushesBeforeUnlock` |
+| F-delta-1 | Reviewer A cycle 4 | Symlink purge test fixture pointed at `/private/tmp`, so it passed even if Clean-before-Lstat was removed | Fixed: added approved-leaf `rc-victim` fixture behind symlink; verifies refusal for `link`, `link/`, `link/.` and target marker survival | `TestSafeRemoveDataDirRefusesUnsafePaths` |
+| F-delta-2 | Reviewer A cycle 4 | Same-user unlink of daemon.lock can hide live daemon from wait helper | Accepted same-user tamper residual (no new boundary vs killing daemon/reading state); documented in SECURITY | Documentation only |
+| N-01 | Reviewer B cycle 4 | Hanging-wait timing assertion allowed 1500ms for 150ms outer deadline | Tightened both wait assertions to 750ms; still catches old 1s/10s regressions | `TestWaitHelpersBoundedWithHangingSocket` |
 
 
 ## Environment
@@ -325,10 +292,10 @@ sampled separately):
 
 ## Known limitations / remainders
 
-- Independent Muse/Luna review cycles 1-4 are complete: Muse final **PASS**;
-  Luna final **CONDITIONAL PASS** with no release-blocking code defect. Manual
-  Mac + Cloudflare Tunnel + iPhone end-to-end acceptance remains the external
-  deployment gate; public deployment not approved.
+- Independent review cycles are complete (final verdicts PASS /
+  CONDITIONAL PASS, no release-blocking code defect). Manual Mac + Cloudflare
+  Tunnel + iPhone acceptance has passed; publication awaits the maintainer's
+  explicit approval and has not happened yet.
 - No WebAuthn/passkeys or built-in QR encoder; persistent HttpOnly cookie
   protected by Safari/phone passcode/biometrics.
 - No built-in tunnel supervisor: Cloudflare Tunnel and external OpenSSH services
@@ -367,15 +334,13 @@ sampled separately):
 
 ## Reviewer handoff (ready for manual acceptance)
 
-- Candidate is on local `main`; review artifacts for cycles 1-4 are preserved
-  outside the repo under `rc-reviews/`. No push/public deployment.
-- Cycle-4 Muse verdict **PASS**; Luna verdict **CONDITIONAL PASS** with no
-  release-blocking code defect. F-delta-1 and N-01 were fixed in the final
-  test/doc commit; F-delta-2 is an accepted same-user tamper residual documented
-  in SECURITY. D-09 in-flight SSE write remains an explicit documented residual,
-  not strict no-write-after-return.
+- Candidate is on local `main`; review artifacts are preserved outside the
+  repo in a local (untracked) review workspace. No push/public deployment.
+- Pre-freeze confirmation cycle: PASS / CONDITIONAL PASS with no
+  release-blocking code defect. The same-user daemon.lock unlink residual
+  and the in-flight SSE write are accepted/documented in SECURITY, not
+  strict no-write-after-return.
 - Manual Mac + Cloudflare Tunnel + iPhone/Safari acceptance remains the user's
   final gate; external `cloudflared`/`sshd` are not installed or supervised by
-  rc. Post-audit finalization (secret-transport wording, directory sync,
-  single-pass ANSI, browser harness, docs) is committed on `main` but NOT tagged
-  or published yet; it still needs real-iPhone acceptance and a delta review.
+  rc. Post-audit finalization and the final-review fixes are committed on
+  `main` but NOT tagged or published yet; real-iPhone acceptance has passed.
