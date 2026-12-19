@@ -161,6 +161,23 @@ async function showMacFingerprint(macPubB64u) {
         return;
       }
       if (verdict === 'unsupported' && macPub) {
+        // Persist the device ID before offering Continue: without it the
+        // stored key can never sign (signPop needs the ID) and the device
+        // would loop on lost-key guidance. Failure here is enrollment-
+        // critical, exactly like the verified path below.
+        try {
+          const did = res.headers.get('X-RC-Device-Id');
+          if (deviceKey && did) {
+            deviceKey.record.deviceID = did;
+            await idbPut(deviceKey.db, KEY_ID, deviceKey.record);
+          } else if (deviceKey) {
+            throw new Error('missing device id');
+          }
+        } catch (_) {
+          setErrorText('Enrolled, but the device key record could not be saved in this browser. Run rc pair on the Mac and enroll again from this browser.');
+          btn.disabled = false;
+          return;
+        }
         setStatus('Enrolled, but this browser cannot verify the Mac identity signature (Ed25519 unsupported here). Click “Continue anyway” to proceed over TLS without identity pinning.', 'warn');
         btn.textContent = 'Continue anyway';
         btn.disabled = false;

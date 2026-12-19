@@ -260,15 +260,35 @@
     await popReady;
     if (!popKey || !popDeviceID) return null;
     const deviceID = popDeviceID;
+    // Error taxonomy for callers:
+    // - authRequired: the server rejected authentication (challenge 401) or
+    //   the local key cannot sign. Callers tear down and show auth guidance.
+    // - popTransport: transient challenge failure (429/503/network/garbage
+    //   response). Callers must NOT fall through to an unsigned request.
+    let chal;
     try {
       const chalRes = await fetch('/api/challenge');
+      if (chalRes.status === 401) {
+        const err = new Error('challenge unauthorized');
+        err.authRequired = true;
+        err.popRequired = chalRes.headers.get('X-RC-PoP-Required') === '1';
+        throw err;
+      }
       if (!chalRes.ok) {
         const err = new Error('challenge failed');
         err.popTransport = true;
         err.httpStatus = chalRes.status;
         throw err;
       }
-      const chal = await chalRes.json();
+      chal = await chalRes.json();
+    } catch (err) {
+      if (err && (err.popTransport || err.authRequired)) throw err;
+      const wrapped = new Error('signing challenge failed');
+      wrapped.popTransport = true;
+      wrapped.cause = err;
+      throw wrapped;
+    }
+    try {
       const enc = new TextEncoder();
       const bodyHashBuf = await crypto.subtle.digest('SHA-256', enc.encode(bodyStr || ''));
       const bodyHash = Array.from(new Uint8Array(bodyHashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -280,9 +300,9 @@
         'X-RC-Pop-Sig': b64uEncode(sig),
       };
     } catch (err) {
-      if (err && err.popTransport) throw err;
-      const wrapped = new Error('signing challenge failed');
-      wrapped.popTransport = true;
+      const wrapped = new Error('local signing failed');
+      wrapped.authRequired = true;
+      wrapped.popRequired = true;
       wrapped.cause = err;
       throw wrapped;
     }
@@ -298,6 +318,12 @@
         });
       }
     } catch (err) {
+      if (err && err.authRequired) {
+        teardown();
+        clearSelectState();
+        setNotice(authFailureNotice(!!err.popRequired));
+        throw new Error('Authentication required');
+      }
       // A bound device that cannot obtain a challenge (429/503/network)
       // must not fall through to an unsigned request: that would 401 and
       // falsely report a lost device key. Surface a transient error; the
@@ -898,6 +924,13 @@
           const popHeaders = await signPop(signedPath, 'GET', '');
           if (popHeaders) headers = popHeaders;
         } catch (err) {
+          if (err && err.authRequired) {
+            if (streamDead()) return;
+            teardown();
+            clearSelectState();
+            setNotice(authFailureNotice(!!err.popRequired));
+            return;
+          }
           if (err && err.popTransport && popKey) {
             if (streamDead()) return;
             setStatus('reconnecting…', 'warn');
@@ -1367,6 +1400,12 @@
         const popHeaders = await signPop(path, 'POST', bodyStr);
         if (popHeaders) Object.assign(headers, popHeaders);
       } catch (err) {
+        if (err && err.authRequired) {
+          teardown();
+          clearSelectState();
+          setNotice(authFailureNotice(!!err.popRequired));
+          return { ok: false, uncertain: false };
+        }
         if (err && err.popTransport && popKey) {
           setError('Not sent: could not obtain a signing challenge from the server. Nothing was submitted — check the connection and retry.');
           return { ok: false };
