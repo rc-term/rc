@@ -34,6 +34,7 @@
   let retryDelay = 1000;
   let snapshotText = '';
   let snapshotPlain = '';
+  let snapshotAnalysis = null;
   let bracketedPaste = false;
   let busy = false;
   let firstSnapshot = true;
@@ -118,11 +119,10 @@
     terminal.classList.toggle('nowrap', !wrapOn);
     wrapBtn.textContent = wrapOn ? 'Wrap: on' : 'Wrap: off';
     wrapBtn.setAttribute('aria-pressed', wrapOn ? 'true' : 'false');
-    if (snapshotText) {
+    if (snapshotText && snapshotAnalysis) {
       const top = terminal.scrollTop;
-      const shown = displayText(snapshotText);
-      renderTerminal(shown);
-      setScrollTop(followOutput ? lastContentScrollTop(shown) : top);
+      const stats = renderAnalysis(snapshotAnalysis, snapshotText);
+      setScrollTop(followOutput ? lastContentScrollTop(stats) : top);
     }
   }
 
@@ -145,15 +145,33 @@
     terminal.scrollTop = v;
   }
 
-  function lastContentScrollTop(text) {
+  function lastContentScrollTop(stats) {
     // Use the real laid-out height (wrapped lines count multiple visual
     // rows), minus trailing blank rows from the capture padding.
-    const lines = text.split('\n');
-    let trailing = 0;
-    for (let i = lines.length - 1; i >= 0 && stripANSI(lines[i]).trim() === ''; i--) trailing++;
-    if (trailing >= lines.length) return 0;
+    if (!stats || stats.trailing >= stats.total) return 0;
     const lh = parseFloat(getComputedStyle(terminal).lineHeight) || 17;
-    return Math.max(0, terminal.scrollHeight - terminal.clientHeight - trailing * lh);
+    return Math.max(0, terminal.scrollHeight - terminal.clientHeight - stats.trailing * lh);
+  }
+
+  // Renders one analyzed snapshot once (segments path) or via the legacy
+  // string transform when the segment bound was exceeded; returns the
+  // displayed line stats used for scroll positioning.
+  function renderAnalysis(analysis, text) {
+    const shown = displaySegments(analysis, wrapOn);
+    if (shown) {
+      renderSegments(shown);
+      return segmentLineStats(shown);
+    }
+    const shownText = displayText(text);
+    renderTerminal(shownText);
+    return textLineStats(shownText);
+  }
+
+  function scrollToLastContent() {
+    if (!snapshotText || !snapshotAnalysis) return;
+    const shown = displaySegments(snapshotAnalysis, wrapOn);
+    const stats = shown ? segmentLineStats(shown) : textLineStats(displayText(snapshotText));
+    setScrollTop(lastContentScrollTop(stats));
   }
 
   function newRequestId() {
@@ -385,6 +403,118 @@
     return out;
   }
 
+  // Single-pass snapshot analysis: one parseANSIRuns call derives both the
+  // styled segments and the exact plain text used for copying, so a snapshot
+  // is never re-parsed per line or again for rendering. When the segment
+  // bound is exceeded, segments is null and the plain text comes from the
+  // bounded regex fallback in stripANSI; callers then use the string path.
+  function analyzeSnapshot(text) {
+    const segs = parseANSIRuns(text);
+    if (!segs) return { segments: null, plain: stripANSI(text) };
+    return { segments: segs, plain: plainFromSegments(segs) };
+  }
+
+  function plainFromSegments(segs) {
+    let out = '';
+    for (const seg of segs) out += seg.t;
+    return out;
+  }
+
+  function splitSegmentsIntoLines(segs) {
+    const lines = [[]];
+    for (const seg of segs) {
+      const parts = seg.t.split('\n');
+      for (let k = 0; k < parts.length; k++) {
+        if (k > 0) lines.push([]);
+        if (parts[k]) lines[lines.length - 1].push({ t: parts[k], key: seg.key, style: seg.style });
+      }
+    }
+    return lines;
+  }
+
+  function truncateSegmentLine(pieces, maxVisible) {
+    const out = [];
+    let visible = 0;
+    for (const p of pieces) {
+      if (visible >= maxVisible) break;
+      if (p.t.length <= maxVisible - visible) {
+        out.push(p);
+        visible += p.t.length;
+      } else {
+        out.push({ t: p.t.slice(0, maxVisible - visible), key: p.key, style: p.style });
+        visible = maxVisible;
+      }
+    }
+    while (out.length) {
+      const last = out[out.length - 1];
+      const trimmed = last.t.replace(/ +$/, '');
+      if (trimmed === last.t) break;
+      if (trimmed) {
+        out[out.length - 1] = { t: trimmed, key: last.key, style: last.style };
+        break;
+      }
+      out.pop();
+    }
+    out.push({ t: ' \u2026', key: '', style: null });
+    return out;
+  }
+
+  // Display-only transform on already-parsed segments (wrap mode): collapse
+  // runs of blank lines and clamp long decorative separators, mirroring
+  // displayText. The analysis plain text (used for copying) is untouched.
+  // Returns null when the analysis has no segments (string fallback path).
+  function displaySegments(analysis, wrap) {
+    if (!analysis || !analysis.segments) return null;
+    if (!wrap) {
+      return analysis.segments.map((s) => (s.t.indexOf('\t') >= 0
+        ? { t: s.t.replace(/\t/g, '  '), key: s.key, style: s.style }
+        : s));
+    }
+    const lines = splitSegmentsIntoLines(analysis.segments);
+    const out = [];
+    let blanks = 0;
+    for (let li = 0; li < lines.length; li++) {
+      const pieces = lines[li];
+      let plain = '';
+      for (const p of pieces) plain += p.t;
+      if (li > 0) out.push({ t: '\n', key: '', style: null });
+      if (/^\s*$/.test(plain)) {
+        blanks += 1;
+        if (blanks > 1) out.pop();
+        else out.push.apply(out, pieces);
+        continue;
+      }
+      blanks = 0;
+      if (plain.length > 44 && /^\s*[-=_~*#+]{10,}\s*$/.test(plain)) {
+        out.push.apply(out, truncateSegmentLine(pieces, 44));
+      } else {
+        out.push.apply(out, pieces);
+      }
+    }
+    return out;
+  }
+
+  function segmentLineStats(segs) {
+    const lines = splitSegmentsIntoLines(segs);
+    let trailing = 0;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let blank = true;
+      for (const p of lines[i]) {
+        if (p.t.trim() !== '') { blank = false; break; }
+      }
+      if (!blank) break;
+      trailing += 1;
+    }
+    return { trailing: trailing, total: lines.length };
+  }
+
+  function textLineStats(text) {
+    const lines = text.split('\n');
+    let trailing = 0;
+    for (let i = lines.length - 1; i >= 0 && stripANSI(lines[i]).trim() === ''; i--) trailing++;
+    return { trailing: trailing, total: lines.length };
+  }
+
   function renderTerminal(raw) {
     if (raw.indexOf('\x1b') < 0) {
       terminal.textContent = raw;
@@ -395,6 +525,10 @@
       terminal.textContent = stripANSI(raw);
       return;
     }
+    renderSegments(segs);
+  }
+
+  function renderSegments(segs) {
     const frag = document.createDocumentFragment();
     for (const seg of segs) {
       if (!seg.style) {
@@ -480,21 +614,23 @@
     const text = typeof snap.text === 'string' ? snap.text : '';
     const oldTop = terminal.scrollTop;
     snapshotText = text;
-    snapshotPlain = stripANSI(text);
-    const shown = displayText(text);
-    renderTerminal(shown);
+    const analysis = analyzeSnapshot(text);
+    snapshotAnalysis = analysis;
+    snapshotPlain = analysis.plain;
+    const stats = renderAnalysis(analysis, text);
+    const bottomTop = lastContentScrollTop(stats);
     if (firstSnapshot) {
       if (reconnectScrollTop != null && !followOutput) {
         setScrollTop(reconnectScrollTop);
       } else {
         // Land on the last content line so trailing blank pane lines do
         // not push the latest output out of view.
-        setScrollTop(lastContentScrollTop(shown));
+        setScrollTop(bottomTop);
       }
       reconnectScrollTop = null;
       restoreScrollTop = null;
     } else if (followOutput) {
-      setScrollTop(lastContentScrollTop(shown));
+      setScrollTop(bottomTop);
     } else {
       setScrollTop(oldTop);
     }
@@ -566,7 +702,7 @@
   window.addEventListener('resize', () => {
     lastResizeAt = Date.now();
     if (followOutput && snapshotText) {
-      setScrollTop(lastContentScrollTop(displayText(snapshotText)));
+      scrollToLastContent();
     }
     updateJumpBtn();
   });
@@ -578,6 +714,7 @@
     pendingSnapshot = null;
     bracketedPaste = false;
     snapshotText = '';
+    snapshotAnalysis = null;
     terminal.textContent = '';
     terminalMeta.textContent = 'Connecting…';
     setError('');
@@ -786,7 +923,7 @@
       updateFollowButton();
       savePrefsNow();
     }
-    setScrollTop(lastContentScrollTop(displayText(snapshotText)));
+    scrollToLastContent();
     flushPending();
   });
 
@@ -802,7 +939,7 @@
     updateFollowButton();
     savePrefsNow();
     if (followOutput) {
-      setScrollTop(lastContentScrollTop(displayText(snapshotText)));
+      scrollToLastContent();
       flushPending();
     }
   });
