@@ -69,6 +69,17 @@ func (s *WebServer) consumePoPChallenge(nonce, deviceID string) bool {
 	return e.deviceID == deviceID && time.Now().Before(e.exp)
 }
 
+// popRequestPath is the path (plus query, when present) bound into the PoP
+// signature, so a proof minted for one URL cannot be replayed against a
+// different query string. The client signs the exact path string it fetches.
+func popRequestPath(r *http.Request) string {
+	p := r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		p += "?" + r.URL.RawQuery
+	}
+	return p
+}
+
 func popCanonicalDigest(method, path, bodyHashHex, deviceID, nonceB64u, bootB64u string) []byte {
 	h := sha256.New()
 	h.Write([]byte(popDomain + "\n" + method + "\n" + path + "\n" + bodyHashHex + "\n" + deviceID + "\n" + nonceB64u + "\n" + bootB64u))
@@ -129,6 +140,6 @@ func (s *WebServer) verifyPoP(r *http.Request, device Device, bodyHashHex string
 	}
 	rNum := new(big.Int).SetBytes(sig[:32])
 	sNum := new(big.Int).SetBytes(sig[32:])
-	digest := popCanonicalDigest(r.Method, r.URL.Path, bodyHashHex, device.ID, nonce, boot)
+	digest := popCanonicalDigest(r.Method, popRequestPath(r), bodyHashHex, device.ID, nonce, boot)
 	return ecdsa.Verify(pub, digest, rNum, sNum)
 }

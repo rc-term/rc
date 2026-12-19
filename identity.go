@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -23,6 +24,9 @@ func loadOrCreateMacIdentity(path string) (ed25519.PrivateKey, error) {
 		if len(data) != ed25519.PrivateKeySize {
 			return nil, fmt.Errorf("mac identity file %s is corrupt (want %d bytes)", path, ed25519.PrivateKeySize)
 		}
+		if err := validateMacIdentityBytes(data); err != nil {
+			return nil, fmt.Errorf("mac identity file %s is corrupt: %w", path, err)
+		}
 		if info, serr := os.Stat(path); serr == nil && info.Mode().Perm()&0o077 != 0 {
 			if cerr := os.Chmod(path, 0o600); cerr != nil {
 				return nil, fmt.Errorf("tighten mac identity file permissions: %w", cerr)
@@ -41,6 +45,20 @@ func loadOrCreateMacIdentity(path string) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("store mac identity: %w", err)
 	}
 	return priv, nil
+}
+
+// validateMacIdentityBytes checks that the stored public half matches the
+// seed half, so a corrupted-but-right-length file fails loudly at load
+// instead of producing signatures every phone rejects.
+func validateMacIdentityBytes(data []byte) error {
+	if len(data) != ed25519.PrivateKeySize {
+		return fmt.Errorf("want %d bytes", ed25519.PrivateKeySize)
+	}
+	derived := ed25519.NewKeyFromSeed(data[:ed25519.SeedSize])
+	if subtle.ConstantTimeCompare(derived[ed25519.SeedSize:], data[ed25519.SeedSize:]) != 1 {
+		return errors.New("public half does not match seed")
+	}
+	return nil
 }
 
 func macPublicKeyB64u(priv ed25519.PrivateKey) string {

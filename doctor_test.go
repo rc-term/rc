@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,16 +17,17 @@ func doctorPaths(t *testing.T) Paths {
 	t.Helper()
 	dir := shortTempDir(t)
 	return Paths{
-		DataDir: dir,
-		Config:  filepath.Join(dir, "config.json"),
-		State:   filepath.Join(dir, "state.json"),
-		RunDir:  filepath.Join(dir, "run"),
-		Socket:  filepath.Join(dir, "rc.sock"),
-		Log:     filepath.Join(dir, "daemon.log"),
-		BinDir:  filepath.Join(dir, "bin"),
-		Bin:     filepath.Join(dir, "bin", "rc"),
-		Plist:   filepath.Join(dir, DefaultLabel+".plist"),
-		Label:   DefaultLabel,
+		DataDir:     dir,
+		Config:      filepath.Join(dir, "config.json"),
+		State:       filepath.Join(dir, "state.json"),
+		RunDir:      filepath.Join(dir, "run"),
+		Socket:      filepath.Join(dir, "rc.sock"),
+		MacIdentity: filepath.Join(dir, "mac-identity.key"),
+		Log:         filepath.Join(dir, "daemon.log"),
+		BinDir:      filepath.Join(dir, "bin"),
+		Bin:         filepath.Join(dir, "bin", "rc"),
+		Plist:       filepath.Join(dir, DefaultLabel+".plist"),
+		Label:       DefaultLabel,
 	}
 }
 
@@ -165,4 +168,97 @@ func TestDoctorTLSValidation(t *testing.T) {
 		t.Fatalf("overly open TLS key doctor code=%d out=%s", code, out)
 	}
 	_ = os.Chmod(cert.keyPath, 0o600)
+}
+
+func doctorWithDevices(t *testing.T, mutate func(*Config), legacy, withKey bool) Paths {
+	t.Helper()
+	paths := doctorPaths(t)
+	cfg := DefaultConfig()
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	if err := saveConfig(paths.Config, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(paths.State, defaultDeviceTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy {
+		capability, secret, _, err := st.CreateEnrollment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.ConsumeEnrollment(capability, secret, "legacy-phone"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withKey {
+		_, pubkey := testDeviceKey(t)
+		capability, secret, _, err := st.CreateEnrollment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.ConsumeEnrollmentWithPubkey(capability, secret, "pop-phone", pubkey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+func TestDoctorPoPMatrix(t *testing.T) {
+	// Default config (require_pop off) with a legacy cookie-only device:
+	// doctor must surface the downgrade surface informationally.
+	paths := doctorWithDevices(t, nil, true, false)
+	code, out, _ := runDoctorBuffers(paths)
+	if code != 0 || !strings.Contains(out, "cookie-only: a stolen cookie alone grants access") {
+		t.Fatalf("legacy default doctor code=%d out=%s", code, out)
+	}
+	if !strings.Contains(out, "OK   mac identity") {
+		t.Fatalf("doctor missing mac identity OK line:\n%s", out)
+	}
+
+	// require_pop on with a legacy device: locked-out wording.
+	paths = doctorWithDevices(t, func(c *Config) { c.RequirePoP = true }, true, false)
+	code, out, _ = runDoctorBuffers(paths)
+	if code != 0 || !strings.Contains(out, "locked out until re-paired") {
+		t.Fatalf("legacy require_pop doctor code=%d out=%s", code, out)
+	}
+	if !strings.Contains(out, "OK   proof-of-possession") {
+		t.Fatalf("doctor missing require_pop OK line:\n%s", out)
+	}
+
+	// require_pop on behind a TLS-terminating reverse proxy: relay WARN,
+	// and no contradictory plain OK line for proof-of-possession.
+	paths = doctorWithDevices(t, func(c *Config) {
+		c.RequirePoP = true
+		c.ReverseProxy = true
+		c.PublicURL = "https://rc.example.com"
+		c.PublicHosts = []string{"rc.example.com"}
+	}, false, true)
+	code, out, _ = runDoctorBuffers(paths)
+	if code != 0 || !strings.Contains(out, "WARN relay-confidentiality") {
+		t.Fatalf("reverse_proxy+require_pop doctor code=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "OK   proof-of-possession") {
+		t.Fatalf("doctor prints contradictory OK proof-of-possession line:\n%s", out)
+	}
+
+	// Corrupt Mac identity (seed/public mismatch) is a FAIL.
+	paths = doctorWithDevices(t, nil, false, false)
+	bad := make([]byte, ed25519.PrivateKeySize)
+	if _, err := rand.Read(bad); err != nil {
+		t.Fatal(err)
+	}
+	bad[ed25519.SeedSize] ^= 0xff
+	if err := os.WriteFile(paths.MacIdentity, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ = runDoctorBuffers(paths)
+	if code == 0 || !strings.Contains(out, "FAIL mac identity") {
+		t.Fatalf("corrupt identity doctor code=%d out=%s", code, out)
+	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -98,7 +99,7 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			r.line("WARN", "relay-confidentiality", "reverse_proxy mode trusts the terminating relay with plaintext and delivered JS; do not carry confidential sessions until opaque-TLS transport + require_pop are configured (see README)")
 		}
 	}
-	if cfgValid && cfg.RequirePoP {
+	if cfgValid && cfg.RequirePoP && !cfg.ReverseProxy {
 		r.line("OK", "proof-of-possession", "require_pop is on: paired devices must prove possession with their device key on every API request")
 	}
 
@@ -119,19 +120,35 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 				r.line("FAIL", "state", err.Error())
 			} else {
 				r.line("OK", "state", paths.State+" (0600)")
-				if cfgValid && cfg.RequirePoP {
-					legacy := 0
-					for _, d := range st.ListDevices() {
-						if !d.HasKey {
-							legacy++
-						}
+				legacy := 0
+				for _, d := range st.ListDevices() {
+					if !d.HasKey {
+						legacy++
 					}
-					if legacy > 0 {
-						r.line("WARN", "proof-of-possession", fmt.Sprintf("%d paired device(s) have no device key and are locked out until re-paired with rc pair", legacy))
-					}
+				}
+				if legacy > 0 && cfgValid && cfg.RequirePoP {
+					r.line("WARN", "proof-of-possession", fmt.Sprintf("%d paired device(s) have no device key and are locked out until re-paired with rc pair", legacy))
+				} else if legacy > 0 {
+					r.line("WARN", "proof-of-possession", fmt.Sprintf("%d paired device(s) have no device key (cookie-only: a stolen cookie alone grants access); re-pair with rc pair to bind device keys", legacy))
 				}
 			}
 		}
+	}
+
+	if info, err := os.Stat(paths.MacIdentity); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			r.line("WARN", "mac identity", paths.MacIdentity+" does not exist yet (created on first daemon start; losing it requires re-pairing devices)")
+		} else {
+			r.line("FAIL", "mac identity", err.Error())
+		}
+	} else if info.Mode().Perm()&0o077 != 0 {
+		r.line("FAIL", "mac identity", fmt.Sprintf("%s has permissions %o; require 0600 (chmod 600 %s)", paths.MacIdentity, info.Mode().Perm(), paths.MacIdentity))
+	} else if data, rerr := os.ReadFile(paths.MacIdentity); rerr != nil {
+		r.line("FAIL", "mac identity", rerr.Error())
+	} else if verr := validateMacIdentityBytes(data); verr != nil {
+		r.line("FAIL", "mac identity", "corrupt: "+verr.Error())
+	} else {
+		r.line("OK", "mac identity", fmt.Sprintf("%s (0600, fingerprint %s)", paths.MacIdentity, macFingerprint(macPublicKeyB64u(ed25519.PrivateKey(data)))))
 	}
 
 	running := false

@@ -267,4 +267,98 @@ func TestMacIdentityLoadOrCreate(t *testing.T) {
 	if _, err := loadOrCreateMacIdentity(path); err == nil {
 		t.Fatal("corrupt identity file accepted")
 	}
+	// Right length but seed/public halves inconsistent: also corrupt.
+	bad := make([]byte, ed25519.PrivateKeySize)
+	if _, err := rand.Read(bad); err != nil {
+		t.Fatal(err)
+	}
+	bad[ed25519.SeedSize] ^= 0xff // guarantee public-half mismatch
+	if err := os.WriteFile(path, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateMacIdentity(path); err == nil {
+		t.Fatal("identity with mismatched seed/public halves accepted")
+	}
+}
+
+func TestPoPTamperRejected(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	priv, pubkey := testDeviceKey(t)
+	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
+	if status != 200 {
+		t.Fatalf("enroll status=%d", status)
+	}
+	cookie := cookieFromHdr(t, hdr)
+	deviceID := hdr.Get("X-RC-Device-Id")
+
+	// Control: correctly signed request passes.
+	hdrs := signPoP(t, f, priv, deviceID, cookie, http.MethodGet, "/api/sessions", "")
+	if st, _, _ := f.get("/api/sessions", hdrs); st != 200 {
+		t.Fatalf("control signed status=%d want 200", st)
+	}
+	// Body tamper: proof minted for bodyA presented with bodyB.
+	bodyA := `{"text":"a"}`
+	bodyB := `{"text":"b"}`
+	hdrsBody := signPoP(t, f, priv, deviceID, cookie, http.MethodPost, "/api/sessions/nope/paste", bodyA)
+	if st, _, _ := f.post("/api/sessions/nope/paste", bodyB, hdrsBody); st != 401 {
+		t.Fatalf("body-tampered proof status=%d want 401", st)
+	}
+	// Method tamper (canonical): proof minted as GET presented as POST.
+	hdrsMethod := signPoP(t, f, priv, deviceID, cookie, http.MethodGet, "/api/sessions/nope/paste", bodyB)
+	if st, _, _ := f.post("/api/sessions/nope/paste", bodyB, hdrsMethod); st != 401 {
+		t.Fatalf("method-tampered proof status=%d want 401", st)
+	}
+	// Path tamper: proof minted for /api/sessions presented elsewhere.
+	hdrsPath := signPoP(t, f, priv, deviceID, cookie, http.MethodGet, "/api/sessions", "")
+	if st, _, _ := f.get("/api/sessions/nope", hdrsPath); st != 401 {
+		t.Fatalf("path-tampered proof status=%d want 401", st)
+	}
+	// Query tamper: proof minted without a query presented with one.
+	hdrsQuery := signPoP(t, f, priv, deviceID, cookie, http.MethodGet, "/api/sessions", "")
+	if st, _, _ := f.get("/api/sessions?probe=1", hdrsQuery); st != 401 {
+		t.Fatalf("query-tampered proof status=%d want 401", st)
+	}
+	// Query signed exactly as requested passes.
+	hdrsQueryOK := signPoP(t, f, priv, deviceID, cookie, http.MethodGet, "/api/sessions?probe=1", "")
+	if st, _, _ := f.get("/api/sessions?probe=1", hdrsQueryOK); st != 200 {
+		t.Fatalf("query-signed status=%d want 200", st)
+	}
+}
+
+func TestPoPChallengeRateLimitIsPerDevice(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	_, attackerPub := testDeviceKey(t)
+	_, victimPub := testDeviceKey(t)
+	status, ahdr, _ := enrollWithPubkey(t, f, attackerPub)
+	if status != 200 {
+		t.Fatalf("attacker enroll status=%d", status)
+	}
+	attackerCookie := cookieFromHdr(t, ahdr)
+	status, vhdr, _ := enrollWithPubkey(t, f, victimPub)
+	if status != 200 {
+		t.Fatalf("victim enroll status=%d", status)
+	}
+	victimCookie := cookieFromHdr(t, vhdr)
+
+	// Attacker floods its own challenge bucket until rate-limited.
+	saw429 := false
+	for i := 0; i < popRateLimit+20; i++ {
+		st, _, _ := f.get("/api/challenge", map[string]string{"Cookie": attackerCookie})
+		if st == 429 {
+			saw429 = true
+			break
+		}
+		if st != 200 {
+			t.Fatalf("attacker challenge #%d status=%d want 200/429", i, st)
+		}
+	}
+	if !saw429 {
+		t.Fatal("attacker challenge flood never hit the per-device limit")
+	}
+	// Victim (different device) is unaffected.
+	if st, _, _ := f.get("/api/challenge", map[string]string{"Cookie": victimCookie}); st != 200 {
+		t.Fatalf("victim challenge after attacker flood status=%d want 200", st)
+	}
 }

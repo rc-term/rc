@@ -674,7 +674,10 @@ func (s *WebServer) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if !s.limiter.Allow("pop-challenge", popRateLimit, popRateWindow) {
+	// Per-device bucket: one (possibly stolen) cookie must not exhaust the
+	// challenge budget and brick every other PoP-bound device. The global
+	// outstanding-challenge cap in issuePoPChallenge remains the backstop.
+	if !s.limiter.Allow("pop-challenge:"+ai.device.ID, popRateLimit, popRateWindow) {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "too many challenges")
 		return
