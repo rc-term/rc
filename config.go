@@ -26,7 +26,7 @@ const (
 	defaultMaxLines   = 2000
 	defaultMaxBytes   = 256 << 10
 	defaultMaxClients = 8
-	defaultDeviceTTL  = 90 * 24 * time.Hour
+	defaultDeviceTTL  = 10 * 24 * time.Hour
 	defaultMaxConns   = 64
 )
 

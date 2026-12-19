@@ -77,7 +77,7 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		cfg = c
 		cfgValid = true
 		r.line("OK", "config", fmt.Sprintf("%s (public_url=%s, listen=%s)", paths.Config, cfg.PublicURL, cfg.Listen))
-		if cfg.DeviceTTLDays > 90 {
+		if cfg.DeviceTTLDays > 30 {
 			r.line("WARN", "device ttl", fmt.Sprintf("%d days; long-lived bearer cookies increase revocation risk", cfg.DeviceTTLDays))
 		}
 	}

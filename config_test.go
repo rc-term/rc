@@ -194,3 +194,9 @@ func TestValidateConfigReverseProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultDeviceTTL(t *testing.T) {
+	if got := DefaultConfig().DeviceTTLDays; got != 10 {
+		t.Fatalf("default device TTL = %d days, want 10", got)
+	}
+}

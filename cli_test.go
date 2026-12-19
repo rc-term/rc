@@ -548,3 +548,40 @@ func TestAttachInteractiveNoSessions(t *testing.T) {
 		t.Fatalf("empty interactive code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
+
+func TestPairQRCode(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	binDir := t.TempDir()
+	qrPath := filepath.Join(binDir, "qrencode")
+	if err := os.WriteFile(qrPath, []byte("#!/bin/sh\necho QRDATA\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var out, errOut bytes.Buffer
+	if code := cmdPair(paths, []string{"--qr"}, &out, &errOut); code != 0 {
+		t.Fatalf("pair --qr code=%d err=%q", code, errOut.String())
+	}
+	if s := out.String(); !strings.Contains(s, "/pair#") || !strings.Contains(s, "QRDATA") {
+		t.Fatalf("pair --qr out=%q err=%q", s, errOut.String())
+	}
+}
+
+func TestPairQRCodeMissing(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	emptyBin := t.TempDir()
+	t.Setenv("PATH", emptyBin)
+	var out, errOut bytes.Buffer
+	if code := cmdPair(paths, []string{"--qr"}, &out, &errOut); code != 0 {
+		t.Fatalf("pair --qr missing code=%d err=%q", code, errOut.String())
+	}
+	if s := out.String(); !strings.Contains(s, "/pair#") {
+		t.Fatalf("pair --qr missing out=%q", s)
+	}
+	if !strings.Contains(errOut.String(), "qrencode not found") {
+		t.Fatalf("pair --qr missing err=%q", errOut.String())
+	}
+}

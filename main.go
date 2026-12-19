@@ -295,8 +295,13 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 }
 
 func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: pair takes no arguments\n")
+	qr := false
+	for _, a := range args {
+		if a == "--qr" && !qr {
+			qr = true
+			continue
+		}
+		fmt.Fprintf(stderr, "rc: usage: rc pair [--qr]\n")
 		return 2
 	}
 	client, err := newAdminClient(paths)
@@ -311,6 +316,18 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Open this single-use enrollment link on your iPhone (expires %s):\n\n%s\n\n", resp.ExpiresAt.Local().Format(time.RFC3339), resp.URL)
 	fmt.Fprintln(stdout, "The code is in the URL fragment (never sent to the server or logs).")
+	if qr {
+		if bin, err := exec.LookPath("qrencode"); err == nil {
+			if out, err := exec.Command(bin, "-t", "UTF8", resp.URL).Output(); err == nil {
+				fmt.Fprintln(stdout, "\nScan with your phone camera:")
+				fmt.Fprint(stdout, string(out))
+			} else {
+				fmt.Fprintln(stderr, "rc: qrencode failed; use the link above")
+			}
+		} else {
+			fmt.Fprintln(stderr, "rc: qrencode not found (optional: brew install qrencode); use the link above")
+		}
+	}
 	return 0
 }
 
