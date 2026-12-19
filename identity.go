@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 )
 
 // The Mac identity key pins the server across enrollments: its public half
@@ -19,23 +20,34 @@ import (
 // this file (0600 in the 0700 data dir); losing it means re-pairing devices.
 
 func loadOrCreateMacIdentity(path string) (ed25519.PrivateKey, error) {
-	data, err := os.ReadFile(path)
+	// Fail closed like every other secret file in rc: the identity must be
+	// a regular file owned by the current user with no group/world access.
+	// (Silently chmod-ing a loose file would hide a possible exposure.)
+	info, err := os.Lstat(path)
 	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("mac identity file %s is not a regular file", path)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("mac identity file %s has permissions %o; require 0600 (chmod 600 %s)", path, info.Mode().Perm(), path)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+			return nil, fmt.Errorf("mac identity file %s is not owned by the current user", path)
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil, fmt.Errorf("read mac identity: %w", rerr)
+		}
 		if len(data) != ed25519.PrivateKeySize {
 			return nil, fmt.Errorf("mac identity file %s is corrupt (want %d bytes)", path, ed25519.PrivateKeySize)
 		}
 		if err := validateMacIdentityBytes(data); err != nil {
 			return nil, fmt.Errorf("mac identity file %s is corrupt: %w", path, err)
 		}
-		if info, serr := os.Stat(path); serr == nil && info.Mode().Perm()&0o077 != 0 {
-			if cerr := os.Chmod(path, 0o600); cerr != nil {
-				return nil, fmt.Errorf("tighten mac identity file permissions: %w", cerr)
-			}
-		}
 		return ed25519.PrivateKey(data), nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read mac identity: %w", err)
+		return nil, fmt.Errorf("stat mac identity: %w", err)
 	}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -88,8 +100,9 @@ func macFingerprint(pubB64u string) string {
 	return out
 }
 
-func enrollSignatureMessage(deviceID, devicePubkeyB64u string, expiresUnix int64) []byte {
+func enrollSignatureMessage(deviceID, devicePubkeyB64u string, expiresUnix int64, capability string) []byte {
 	h := sha256.New()
-	fmt.Fprintf(h, "rc-enroll-v1\n%s\n%s\n%d", deviceID, devicePubkeyB64u, expiresUnix)
+	capHash := sha256.Sum256([]byte(capability))
+	fmt.Fprintf(h, "rc-enroll-v1\n%s\n%s\n%d\n%x", deviceID, devicePubkeyB64u, expiresUnix, capHash)
 	return h.Sum(nil)
 }

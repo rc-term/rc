@@ -298,6 +298,7 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	if st.ReverseProxy {
 		fmt.Fprintf(stdout, "proxy:    loopback reverse-proxy mode (no local TLS)\n")
 	}
+	fmt.Fprintf(stdout, "pop:      require_pop=%v (device proof of possession)\n", st.RequirePoP)
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)
@@ -373,9 +374,11 @@ func cmdDevices(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "%-25s  %-20s  %-20s  %-20s  %s\n", "ID", "NAME", "PAIRED", "LAST SEEN", "EXPIRES")
 	for _, d := range resp.Devices {
-		status := "active"
+		status := "active (key-bound)"
 		if d.Expired {
 			status = "expired"
+		} else if !d.HasKey {
+			status = "cookie-only (no device key)"
 		}
 		fmt.Fprintf(stdout, "%-25s  %-20s  %-20s  %-20s  %s (%s)\n",
 			d.ID, truncateDisplay(d.Name, 20),

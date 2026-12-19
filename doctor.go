@@ -89,6 +89,9 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		} else {
 			r.line("OK", "tls", fmt.Sprintf("certificate valid and covers configured hosts (%s, %s)", cfg.TLSCert, cfg.TLSListen))
 		}
+		if !cfg.RequirePoP {
+			r.line("WARN", "proof-of-possession", "remote TLS is configured but require_pop is off: paired devices authenticate with the bearer cookie only; enable require_pop and re-pair devices for device-bound proof of possession")
+		}
 	}
 
 	if cfgValid && cfg.ReverseProxy {
@@ -122,7 +125,7 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 				r.line("OK", "state", paths.State+" (0600)")
 				legacy := 0
 				for _, d := range st.ListDevices() {
-					if !d.HasKey {
+					if !d.HasKey && !d.Expired {
 						legacy++
 					}
 				}
@@ -162,6 +165,9 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		} else {
 			running = true
 			r.line("OK", "daemon", fmt.Sprintf("pid=%d version=%s uptime=%s", st.PID, st.Version, time.Since(st.StartedAt).Round(time.Second)))
+			if cfgValid && st.RequirePoP != cfg.RequirePoP {
+				r.line("WARN", "config drift", fmt.Sprintf("running daemon require_pop=%v but config require_pop=%v; run rc restart to apply", st.RequirePoP, cfg.RequirePoP))
+			}
 		}
 	}
 

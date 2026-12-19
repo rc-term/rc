@@ -21,12 +21,13 @@ func testDaemonPaths(t *testing.T) Paths {
 	t.Helper()
 	dir := shortTempDir(t)
 	return Paths{
-		DataDir: dir,
-		Config:  filepath.Join(dir, "config.json"),
-		State:   filepath.Join(dir, "state.json"),
-		RunDir:  filepath.Join(dir, "run"),
-		Socket:  filepath.Join(dir, "rc.sock"),
-		Log:     filepath.Join(dir, "daemon.log"),
+		DataDir:     dir,
+		Config:      filepath.Join(dir, "config.json"),
+		State:       filepath.Join(dir, "state.json"),
+		RunDir:      filepath.Join(dir, "run"),
+		Socket:      filepath.Join(dir, "rc.sock"),
+		MacIdentity: filepath.Join(dir, "mac-identity.key"),
+		Log:         filepath.Join(dir, "daemon.log"),
 	}
 }
 
@@ -84,6 +85,9 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	var st AdminStatus
 	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
 		t.Fatalf("status: %v", err)
+	}
+	if st.RequirePoP != cfg.RequirePoP {
+		t.Fatalf("status require_pop=%v want %v", st.RequirePoP, cfg.RequirePoP)
 	}
 	if st.Version != Version || st.PID != os.Getpid() || st.Listen != cfg.Listen || st.PublicURL != cfg.PublicURL {
 		t.Fatalf("unexpected status: %+v", st)
@@ -417,6 +421,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	if token == "" {
 		t.Fatal("no cookie")
 	}
+	identityBefore := macPublicKeyB64u(d1.web.macIdentity)
 	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	if err := d1.Stop(stopCtx); err != nil {
 		t.Fatalf("d1 stop: %v", err)
@@ -424,12 +429,17 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	cancel()
 
 	// Restart daemon on same data/config; tmux session never touched.
+	// The Mac identity file (paths.MacIdentity) must persist across restart
+	// so previously pinned pairings keep verifying.
 	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("restart newDaemon: %v", err)
 	}
 	if err := d2.Start(); err != nil {
 		t.Fatalf("restart Start: %v", err)
+	}
+	if got := macPublicKeyB64u(d2.web.macIdentity); got != identityBefore {
+		t.Fatalf("mac identity changed across restart: before=%q after=%q", identityBefore, got)
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

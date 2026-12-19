@@ -247,6 +247,56 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		t.Fatalf("doctor prints contradictory OK proof-of-possession line:\n%s", out)
 	}
 
+	// Remote TLS without require_pop warns.
+	{
+		paths := doctorPaths(t)
+		cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+		cfg := DefaultConfig()
+		cfg.TLSListen = "127.0.0.1:8788"
+		cfg.TLSCert = cert.certPath
+		cfg.TLSKey = cert.keyPath
+		cfg.PublicURL = "https://rc.test"
+		cfg.PublicHosts = []string{"rc.test"}
+		if err := saveConfig(paths.Config, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ := runDoctorBuffers(paths)
+		if code != 0 || !strings.Contains(out, "remote TLS is configured but require_pop is off") {
+			t.Fatalf("remote TLS no-pop doctor code=%d out=%s", code, out)
+		}
+	}
+
+	// Expired legacy devices do not trigger the cookie-only warning.
+	{
+		paths := doctorPaths(t)
+		cfg := DefaultConfig()
+		if err := saveConfig(paths.Config, cfg); err != nil {
+			t.Fatal(err)
+		}
+		st, err := NewStore(paths.State, defaultDeviceTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.now = func() time.Time { return time.Now().Add(-11 * 24 * time.Hour) }
+		capability, secret, _, err := st.CreateEnrollment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.ConsumeEnrollment(capability, secret, "expired-phone"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ := runDoctorBuffers(paths)
+		if code != 0 || strings.Contains(out, "cookie-only: a stolen cookie alone grants access") {
+			t.Fatalf("expired legacy doctor code=%d out=%s", code, out)
+		}
+	}
+
 	// Corrupt Mac identity (seed/public mismatch) is a FAIL.
 	paths = doctorWithDevices(t, nil, false, false)
 	bad := make([]byte, ed25519.PrivateKeySize)

@@ -269,9 +269,18 @@ func parseDevicePublicKey(pubkeyB64u string) (*ecdsa.PublicKey, error) {
 	if len(pubkeyB64u) > 256 {
 		return nil, errors.New("device public key too large")
 	}
+	// Strict canonical form: Go's decoder silently ignores \r/\n, which
+	// would otherwise be persisted verbatim and injected into signed
+	// messages. Reject controls and any non-canonical encoding (padding).
+	if hasControl(pubkeyB64u) {
+		return nil, errors.New("device public key contains control characters")
+	}
 	der, err := base64.RawURLEncoding.DecodeString(pubkeyB64u)
 	if err != nil {
 		return nil, err
+	}
+	if base64.RawURLEncoding.EncodeToString(der) != pubkeyB64u {
+		return nil, errors.New("device public key is not canonical base64url")
 	}
 	pub, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {
@@ -554,6 +563,7 @@ func (s *Store) Revoke(idOrPrefix string) (DeviceView, error) {
 		LastSeenAt: d.LastSeenAt,
 		ExpiresAt:  d.ExpiresAt,
 		Expired:    !now.Before(d.ExpiresAt),
+		HasKey:     d.PublicKey != "",
 	}, nil
 }
 

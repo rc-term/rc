@@ -21,6 +21,7 @@ type AdminStatus struct {
 	Listen         string    `json:"listen"`
 	TLSListen      string    `json:"tls_listen,omitempty"`
 	ReverseProxy   bool      `json:"reverse_proxy,omitempty"`
+	RequirePoP     bool      `json:"require_pop,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -73,6 +74,7 @@ func (d *Daemon) status() AdminStatus {
 		Listen:         d.cfg.Listen,
 		TLSListen:      d.cfg.TLSListen,
 		ReverseProxy:   d.cfg.ReverseProxy,
+		RequirePoP:     d.cfg.RequirePoP,
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
 		Devices:        devices,
