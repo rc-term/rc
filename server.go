@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,6 +38,13 @@ const (
 	sseWriteDeadline   = 10 * time.Second
 	csrfHeader         = "X-RC-CSRF"
 	requestIDHeader    = "X-RC-Request-Id"
+	popNonceHeader     = "X-RC-Pop-Nonce"
+	popBootHeader      = "X-RC-Pop-Boot"
+	popSigHeader       = "X-RC-Pop-Sig"
+	popRateLimit       = 120
+	popRateWindow      = time.Minute
+	popChallengeTTL    = 60 * time.Second
+	popMaxChallenges   = 512
 	sessionCookieName  = "rc_session"
 	enrollRateLimit    = 10
 	enrollRateWindow   = time.Minute
@@ -45,40 +55,45 @@ const (
 )
 
 type WebOptions struct {
-	Config Config
-	Tmux   *Tmux
-	Store  *Store
-	Logger *log.Logger
+	Config      Config
+	Tmux        *Tmux
+	Store       *Store
+	Logger      *log.Logger
+	MacIdentity ed25519.PrivateKey
 }
 
 type WebServer struct {
-	cfg         Config
-	tmux        *Tmux
-	store       *Store
-	logger      *log.Logger
-	allowed     map[string]struct{}
-	publicURL   *url.URL
-	poll        time.Duration
-	hub         *hub
-	sseSlots    chan struct{}
-	done        chan struct{}
-	closeOnce   sync.Once
-	closeErr    error
-	indexHTML   []byte
-	appCSS      []byte
-	appJS       []byte
-	pairHTML    []byte
-	pairJS      []byte
-	manifest    []byte
-	icon180     []byte
-	icon512     []byte
-	limiter     *rateLimiter
-	deduper     *requestDeduper
-	inputLocks  *keyedMutex
-	authGate    sync.RWMutex
-	revocations *revocationHub
-	activityMu  sync.Mutex
-	activity    map[string]sessionActivity
+	cfg           Config
+	tmux          *Tmux
+	store         *Store
+	logger        *log.Logger
+	allowed       map[string]struct{}
+	publicURL     *url.URL
+	poll          time.Duration
+	hub           *hub
+	sseSlots      chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
+	closeErr      error
+	indexHTML     []byte
+	appCSS        []byte
+	appJS         []byte
+	pairHTML      []byte
+	pairJS        []byte
+	manifest      []byte
+	icon180       []byte
+	icon512       []byte
+	limiter       *rateLimiter
+	deduper       *requestDeduper
+	inputLocks    *keyedMutex
+	authGate      sync.RWMutex
+	revocations   *revocationHub
+	macIdentity   ed25519.PrivateKey
+	popBoot       []byte
+	popMu         sync.Mutex
+	popChallenges map[string]popChallengeEntry
+	activityMu    sync.Mutex
+	activity      map[string]sessionActivity
 }
 
 type sessionActivity struct {
@@ -148,29 +163,36 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		}
 		assets[name] = b
 	}
+	popBoot := make([]byte, 16)
+	if _, err := rand.Read(popBoot); err != nil {
+		return nil, fmt.Errorf("generate proof-of-possession boot nonce: %w", err)
+	}
 	s := &WebServer{
-		cfg:         opt.Config,
-		tmux:        opt.Tmux,
-		store:       opt.Store,
-		logger:      logger,
-		allowed:     AllowedHosts(opt.Config),
-		publicURL:   publicURL,
-		poll:        poll,
-		sseSlots:    make(chan struct{}, opt.Config.MaxClients),
-		done:        make(chan struct{}),
-		indexHTML:   assets["web/index.html"],
-		appCSS:      assets["web/app.css"],
-		appJS:       assets["web/app.js"],
-		pairHTML:    assets["web/pair.html"],
-		pairJS:      assets["web/pair.js"],
-		manifest:    assets["web/manifest.webmanifest"],
-		icon180:     assets["web/icon-180.png"],
-		icon512:     assets["web/icon-512.png"],
-		limiter:     newRateLimiter(1024),
-		deduper:     newRequestDeduper(),
-		inputLocks:  newKeyedMutex(),
-		revocations: newRevocationHub(),
-		activity:    make(map[string]sessionActivity),
+		cfg:           opt.Config,
+		tmux:          opt.Tmux,
+		store:         opt.Store,
+		logger:        logger,
+		allowed:       AllowedHosts(opt.Config),
+		publicURL:     publicURL,
+		poll:          poll,
+		sseSlots:      make(chan struct{}, opt.Config.MaxClients),
+		done:          make(chan struct{}),
+		indexHTML:     assets["web/index.html"],
+		appCSS:        assets["web/app.css"],
+		appJS:         assets["web/app.js"],
+		pairHTML:      assets["web/pair.html"],
+		pairJS:        assets["web/pair.js"],
+		manifest:      assets["web/manifest.webmanifest"],
+		icon180:       assets["web/icon-180.png"],
+		icon512:       assets["web/icon-512.png"],
+		limiter:       newRateLimiter(1024),
+		deduper:       newRequestDeduper(),
+		inputLocks:    newKeyedMutex(),
+		revocations:   newRevocationHub(),
+		macIdentity:   opt.MacIdentity,
+		popBoot:       popBoot,
+		popChallenges: make(map[string]popChallengeEntry),
+		activity:      make(map[string]sessionActivity),
 	}
 	s.hub = newHub(poll, opt.Tmux.Timeout, s.captureShared)
 	return s, nil
@@ -387,6 +409,25 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithValue(r.Context(), authCtxKey{}, authInfo{device: device, token: token})
 	r = r.WithContext(ctx)
 
+	// Proof of possession: when required (require_pop config, or the device
+	// enrolled a public key), every /api/* call except challenge issuance
+	// must carry a fresh signature from the device key. A stolen cookie
+	// alone therefore cannot read snapshots/streams or submit input. No
+	// cookie-only fallback exists once a device key is bound.
+	if strings.HasPrefix(path, "/api/") && path != "/api/challenge" {
+		if s.cfg.RequirePoP && device.PublicKey == "" {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if s.popRequired(device) {
+			bodyHash, herr := popBodyHash(r)
+			if herr != nil || !s.verifyPoP(r, device, bodyHash) {
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+		}
+	}
+
 	if strings.HasPrefix(path, "/api/") {
 		if !s.limiter.Allow("api", apiRateLimit, apiRateWindow) {
 			w.Header().Set("Retry-After", "60")
@@ -427,6 +468,13 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleList(w, r)
+		return
+	case "/api/challenge":
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		s.handleChallenge(w, r)
 		return
 	}
 	if strings.HasPrefix(path, "/api/sessions/") {
@@ -609,6 +657,37 @@ func (s *WebServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok
 	})
 }
 
+// handleChallenge issues a single-use proof-of-possession challenge for the
+// authenticated device. Cookie-authenticated only (it bootstraps signing);
+// in require_pop mode a device without a registered public key gets no
+// challenge and therefore cannot use the API at all (fail closed).
+func (s *WebServer) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	ai, _ := r.Context().Value(authCtxKey{}).(authInfo)
+	if ai.device.ID == "" {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if s.cfg.RequirePoP && ai.device.PublicKey == "" {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !s.limiter.Allow("pop-challenge", popRateLimit, popRateWindow) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too many challenges")
+		return
+	}
+	nonce, exp, err := s.issuePoPChallenge(ai.device.ID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "challenge unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nonce":      nonce,
+		"boot":       base64.RawURLEncoding.EncodeToString(s.popBoot),
+		"expires_at": exp,
+	})
+}
+
 func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capability string) {
 	// Every failure before a successful atomic redemption returns the
 	// same generic 404, so invalid, expired, fabricated and consumed
@@ -639,8 +718,9 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 		return
 	}
 	var req struct {
-		Code string `json:"code"`
-		Name string `json:"name"`
+		Code   string `json:"code"`
+		Name   string `json:"name"`
+		Pubkey string `json:"pubkey"`
 	}
 	if herr := decodeJSONBody(w, r, &req); herr != nil {
 		writeGenericNotFound(w)
@@ -654,7 +734,13 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 		writeGenericNotFound(w)
 		return
 	}
-	device, rawToken, err := s.store.ConsumeEnrollment(capability, req.Code, req.Name)
+	if s.cfg.RequirePoP && req.Pubkey == "" {
+		// Confidential mode: enrollment without a device key is refused
+		// (generic 404, capability not consumed).
+		writeGenericNotFound(w)
+		return
+	}
+	device, rawToken, err := s.store.ConsumeEnrollmentWithPubkey(capability, req.Code, req.Name, req.Pubkey)
 	if err != nil {
 		if errors.Is(err, errInvalidEnrollment) {
 			writeGenericNotFound(w)
@@ -665,6 +751,11 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 		return
 	}
 	s.setSessionCookie(w, r, rawToken, device.ExpiresAt)
+	w.Header().Set("X-RC-Device-Id", device.ID)
+	if len(s.macIdentity) == ed25519.PrivateKeySize {
+		sig := ed25519.Sign(s.macIdentity, enrollSignatureMessage(device.ID, device.PublicKey, device.ExpiresAt.Unix()))
+		w.Header().Set("X-RC-Enroll-Sig", base64.RawURLEncoding.EncodeToString(sig))
+	}
 	s.logger.Printf("device paired: %s", device.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -39,6 +42,7 @@ type Device struct {
 	ID         string    `json:"id"`
 	Name       string    `json:"name"`
 	TokenHash  string    `json:"token_hash"`
+	PublicKey  string    `json:"pubkey,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	LastSeenAt time.Time `json:"last_seen_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
@@ -151,6 +155,11 @@ func (s *Store) load() error {
 			return fmt.Errorf("invalid device name in state: %w", err)
 		}
 		d.Name = name
+		if d.PublicKey != "" {
+			if _, err := parseDevicePublicKey(d.PublicKey); err != nil {
+				return fmt.Errorf("invalid device public key in state: %w", err)
+			}
+		}
 		if d.CreatedAt.IsZero() || d.ExpiresAt.IsZero() || d.ExpiresAt.Before(d.CreatedAt) {
 			return errors.New("invalid device timestamps in state")
 		}
@@ -252,6 +261,28 @@ func hashTokenBytes(token string) [32]byte {
 	return sha256.Sum256([]byte(token))
 }
 
+// parseDevicePublicKey parses a base64url SPKI device proof-of-possession
+// public key and requires ECDSA on P-256 (the one curve WebCrypto browsers
+// persist reliably in IndexedDB across iOS contexts).
+func parseDevicePublicKey(pubkeyB64u string) (*ecdsa.PublicKey, error) {
+	if len(pubkeyB64u) > 256 {
+		return nil, errors.New("device public key too large")
+	}
+	der, err := base64.RawURLEncoding.DecodeString(pubkeyB64u)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, err
+	}
+	ec, ok := pub.(*ecdsa.PublicKey)
+	if !ok || ec.Curve != elliptic.P256() {
+		return nil, errors.New("device public key must be ECDSA P-256")
+	}
+	return ec, nil
+}
+
 func randomToken(n int) (string, error) {
 	if n < 16 {
 		return "", errors.New("token entropy too low")
@@ -341,9 +372,22 @@ func (s *Store) ValidEnrollment(capability string) bool {
 // enrollment; a correct pair is deleted atomically under the store lock,
 // and restored only if device persistence fails.
 func (s *Store) ConsumeEnrollment(capability, secret, name string) (Device, string, error) {
+	return s.ConsumeEnrollmentWithPubkey(capability, secret, name, "")
+}
+
+// ConsumeEnrollmentWithPubkey is ConsumeEnrollment plus binding an optional
+// device proof-of-possession public key (SPKI, base64url, ECDSA P-256) to
+// the new device. A malformed public key is rejected as an invalid
+// enrollment before consumption, so it never burns a legitimate link.
+func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u string) (Device, string, error) {
 	name, err := validateDeviceName(name)
 	if err != nil {
 		return Device{}, "", err
+	}
+	if pubkeyB64u != "" {
+		if _, err := parseDevicePublicKey(pubkeyB64u); err != nil {
+			return Device{}, "", errInvalidEnrollment
+		}
 	}
 	if capability == "" || len(capability) > 256 || secret == "" || len(secret) > 256 {
 		return Device{}, "", errInvalidEnrollment
@@ -396,6 +440,7 @@ func (s *Store) ConsumeEnrollment(capability, secret, name string) (Device, stri
 		ID:         deviceID,
 		Name:       name,
 		TokenHash:  hashToken(rawToken),
+		PublicKey:  pubkeyB64u,
 		CreatedAt:  now,
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(s.deviceTTL),

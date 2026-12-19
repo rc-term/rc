@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -87,7 +89,19 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: tm, Store: store, Logger: logger})
+	var macIdentity ed25519.PrivateKey
+	if paths.MacIdentity != "" {
+		macIdentity, err = loadOrCreateMacIdentity(paths.MacIdentity)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		_, macIdentity, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("generate mac identity: %w", err)
+		}
+	}
+	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: tm, Store: store, Logger: logger, MacIdentity: macIdentity})
 	if err != nil {
 		return nil, err
 	}

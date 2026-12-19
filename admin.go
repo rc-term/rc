@@ -39,8 +39,10 @@ type AdminSession struct {
 }
 
 type AdminPairResponse struct {
-	URL       string    `json:"url"`
-	ExpiresAt time.Time `json:"expires_at"`
+	URL         string    `json:"url"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	MacPubkey   string    `json:"mac_pubkey,omitempty"`
+	Fingerprint string    `json:"fingerprint,omitempty"`
 }
 
 type AdminShareResponse struct {
@@ -325,7 +327,23 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			base := strings.TrimRight(d.cfg.PublicURL, "/")
-			writeJSON(w, http.StatusOK, AdminPairResponse{URL: base + "/pair/" + capability + "#" + secret, ExpiresAt: exp})
+			// The Mac public identity key rides in the URL fragment next to
+			// the secret (fragments never reach server/proxy logs) so the
+			// phone can pin and verify the enrollment signature out-of-band.
+			fragment := secret
+			macPub := ""
+			if d.web != nil {
+				macPub = macPublicKeyB64u(d.web.macIdentity)
+			}
+			if macPub != "" {
+				fragment += "." + macPub
+			}
+			writeJSON(w, http.StatusOK, AdminPairResponse{
+				URL:         base + "/pair/" + capability + "#" + fragment,
+				ExpiresAt:   exp,
+				MacPubkey:   macPub,
+				Fingerprint: macFingerprint(macPub),
+			})
 		case "/admin/devices":
 			if r.Method != http.MethodGet {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})

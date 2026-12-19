@@ -1,0 +1,77 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+)
+
+// The Mac identity key pins the server across enrollments: its public half
+// travels inside the QR pairing fragment (never over the network), and the
+// enrollment response is signed with the private half so the phone can
+// verify it enrolled with the Mac it scanned. The private key never leaves
+// this file (0600 in the 0700 data dir); losing it means re-pairing devices.
+
+func loadOrCreateMacIdentity(path string) (ed25519.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if len(data) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("mac identity file %s is corrupt (want %d bytes)", path, ed25519.PrivateKeySize)
+		}
+		if info, serr := os.Stat(path); serr == nil && info.Mode().Perm()&0o077 != 0 {
+			if cerr := os.Chmod(path, 0o600); cerr != nil {
+				return nil, fmt.Errorf("tighten mac identity file permissions: %w", cerr)
+			}
+		}
+		return ed25519.PrivateKey(data), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read mac identity: %w", err)
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate mac identity: %w", err)
+	}
+	if err := writeFileAtomic(path, priv, 0o600); err != nil {
+		return nil, fmt.Errorf("store mac identity: %w", err)
+	}
+	return priv, nil
+}
+
+func macPublicKeyB64u(priv ed25519.PrivateKey) string {
+	if len(priv) != ed25519.PrivateKeySize {
+		return ""
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	return base64.RawURLEncoding.EncodeToString(pub)
+}
+
+// macFingerprint renders the first 8 bytes of SHA-256(public key) as grouped
+// hex for eyeball comparison between the Mac terminal and the phone UI.
+func macFingerprint(pubB64u string) string {
+	raw, err := base64.RawURLEncoding.DecodeString(pubB64u)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	hex16 := hex.EncodeToString(sum[:8])
+	out := ""
+	for i := 0; i < len(hex16); i += 4 {
+		if i > 0 {
+			out += "-"
+		}
+		out += hex16[i : i+4]
+	}
+	return out
+}
+
+func enrollSignatureMessage(deviceID, devicePubkeyB64u string, expiresUnix int64) []byte {
+	h := sha256.New()
+	fmt.Fprintf(h, "rc-enroll-v1\n%s\n%s\n%d", deviceID, devicePubkeyB64u, expiresUnix)
+	return h.Sum(nil)
+}

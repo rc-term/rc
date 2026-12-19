@@ -326,7 +326,10 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "Open this single-use enrollment link on your iPhone (expires %s):\n\n%s\n\n", resp.ExpiresAt.Local().Format(time.RFC3339), resp.URL)
-	fmt.Fprintln(stdout, "The enrollment secret is in the URL fragment, so it never appears in a URL path, query or log; the pair page sends it exactly once, in the enrollment POST body, over the configured TLS transport. The path capability is single-use and stops working once this link is enrolled or expires.")
+	if resp.Fingerprint != "" {
+		fmt.Fprintf(stdout, "Mac identity fingerprint (your phone shows the same value \u2014 they must match): %s\n\n", resp.Fingerprint)
+	}
+	fmt.Fprintln(stdout, "The enrollment secret is in the URL fragment, so it never appears in a URL path, query or log; the pair page sends it exactly once, in the enrollment POST body, over the configured TLS transport. The fragment also carries this Mac's public identity key so the phone can verify enrollment responses. The path capability is single-use and stops working once this link is enrolled or expires.")
 	if qr {
 		if bin, err := exec.LookPath("qrencode"); err == nil {
 			// Feed the enrollment URL via stdin, never argv: process

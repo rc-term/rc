@@ -36,6 +36,7 @@ type Paths struct {
 	DataDir        string
 	Config         string
 	State          string
+	MacIdentity    string
 	RunDir         string
 	Socket         string
 	Log            string
@@ -72,6 +73,7 @@ func ResolvePaths() (Paths, error) {
 		DataDir:        data,
 		Config:         filepath.Join(data, "config.json"),
 		State:          filepath.Join(data, "state.json"),
+		MacIdentity:    filepath.Join(data, "mac-identity.key"),
 		RunDir:         filepath.Join(data, "run"),
 		Socket:         filepath.Join(data, "rc.sock"),
 		Log:            filepath.Join(data, "daemon.log"),
@@ -91,6 +93,7 @@ type Config struct {
 	TLSKey         string   `json:"tls_key,omitempty"`
 	PublicHosts    []string `json:"public_hosts,omitempty"`
 	ReverseProxy   bool     `json:"reverse_proxy,omitempty"`
+	RequirePoP     bool     `json:"require_pop,omitempty"`
 	PollInterval   string   `json:"poll_interval,omitempty"`
 	MaxLines       int      `json:"max_lines,omitempty"`
 	MaxBytes       int      `json:"max_bytes,omitempty"`
