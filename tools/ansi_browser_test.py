@@ -647,7 +647,8 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     check("select: one tap copies from tapped line to end of buffer",
           res["exact"] and "Copied lines" in res["fb"] and "end" in res["info"], res)
 
-    # A second tap at/after the start shortens the end.
+    # Every tap re-anchors start at the tapped line, always ending at the
+    # last frozen line: below the previous start first...
     ws.evaluate(r"""
 (() => {
   const b = window.__rangeAB[1];
@@ -658,15 +659,37 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     time.sleep(0.5)
     res = ws.evaluate(r"""
 (() => {
-  const a = window.__rangeAB[0], b = window.__rangeAB[1];
-  const expected = window.__frozenLines.slice(a, b + 1).join('\n');
+  const b = window.__rangeAB[1];
+  const expected = window.__frozenLines.slice(b).join('\n');
   const got = window.__copied.length > 3 ? window.__copied[3] : '';
   return { exact: got === expected,
            fb: document.getElementById('feedback').textContent,
            info: document.getElementById('selectInfo').textContent };
 })()""")
-    check("select: second tap sets a shorter exact range",
-          res["exact"] and "Copied lines" in res["fb"] and "selected" in res["info"], res)
+    check("select: re-tap below moves start, still to end of buffer",
+          res["exact"] and "Copied lines" in res["fb"] and "end" in res["info"], res)
+
+    # ...then above the previous start: same copy-to-end rule.
+    ws.evaluate(r"""
+(() => {
+  const lines = window.__frozenLines;
+  const idxs = lines.map((l, i) => l.startsWith('STREAM-LINE-') ? i : -1).filter((i) => i >= 0);
+  window.__above = idxs[5];
+  document.querySelector('.select-line[data-line="' + window.__above + '"]').click();
+  document.getElementById('selectCopyRange').click();
+  return true;
+})()""")
+    time.sleep(0.5)
+    res = ws.evaluate(r"""
+(() => {
+  const expected = window.__frozenLines.slice(window.__above).join('\n');
+  const got = window.__copied.length > 4 ? window.__copied[4] : '';
+  return { exact: got === expected,
+           fb: document.getElementById('feedback').textContent,
+           info: document.getElementById('selectInfo').textContent };
+})()""")
+    check("select: re-tap above moves start up, still to end of buffer",
+          res["exact"] and "Copied lines" in res["fb"] and "end" in res["info"], res)
 
     time.sleep(2.0)  # streaming must continue server-side while DOM stays frozen
     res = ws.evaluate(r"""
@@ -691,7 +714,7 @@ def run_stream_checks(ws, port, token, env, rc_bin):
     res = ws.evaluate(r"""
 (() => {
   const expected = window.__frozenLines.join('\n');
-  const got = window.__copied.length > 4 ? window.__copied[4] : '';
+  const got = window.__copied.length > 5 ? window.__copied[5] : '';
   return { exact: got === expected,
            fb: document.getElementById('feedback').textContent };
 })()""")
