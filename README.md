@@ -215,9 +215,9 @@ The web API never exposes device/pair/share administration endpoints.
   Screen metadata/manifest/icons. The session screen is edge-to-edge: one
   compact header (back, session name, connection indicator, `⋯` menu), the
   terminal filling almost all remaining space, and a single-line composer.
-  The `⋯` menu holds Follow, Wrap, font size (A−/A+), Copy snapshot, Refresh,
-  a reading-only mode that hides the composer, and session info (dimensions,
-  updated time, paste mode).
+  The `⋯` menu holds Follow, Wrap, font size (A−/A+), the copy actions below,
+  Refresh, a reading-only mode that hides the composer, and session info
+  (dimensions, updated time, paste mode).
 - Terminal output is tmux-rendered text (`<pre>`), selectable/copyable.
   ANSI styling from the pane (standard/bright, 256-color and truecolor,
   bold, dim, italic, underline, inverse — e.g. agent prompts, syntax
@@ -225,8 +225,17 @@ The web API never exposes device/pair/share administration endpoints.
   parser: terminal bytes are treated as untrusted text, styled via text
   nodes only, and unsupported sequences (OSC, hyperlinks, clipboard
   operations) are dropped; beyond a segment bound it falls back to plain
-  text. **Copy snapshot** copies the plain snapshot text with styling
-  stripped (or the current terminal selection when there is one). With Wrap
+  text. Copying is in the `⋯` menu: **Select & copy** freezes the current
+  snapshot in memory as tappable lines (live output keeps streaming to the
+  session in the background, but the frozen view does not change, so native
+  long-press selection and scrolling stay stable even during streaming; tap a
+  start line and an end line, or long-press text, then Copy range/Copy all —
+  **Exit** resumes live output and Follow). **Copy last 200 lines** and
+  **Copy entire buffer** copy plain text with styling stripped and no
+  display wrapping, and the confirmation names the exact line range copied
+  (there is no agent-specific turn detection, so nothing is silently
+  truncated or misattributed). Frozen state is memory-only and is cleared on
+  session switch, reconnect and auth failure. With Wrap
   on, phone-width viewports soft-wrap snapshot lines instead of requiring
   horizontal scrolling; Wrap off restores exact pane columns (with
   horizontal scrolling).
