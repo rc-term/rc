@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -18,6 +19,7 @@ type fakePCPRequest struct {
 	nonce        [12]byte
 	internalPort uint16
 	suggPort     uint16
+	suggIP       [16]byte
 }
 
 type fakePCPServer struct {
@@ -28,10 +30,12 @@ type fakePCPServer struct {
 	version0     atomic.Bool
 	wrongNonce   atomic.Bool // reply with a corrupted nonce
 	resultCode   atomic.Uint32
+	zeroOnce     atomic.Bool // grant lifetime 0 to the next request
 
 	mu       sync.Mutex
 	epoch    uint32
 	requests []fakePCPRequest
+	live     map[string]bool // gateway-side mapping state by nonce:port
 }
 
 func startFakePCP(t *testing.T) *fakePCPServer {
@@ -42,7 +46,7 @@ func startFakePCP(t *testing.T) *fakePCPServer {
 	if err != nil {
 		t.Skipf("cannot bind fake PCP server on 5351: %v", err)
 	}
-	s := &fakePCPServer{conn: conn, addr: conn.LocalAddr().(*net.UDPAddr), assignedIP: net.ParseIP("93.184.216.34")}
+	s := &fakePCPServer{conn: conn, addr: conn.LocalAddr().(*net.UDPAddr), assignedIP: net.ParseIP("93.184.216.34"), live: map[string]bool{}}
 	t.Cleanup(func() { conn.Close() })
 	go s.serve()
 	return s
@@ -78,8 +82,15 @@ func (s *fakePCPServer) serve() {
 		copy(req.nonce[:], buf[24:36])
 		req.internalPort = binary.BigEndian.Uint16(buf[40:42])
 		req.suggPort = binary.BigEndian.Uint16(buf[42:44])
+		copy(req.suggIP[:], buf[44:60])
 		s.mu.Lock()
 		s.requests = append(s.requests, req)
+		key := fmt.Sprintf("%x:%d", req.nonce, req.internalPort)
+		if req.lifetime == 0 {
+			delete(s.live, key)
+		} else {
+			s.live[key] = true
+		}
 		s.epoch++
 		epoch := s.epoch
 		s.mu.Unlock()
@@ -92,7 +103,7 @@ func (s *fakePCPServer) serve() {
 		resp[1] = 0x80 | pcpOpcodeMap
 		resp[3] = byte(s.resultCode.Load())
 		granted := req.lifetime
-		if granted == 0 {
+		if s.zeroOnce.Swap(false) {
 			granted = 0
 		}
 		binary.BigEndian.PutUint32(resp[4:8], granted)
@@ -126,6 +137,12 @@ func (s *fakePCPServer) mapRequestCount() int {
 		}
 	}
 	return n
+}
+
+func (s *fakePCPServer) liveMapping(nonce [12]byte, port uint16) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live[fmt.Sprintf("%x:%d", nonce, port)]
 }
 
 func (s *fakePCPServer) seenLifetime0() bool {
@@ -243,12 +260,24 @@ func TestPCPNoncesPersist(t *testing.T) {
 	if err := os.WriteFile(dir+"/pcp-nonces", []byte("garbage\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Corrupt contents must regenerate — presence-checked,
+	// never predictable all-zero nonces — and rewrite the file.
 	c, err := loadOrCreatePCPNonces(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c[4]) != 12 || len(c[6]) != 12 {
-		t.Fatal("regenerated nonces incomplete")
+	zero := [12]byte{}
+	n4, ok4 := c[4]
+	n6, ok6 := c[6]
+	if !ok4 || !ok6 || n4 == zero || n6 == zero {
+		t.Fatalf("regenerated nonces missing/zero: ok4=%v ok6=%v", ok4, ok6)
+	}
+	d2, err := loadOrCreatePCPNonces(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2[4] != n4 || d2[6] != n6 {
+		t.Fatal("regenerated nonces not persisted to disk")
 	}
 }
 
@@ -323,6 +352,16 @@ func TestPCPSpecsFromConfig(t *testing.T) {
 	if len(specs) != 1 || specs[0].family != 4 || specs[0].suggestedExternalPort != 8443 {
 		t.Fatalf("v4 specs=%+v", specs)
 	}
+	// An explicit :443 in public_url must survive as port 443
+	// (parsePublicURL strips it, so the scheme default applies).
+	cfg.DirectListen = "[2606:4700:4700::1111]:8443"
+	cfg.DirectListenV4 = ""
+	cfg.PublicURL = "https://rc.example.com:443"
+	d.cfg = cfg
+	specs = d.pcpSpecs()
+	if len(specs) != 1 || specs[0].suggestedExternalPort != 443 {
+		t.Fatalf("443 specs=%+v", specs)
+	}
 }
 
 func TestValidateConfigPCPRequiresDirect(t *testing.T) {
@@ -352,6 +391,105 @@ func FuzzParsePCPResponse(f *testing.F) {
 		if resp.resultCode == 0 && len(data) >= 60 && resp.assignedIP == nil {
 			t.Fatal("success response with nil assigned IP")
 		}
+	})
+}
+
+// RFC 6887: an IPv4 request without a suggested external IP must
+// encode ::ffff:0.0.0.0, never the IPv6 unspecified address.
+func TestPCPBuildMapRequestSuggestedIP(t *testing.T) {
+	var nonce [12]byte
+	copy(nonce[:], "nonceNonce12")
+	v4 := buildPCPMapRequest(nonce, 120, net.ParseIP("192.168.1.10"), 8443, 8443, nil)
+	want := pcpIP16(net.IPv4zero)
+	if [16]byte(v4[44:60]) != want {
+		t.Fatalf("v4 wildcard suggIP=%x want %x", v4[44:60], want)
+	}
+	v6 := buildPCPMapRequest(nonce, 120, net.ParseIP("2606:4700:4700::1111"), 8443, 8443, nil)
+	if [16]byte(v6[44:60]) != ([16]byte{}) {
+		t.Fatalf("v6 unspecified suggIP=%x want zeros", v6[44:60])
+	}
+	explicit := buildPCPMapRequest(nonce, 120, net.ParseIP("192.168.1.10"), 8443, 8443, net.ParseIP("93.184.216.34"))
+	wantExp := pcpIP16(net.ParseIP("93.184.216.34"))
+	if [16]byte(explicit[44:60]) != wantExp {
+		t.Fatalf("explicit suggIP=%x want %x", explicit[44:60], wantExp)
+	}
+	// End-to-end through the fake gateway: create and delete
+	// packets both carry the IPv4 wildcard suggestion.
+	srv := startFakePCP(t)
+	spec := pcpMappingSpec{family: 4, internalIP: net.ParseIP("127.0.0.1"), internalPort: 18888, suggestedExternalPort: 18888}
+	pkt := buildPCPMapRequest(nonce, 120, spec.internalIP, spec.internalPort, spec.suggestedExternalPort, nil)
+	if _, err := pcpExchange(context.Background(), spec.internalIP, srv.addr, pkt, nonce, spec.internalPort); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	got := srv.requests[len(srv.requests)-1].suggIP
+	srv.mu.Unlock()
+	if got != want {
+		t.Fatalf("wire suggIP=%x want %x", got, want)
+	}
+}
+
+// A superseded window's exit deletes must not erase the new
+// window's mapping: loops are serialized per family, so the old
+// deletes complete before the new create is sent.
+func TestPCPManagerRapidRestartKeepsMapping(t *testing.T) {
+	srv := startFakePCP(t)
+	var nonce [12]byte
+	copy(nonce[:], "managerNonce")
+	m := &pcpManager{
+		nonces: map[int][12]byte{4: nonce},
+		specs: func() []pcpMappingSpec {
+			return []pcpMappingSpec{{family: 4, internalIP: net.ParseIP("127.0.0.1"), internalPort: 18888, suggestedExternalPort: 18888}}
+		},
+		gatewayFor: func(int) (*net.UDPAddr, error) { return srv.addr, nil },
+	}
+	m.Start(time.Time{})
+	waitPCP(t, "initial mapping live", func() bool {
+		return srv.liveMapping(nonce, 18888) && strings.Contains(m.Status(), "93.184.216.34:18888")
+	})
+	// Rapid re-enable: new generation while the old loop exits.
+	m.Start(time.Time{})
+	waitPCP(t, "new window mapping live", func() bool {
+		return srv.liveMapping(nonce, 18888) && strings.Contains(m.Status(), "93.184.216.34:18888")
+	})
+	// Outlast the old loop's 3x300ms delete train: the mapping
+	// must still be live afterwards.
+	time.Sleep(1500 * time.Millisecond)
+	if !srv.liveMapping(nonce, 18888) {
+		t.Fatal("new window mapping deleted by superseded loop's exit deletes")
+	}
+	m.Stop()
+	m.Wait(3 * time.Second)
+	if st := m.Status(); st != "" {
+		t.Fatalf("status after stop=%q want empty", st)
+	}
+	waitPCP(t, "mapping deleted on stop", func() bool { return !srv.liveMapping(nonce, 18888) })
+}
+
+// A renewal granted lifetime 0 means the mapping is gone: the
+// manager must recreate it instead of reporting it active.
+func TestPCPManagerRenewalLifetimeZeroRecreates(t *testing.T) {
+	srv := startFakePCP(t)
+	var nonce [12]byte
+	copy(nonce[:], "managerNonce")
+	m := &pcpManager{
+		nonces: map[int][12]byte{4: nonce},
+		specs: func() []pcpMappingSpec {
+			return []pcpMappingSpec{{family: 4, internalIP: net.ParseIP("127.0.0.1"), internalPort: 18888, suggestedExternalPort: 18888}}
+		},
+		gatewayFor: func(int) (*net.UDPAddr, error) { return srv.addr, nil },
+		renewWait:  func(uint32) time.Duration { return 40 * time.Millisecond },
+	}
+	m.Start(time.Time{})
+	defer m.Stop()
+	waitPCP(t, "mapping live", func() bool { return srv.liveMapping(nonce, 18888) })
+	before := srv.mapRequestCount()
+	srv.zeroOnce.Store(true)
+	waitPCP(t, "zero-lifetime renewal then recreate", func() bool {
+		return srv.mapRequestCount() >= before+2
+	})
+	waitPCP(t, "recreated mapping reported", func() bool {
+		return strings.Contains(m.Status(), "93.184.216.34:18888")
 	})
 }
 

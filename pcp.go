@@ -84,6 +84,11 @@ func buildPCPMapRequest(nonce [12]byte, lifetime uint32, clientIP net.IP, intern
 	b[36] = pcpProtoTCP
 	binary.BigEndian.PutUint16(b[40:42], internalPort)
 	binary.BigEndian.PutUint16(b[42:44], suggPort)
+	if suggIP == nil && clientIP.To4() != nil {
+		// RFC 6887: an IPv4 wildcard suggestion is ::ffff:0.0.0.0,
+		// not the all-zero IPv6 unspecified address.
+		suggIP = net.IPv4zero
+	}
 	if suggIP != nil {
 		s := pcpIP16(suggIP)
 		copy(b[44:60], s[:])
@@ -116,7 +121,10 @@ func parsePCPResponse(pkt []byte) (*pcpResponse, error) {
 		epoch:      binary.BigEndian.Uint32(pkt[8:12]),
 	}
 	if len(pkt) < 60 {
-		return r, nil // header-only (ANNOUNCE-style) response
+		if r.resultCode == 0 {
+			return nil, errors.New("pcp success response without mapping body")
+		}
+		return r, nil // header-only error response
 	}
 	copy(r.nonce[:], pkt[24:36])
 	r.protocol = pkt[36]
@@ -235,7 +243,7 @@ func pcpExchange(ctx context.Context, localIP net.IP, gateway *net.UDPAddr, pack
 				}
 				continue
 			}
-			if src.Port != pcpServerPort || !src.IP.Equal(gateway.IP) {
+			if src.Port != pcpServerPort || !src.IP.Equal(gateway.IP) || src.Zone != gateway.Zone {
 				continue
 			}
 			if n < 24 || n%4 != 0 {
@@ -354,7 +362,13 @@ func loadOrCreatePCPNonces(dataDir string) (map[int][12]byte, error) {
 			copy(n[:], raw)
 			out[fam] = n
 		}
-		if len(out[4]) == 12 && len(out[6]) == 12 {
+		// NOTE: len() of a map-indexed [12]byte is a compile-time
+		// constant, so presence and non-zero content are checked
+		// explicitly; a corrupt file must fall through to
+		// regeneration, never yield predictable all-zero nonces.
+		n4, ok4 := out[4]
+		n6, ok6 := out[6]
+		if ok4 && ok6 && n4 != ([12]byte{}) && n6 != ([12]byte{}) {
 			return out, nil
 		}
 	}
@@ -406,6 +420,13 @@ type pcpManager struct {
 	gen      uint64
 	deadline atomic.Int64 // unix nano exposure deadline, 0 = none
 	wg       sync.WaitGroup
+
+	// famMu serializes mapping loops per address family across
+	// exposure windows: a superseded loop's exit deletes must
+	// complete before the next window creates its mapping (the
+	// tuple, nonce included, is identical across windows).
+	mu4 sync.Mutex
+	mu6 sync.Mutex
 
 	statusMu sync.Mutex
 	status   map[int]pcpStatusEntry
@@ -543,7 +564,17 @@ func pcpFatalCode(code byte) bool {
 	}
 }
 
+func (m *pcpManager) famMutex(family int) *sync.Mutex {
+	if family == 6 {
+		return &m.mu6
+	}
+	return &m.mu4
+}
+
 func (m *pcpManager) mappingLoop(ctx context.Context, family int, gen uint64) {
+	famMu := m.famMutex(family)
+	famMu.Lock()
+	defer famMu.Unlock()
 	var cur *pcpMapping
 	var suggIP net.IP
 	var suggPort uint16
@@ -734,6 +765,13 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int, gen uint64) {
 			m.setStatus(family, gen, nil)
 			continue
 		}
+		if resp.lifetime == 0 {
+			m.logf2("pcp v%d: renewal granted lifetime 0 (mapping gone); recreating", family)
+			cur = nil
+			suggIP, suggPort, haveSugg = prevAssignedIP, prevAssignedPort, true
+			m.setStatus(family, gen, nil)
+			continue
+		}
 		now := time.Now()
 		if pcpEpochInvalid(cur.lastEpoch, cur.lastClientTime, resp.epoch, now) {
 			m.logf2("pcp v%d: gateway epoch diverged (state lost); recreating mapping", family)
@@ -746,6 +784,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int, gen uint64) {
 			m.logf2("pcp v%d: %v", family, verr)
 			continue
 		}
+		cur.gateway = gw
 		cur.assignedIP = resp.assignedIP
 		cur.assignedPort = resp.assignedPort
 		cur.grantedLifetime = resp.lifetime
@@ -781,9 +820,14 @@ func pcpGateway(family int) (*net.UDPAddr, error) {
 func (d *Daemon) pcpSpecs() []pcpMappingSpec {
 	cfg := d.cfg
 	pubPort := uint16(0)
-	if u, err := parsePublicURL(cfg.PublicURL); err == nil && u.Port() != "" {
-		if n, err := strconv.Atoi(u.Port()); err == nil && n >= 1 && n <= 65535 {
-			pubPort = uint16(n)
+	if u, err := parsePublicURL(cfg.PublicURL); err == nil {
+		if u.Port() != "" {
+			if n, err := strconv.Atoi(u.Port()); err == nil && n >= 1 && n <= 65535 {
+				pubPort = uint16(n)
+			}
+		} else if u.Scheme == "https" {
+			// parsePublicURL strips an explicit :443.
+			pubPort = 443
 		}
 	}
 	specs := []pcpMappingSpec{}
