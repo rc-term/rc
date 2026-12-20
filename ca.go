@@ -150,8 +150,29 @@ func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err 
 		if herr != nil {
 			return nil, false, fmt.Errorf("invalid constraint hostname: %w", herr)
 		}
-		tmpl.PermittedDNSDomainsCritical = true
-		tmpl.PermittedDNSDomains = []string{host}
+		if ip := net.ParseIP(host); ip != nil {
+			// IP-constrained CA: permit only this address. DNS
+			// names are pinned to a never-resolving .invalid
+			// domain so real DNS SANs cannot verify under it.
+			var prefix *net.IPNet
+			if ip4 := ip.To4(); ip4 != nil {
+				prefix = &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)}
+			} else {
+				prefix = &net.IPNet{IP: ip.To16(), Mask: net.CIDRMask(128, 128)}
+			}
+			tmpl.PermittedIPRanges = []*net.IPNet{prefix}
+			tmpl.PermittedDNSDomainsCritical = true
+			tmpl.PermittedDNSDomains = []string{".invalid"}
+		} else {
+			// DNS-constrained CA: the host and its subdomains (Go
+			// PermittedDNSDomains semantics), and no IP SAN at all.
+			tmpl.PermittedDNSDomainsCritical = true
+			tmpl.PermittedDNSDomains = []string{host}
+			tmpl.ExcludedIPRanges = []*net.IPNet{
+				{IP: net.ParseIP("0.0.0.0"), Mask: net.CIDRMask(0, 32)},
+				{IP: net.ParseIP("::"), Mask: net.CIDRMask(0, 128)},
+			}
+		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {

@@ -165,6 +165,54 @@ func TestLocalCANameConstraints(t *testing.T) {
 	if err := verify("evil.example.com"); err == nil {
 		t.Fatal("leaf outside name constraints verified")
 	}
+	// Documented Go PermittedDNSDomains semantics: subdomains of
+	// the constrained host verify; IP SANs never do.
+	if err := verify("sub.rc.example.com"); err != nil {
+		t.Fatalf("subdomain leaf rejected: %v", err)
+	}
+	if err := verify("203.0.113.7"); err == nil {
+		t.Fatal("IP leaf verified under DNS-constrained CA")
+	}
+}
+
+func TestLocalCAIPConstraints(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ca, _, err := initLocalCA(dir, "203.0.113.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	verify := func(host string) error {
+		t.Helper()
+		certOut := filepath.Join(dir, "leaf.pem")
+		keyOut := filepath.Join(dir, "leaf-key.pem")
+		if _, err := issueLeaf(ca, host, certOut, keyOut); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := tls.LoadX509KeyPair(certOut, keyOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+		return err
+	}
+	if err := verify("203.0.113.7"); err != nil {
+		t.Fatalf("constrained IP leaf rejected: %v", err)
+	}
+	if err := verify("203.0.113.8"); err == nil {
+		t.Fatal("other-IP leaf verified under IP-constrained CA")
+	}
+	if err := verify("rc.example.com"); err == nil {
+		t.Fatal("DNS leaf verified under IP-constrained CA")
+	}
 }
 
 func certPEMBytes(t *testing.T, path string) []byte {
