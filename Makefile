@@ -4,11 +4,11 @@ BIN ?= rc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test race vet fmt fmt-check check coverage fuzz browser-test install uninstall start stop restart status doctor pair run clean
+.PHONY: help build test race vet fmt fmt-check deps-check check coverage fuzz browser-test install uninstall start stop restart status doctor pair run clean
 
 help: ## Show available targets
 	@printf 'rc — common commands\n\n'
-	@printf '  make build      Build ./rc (trimpath)\n'
+	@printf '  make build      Build ./rc (CGO_ENABLED=0, trimpath, no vcs stamp)\n'
 	@printf '  make test       Run unit/integration tests\n'
 	@printf '  make race       Run tests with the race detector\n'
 	@printf '  make vet        Run go vet\n'
@@ -25,7 +25,7 @@ help: ## Show available targets
 	@printf '  make clean      Remove local build/coverage artifacts\n'
 
 build: ## Build ./rc
-	$(GO) build -trimpath -o $(BIN) .
+	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -o $(BIN) .
 
 test: ## Run tests
 	$(GO) test ./...
@@ -56,7 +56,10 @@ fuzz: ## Bounded fuzz runs
 browser-test: ## Optional dev-only Chrome/CDP ANSI regression test (python3 stdlib + local Chrome; not part of check)
 	python3 tools/ansi_browser_test.py
 
-check: fmt-check vet test race ## Full local validation
+deps-check: ## Fail if any external Go module crept in (zero-dependency invariant)
+	@test "$$(go list -m all)" = "rc" || { echo "unexpected external Go modules:"; go list -m all; exit 1; }
+
+check: fmt-check vet deps-check test race ## Full local validation
 
 install: build ## Install binary and start launchd agent (macOS)
 	./$(BIN) install
