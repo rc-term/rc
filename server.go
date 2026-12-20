@@ -272,6 +272,9 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // the service exposes no discoverable login, pairing page, app shell or
 // asset metadata to unauthorized clients.
 func writeGenericNotFound(w http.ResponseWriter) {
+	// Close pre-auth keep-alives: an unauthenticated probe must not
+	// pin a connection slot for the full idle timeout.
+	w.Header().Set("Connection", "close")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = io.WriteString(w, "Not Found\n")
@@ -373,10 +376,12 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	setSecurityHeaders(w, r.TLS != nil || s.viaPublicProxy(r))
 	if !s.validHost(r.Host, r.TLS != nil) {
+		w.Header().Set("Connection", "close")
 		writeError(w, http.StatusForbidden, "invalid host")
 		return
 	}
 	if !s.validOrigin(r) {
+		w.Header().Set("Connection", "close")
 		writeError(w, http.StatusForbidden, "invalid origin")
 		return
 	}
@@ -408,6 +413,7 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusTooManyRequests, "too many failed authentication attempts")
 				return
 			}
+			w.Header().Set("Connection", "close")
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}

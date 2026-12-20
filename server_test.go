@@ -1655,3 +1655,28 @@ func TestRevokeDoesNotWaitForQueuedInputs(t *testing.T) {
 		t.Fatalf("queued paste executed after revocation: %q", text)
 	}
 }
+
+// Pre-auth responses close the connection so probes cannot pin
+// keep-alive slots for the full idle timeout.
+func TestUnauthenticatedResponseClosesKeepAlive(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	f := newWebFixture(t, e, nil, nil)
+	client := &http.Client{Timeout: 3 * time.Second}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{{"/", 404}, {"/api/sessions", 401}} {
+		resp, err := client.Get(f.baseURL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("GET %s status=%d want %d", tc.path, resp.StatusCode, tc.want)
+		}
+		if !resp.Close && resp.Header.Get("Connection") != "close" {
+			t.Fatalf("GET %s missing Connection: close (Close=%v header=%q)", tc.path, resp.Close, resp.Header.Get("Connection"))
+		}
+	}
+}

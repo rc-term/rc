@@ -1282,3 +1282,37 @@ func TestAdminOffDisablesDirectExposure(t *testing.T) {
 		t.Fatal("live direct connection still open after rc off (read timed out)")
 	}
 }
+
+// tls_listen backs the public side of relay/SSH/tunnel deployments:
+// flooding it must not starve the local loopback HTTP listener.
+func TestTLSListenFloodDoesNotStarveLoopbackHTTP(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	tlsPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cfg.MaxConnections = 4
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	_ = startTestDaemon(t, e, paths, cfg)
+	held := []net.Conn{}
+	for i := 0; i < 6; i++ {
+		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", tlsPort), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial tls_listen: %v", err)
+		}
+		defer c.Close()
+		held = append(held, c)
+	}
+	time.Sleep(300 * time.Millisecond)
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+	if err != nil {
+		t.Fatalf("loopback HTTP starved by tls_listen flood: %v", err)
+	}
+	resp.Body.Close()
+}

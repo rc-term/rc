@@ -671,7 +671,10 @@ func (d *Daemon) Start() error {
 		d.tlsAddr = raw.Addr().String()
 		srv := makeTLSSrv()
 		d.tlsSrv = srv
-		tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: raw, sem: loopbackSem})
+		// tls_listen is the public-facing termination point behind
+		// the relay/SSH/tunnel: count it against the public budget
+		// so a remote flood there cannot starve local loopback HTTP.
+		tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: raw, sem: publicSem})
 	}
 
 	d.startedAt = time.Now()
