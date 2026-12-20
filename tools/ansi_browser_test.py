@@ -849,6 +849,23 @@ def run_stream_checks(ws, port, token, env, rc_bin):
             print("DEBUG revoke failed:", exc)
     check("select: revocation clears frozen state with re-pair guidance", bool(cleared))
 
+    # After revocation no retained snapshot may remain copyable, and
+    # the session list / composer draft must be wiped (auth failure
+    # clears all in-memory terminal state, not just the frozen view).
+    ws.evaluate("(() => { window.__copied.length = 0; return true; })()")
+    menu_click("copyBuffer")
+    time.sleep(0.5)
+    res = ws.evaluate("""(() => ({
+      n: window.__copied.length,
+      err: document.getElementById('error').textContent,
+      fb: document.getElementById('feedback').textContent,
+      listKids: document.getElementById('sessionList').childNodes.length,
+      prompt: document.getElementById('prompt').value }))()""")
+    check("revoke: copy actions find nothing after revocation",
+          res["n"] == 0 and "Nothing to copy" in (res["err"] + res["fb"]), res)
+    check("revoke: session list and draft cleared on auth failure",
+          res["listKids"] == 0 and res["prompt"] == "", res)
+
 
 def run_pop_e2e(tmp, repo, ws):
     """require_pop daemon paired through the real browser pair page."""

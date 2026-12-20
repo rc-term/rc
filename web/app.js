@@ -319,8 +319,7 @@
       }
     } catch (err) {
       if (err && err.authRequired) {
-        teardown();
-        clearSelectState();
+        clearAuthState();
         setNotice(authFailureNotice(!!err.popRequired));
         throw new Error('Authentication required');
       }
@@ -343,8 +342,7 @@
       try { data = await res.json(); } catch (_) { /* ignore */ }
     }
     if (res.status === 401) {
-      teardown();
-      clearSelectState();
+      clearAuthState();
       setNotice(authFailureNotice(res.headers.get('X-RC-PoP-Required') === '1'));
       throw new Error('Authentication required');
     }
@@ -366,6 +364,7 @@
       clearTimeout(retryTimer);
       retryTimer = null;
     }
+    stopDashPoll();
   }
 
   function scheduleRetry() {
@@ -926,8 +925,7 @@
         } catch (err) {
           if (err && err.authRequired) {
             if (streamDead()) return;
-            teardown();
-            clearSelectState();
+            clearAuthState();
             setNotice(authFailureNotice(!!err.popRequired));
             return;
           }
@@ -943,8 +941,7 @@
         const res = await fetch(url, { headers, signal: ac.signal });
         if (streamDead()) return;
         if (res.status === 401) {
-          teardown();
-          clearSelectState();
+          clearAuthState();
           setNotice(authFailureNotice(res.headers.get('X-RC-PoP-Required') === '1'));
           return;
         }
@@ -1269,6 +1266,24 @@
     terminal.textContent = '';
   }
 
+  // Terminal auth failure (revocation or expiry): drop every copy
+  // of terminal content and drafts still held in memory, and stop
+  // polling so a revoked tab goes quiet. Copy actions afterwards
+  // must find nothing left to copy.
+  function clearAuthState() {
+    teardown();
+    clearSelectState();
+    snapshotText = '';
+    snapshotPlain = '';
+    snapshotAnalysis = null;
+    pendingSnapshot = null;
+    sessions = [];
+    viewState.clear();
+    prompt.value = '';
+    sessionListEl.textContent = '';
+    terminalMeta.textContent = '';
+  }
+
   function updateSelectInfo() {
     if (rangeStart === null) {
       selectInfo.textContent = 'Tap a line to select to the end';
@@ -1401,8 +1416,7 @@
         if (popHeaders) Object.assign(headers, popHeaders);
       } catch (err) {
         if (err && err.authRequired) {
-          teardown();
-          clearSelectState();
+          clearAuthState();
           setNotice(authFailureNotice(!!err.popRequired));
           return { ok: false, uncertain: false };
         }
@@ -1425,8 +1439,7 @@
     let data = null;
     try { data = await res.json(); } catch (_) { /* ignore */ }
     if (res.status === 401) {
-      teardown();
-      clearSelectState();
+      clearAuthState();
       setNotice(authFailureNotice(res.headers.get('X-RC-PoP-Required') === '1'));
       return { ok: false, uncertain: false };
     }
