@@ -738,7 +738,11 @@ func TestRelayTokenStrengthFloor(t *testing.T) {
 		// 32 hex chars are only 16 bytes of material.
 		strings.Repeat("ab", 16),
 		// A human passphrase is not 32 bytes of key material.
-		"raw-passphrase-material-of-32+-bytes!!"}
+		"raw-passphrase-material-of-32+-bytes!!",
+		// Control-padded hex must not sneak through base64 leniency.
+		strings.Repeat("ab", 22) + "\n",
+		// Odd-length all-hex is judged as (invalid) hex, not base64.
+		strings.Repeat("a", 63)}
 	for _, tok := range weak {
 		if relayTokenStrongEnough(tok) {
 			t.Errorf("weak token %q accepted", tok)
@@ -764,6 +768,70 @@ func TestRelayTokenStrengthFloor(t *testing.T) {
 }
 
 const opensslRandB64Fixture = "dGVzdC1yZWxheS10b2tlbi1tYXRlcmlhbC1mb3ItdGVzdHM="
+
+type fakeAddrConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c *fakeAddrConn) RemoteAddr() net.Addr { return c.addr }
+
+// One source cannot park more than relayMaxPreAuthPerIP pre-auth
+// connections (checked at entry, before the first line is read).
+func TestRelayPreAuthPerIPCapAtEntry(t *testing.T) {
+	srv := &relayServer{
+		opts:       relayOptions{token: strings.Repeat("ab", 32)},
+		fails:      newRelayFailLimiter(),
+		pending:    make(map[string]*relayPending),
+		controlIPs: make(map[string]int),
+	}
+	var held []net.Conn
+	for i := 0; i < relayMaxPreAuthPerIP; i++ {
+		client, server := net.Pipe()
+		held = append(held, client)
+		go srv.handleControl(server, func() {})
+	}
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+	time.Sleep(200 * time.Millisecond) // let holders park in first-line read
+	client, server := net.Pipe()
+	defer client.Close()
+	go srv.handleControl(server, func() {})
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = client.Write([]byte("HELLO control v1\n"))
+	buf := make([]byte, 64)
+	n, err := client.Read(buf)
+	if err == nil && strings.Contains(string(buf[:n]), "CHAL") {
+		t.Fatal("over-cap connection received a challenge")
+	}
+	if err == nil && n > 0 {
+		t.Fatalf("over-cap connection received %q, want refusal", buf[:n])
+	}
+}
+
+func TestRelayRemoteIPBucketsIPv6By64(t *testing.T) {
+	mk := func(ip string) net.Conn {
+		return &fakeAddrConn{addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 443}}
+	}
+	a := relayRemoteIP(mk("2606:4700:4700::1111"))
+	b := relayRemoteIP(mk("2606:4700:4700::2222"))
+	c := relayRemoteIP(mk("2606:4700:4701::1111"))
+	if a == "" || a != b {
+		t.Fatalf("same /64 must share a bucket: %q vs %q", a, b)
+	}
+	if a == c {
+		t.Fatalf("different /64 must not share a bucket: %q", a)
+	}
+	if got := relayRemoteIP(mk("203.0.113.9")); got != "203.0.113.9" {
+		t.Fatalf("v4 key=%q", got)
+	}
+	if got := relayRemoteIP(mk("::ffff:203.0.113.9")); got != "203.0.113.9" {
+		t.Fatalf("v4-mapped key=%q", got)
+	}
+}
 
 func TestRelayControlLimiterViaHandleControl(t *testing.T) {
 	srv := &relayServer{

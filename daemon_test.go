@@ -969,8 +969,117 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	if d.web.readOnly() {
 		t.Fatal("read-only denied a normal read-write window")
 	}
+	// Past the wall deadline (e.g. after wake from sleep) writes are
+	// denied even before the watchdog tears the window down.
+	d.exposeGate.state().wallDeadline.Store(time.Now().Add(-time.Second).UnixNano())
+	if !d.web.readOnly() {
+		t.Fatal("writable past wall deadline")
+	}
+	d.exposeGate.state().wallDeadline.Store(0)
 	if d.web.consumePoPChallenge(nonce, "dev-gate") {
 		t.Fatal("PoP challenge resurrected in a later window")
+	}
+}
+
+type temporaryAcceptError struct{}
+
+func (temporaryAcceptError) Error() string   { return "temporary accept error" }
+func (temporaryAcceptError) Timeout() bool   { return false }
+func (temporaryAcceptError) Temporary() bool { return true }
+
+type flakyListener struct {
+	net.Listener
+	failures int
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failures > 0 {
+		l.failures--
+		return nil, temporaryAcceptError{}
+	}
+	return l.Listener.Accept()
+}
+
+// A temporary Accept error must not leak the bound socket: the retry
+// reuses it (bind happens exactly once) and the server recovers.
+func TestGatedListenerTemporaryAcceptErrorKeepsSocket(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	binds := 0
+	g := newGatedListener(func() (net.Listener, error) {
+		binds++
+		real, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		return &flakyListener{Listener: real, failures: 3}, nil
+	}, nil, nil)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(g) }()
+	defer srv.Close()
+	g.SetEnabled(true)
+	client := &http.Client{Timeout: 3 * time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := client.Get("http://" + addr + "/")
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve never recovered from temporary Accept errors: %v (binds=%d)", err, binds)
+		}
+		select {
+		case serr := <-serveErr:
+			t.Fatalf("Serve died on temporary Accept error: %v", serr)
+		default:
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if binds != 1 {
+		t.Fatalf("binds=%d, want 1 (temporary errors must reuse the socket)", binds)
+	}
+	// Disable must still close the (single) underlying socket.
+	g.SetEnabled(false)
+	if conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond); err == nil {
+		conn.Close()
+		t.Fatal("port still accepting after disable (socket leaked)")
+	}
+}
+
+// Exposure publishes disabled BEFORE draining writers, so a writer
+// stalled under authGate.RLock cannot keep `rc expose off` atomic-
+// ally stuck in the enabled state.
+func TestExposurePublishesBeforeDrain(t *testing.T) {
+	ws := &WebServer{popChallenges: make(map[string]popChallengeEntry)}
+	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}, web: ws}
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	ws.authGate.RLock() // simulate an in-flight writer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = d.setExposure(false, 0, false)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for d.exposeGate.Enabled() {
+		if time.Now().After(deadline) {
+			ws.authGate.RUnlock()
+			t.Fatal("gate still enabled while drain blocked (publish-after-drain)")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ws.authGate.RUnlock()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("setExposure did not return after writer released")
 	}
 }
 

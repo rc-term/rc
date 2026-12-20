@@ -1163,10 +1163,6 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 		writeError(w, http.StatusForbidden, "read-only mode")
 		return
 	}
-	if s.readOnly() {
-		writeError(w, http.StatusForbidden, "read-only mode")
-		return
-	}
 	if err := s.tmux.SendKey(ctx, meta.PaneID, req.Key); err != nil {
 		s.writeSessionError(w, err)
 		return

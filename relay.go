@@ -315,7 +315,7 @@ func (s *relayServer) deletePendingLocked(id string) *relayPending {
 		return nil
 	}
 	delete(s.pending, id)
-	if ip := connSourceIP(p.conn); ip != "" && s.pendingIPs[ip] > 0 {
+	if ip := relayRemoteIP(p.conn); ip != "" && s.pendingIPs[ip] > 0 {
 		s.pendingIPs[ip]--
 		if s.pendingIPs[ip] == 0 {
 			delete(s.pendingIPs, ip)
@@ -326,7 +326,7 @@ func (s *relayServer) deletePendingLocked(id string) *relayPending {
 
 func (s *relayServer) handlePublic(conn net.Conn) {
 	s.mu.Lock()
-	srcIP := connSourceIP(conn)
+	srcIP := relayRemoteIP(conn)
 	if s.controlConn == nil || s.streams+len(s.pending) >= relayMaxStreams ||
 		(srcIP != "" && s.pendingIPs[srcIP] >= relayMaxPendingPerIP) {
 		s.mu.Unlock()
@@ -381,7 +381,7 @@ func (s *relayServer) admitPromotionLocked(id string, p *relayPending) (string, 
 	if s.streams >= relayMaxStreams {
 		return "", false
 	}
-	srcIP := connSourceIP(p.conn)
+	srcIP := relayRemoteIP(p.conn)
 	if srcIP != "" && s.activeIPs[srcIP] >= relayMaxStreamsPerIP {
 		return "", false
 	}
@@ -419,6 +419,22 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	if s.fails != nil && s.fails.blocked(srcIP) {
 		return
 	}
+	// Bound concurrent pre-auth connections per source at entry:
+	// one IP must not be able to park all global pre-auth slots in
+	// the first-line read. Denial is silent (no failure recorded):
+	// the legitimate connector retries, and fast auth normally
+	// keeps well under this cap.
+	if !s.acquireControlSlot(srcIP) {
+		return
+	}
+	slotHeld := true
+	releaseSlot := func() {
+		if slotHeld {
+			s.releaseControlSlot(srcIP)
+			slotHeld = false
+		}
+	}
+	defer releaseSlot()
 	r := bufio.NewReader(conn)
 	first, err := readRelayLine(r)
 	if err != nil {
@@ -446,6 +462,7 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 		if s.fails != nil {
 			s.fails.succeed(srcIP)
 		}
+		releaseSlot()
 		releasePreAuth() // authenticated from here on
 		s.mu.Lock()
 		p, ok := s.pending[id]
@@ -472,11 +489,6 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 		recordFail()
 		return
 	}
-	if !s.acquireControlSlot(srcIP) {
-		recordFail()
-		return
-	}
-	defer s.releaseControlSlot(srcIP)
 	nonceBytes := make([]byte, 16)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return
@@ -503,6 +515,7 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	if s.fails != nil {
 		s.fails.succeed(srcIP)
 	}
+	releaseSlot()
 	if _, err := io.WriteString(conn, "OK\n"); err != nil {
 		return
 	}
@@ -845,19 +858,21 @@ func parseRelayFlags(args []string, allowed map[string]bool) (map[string]string,
 
 // relayTokenStrongEnough enforces a minimum-entropy floor: the token
 // is an HMAC key an online attacker can guess against the control
-// port, so it must carry at least 32 bytes of material. Hex or
-// base64 encodings are decoded first; anything else must simply be
-// at least 32 bytes long.
+// port, so it must carry at least 32 bytes of decoded key material
+// (hex or base64). Passphrases and short encodings are refused.
 func relayTokenStrongEnough(tok string) bool {
-	// Hex-shaped tokens are judged as hex only: 32 hex chars are
-	// 16 bytes of material and must not sneak through a length rule.
-	hexShaped := len(tok) >= 2 && len(tok)%2 == 0
-	if hexShaped {
-		for _, c := range []byte(tok) {
-			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
-				hexShaped = false
-				break
-			}
+	if tok == "" || hasControl(tok) {
+		return false
+	}
+	// Hex-shaped tokens are judged as hex only, regardless of parity:
+	// 32 hex chars are 16 bytes of material and must not sneak
+	// through the base64 path (Go's decoder ignores \r/\n, hence the
+	// control rejection above).
+	hexShaped := true
+	for _, c := range []byte(tok) {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			hexShaped = false
+			break
 		}
 	}
 	if hexShaped {

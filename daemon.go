@@ -149,11 +149,21 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		fatalCh: make(chan error, 4),
 	}
 	d.web.readOnlyHook = func() bool {
-		// Deny whenever a gate exists and the window is read-only OR
-		// not currently enabled: a write queued across the end of a
-		// read-only window must not slip through on the flag being
-		// cleared as exposure turns off.
-		return d.exposeGate != nil && (!d.exposeGate.Enabled() || d.exposeGate.state().readOnly.Load())
+		// Deny whenever a gate exists and the window is read-only,
+		// past its wall deadline, or not currently enabled: a write
+		// queued across the end of a read-only window must not slip
+		// through on the flag being cleared as exposure turns off.
+		if d.exposeGate == nil {
+			return false
+		}
+		st := d.exposeGate.state()
+		if !st.enabled.Load() || st.readOnly.Load() {
+			return true
+		}
+		if dl := st.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+			return true
+		}
+		return false
 	}
 	d.web.exposureHook = func() bool {
 		if d.exposeGate == nil {
@@ -437,10 +447,14 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			// would kill the serve loop permanently; loop instead
 			// and re-evaluate the gate (which may already be back on).
 			intentional := g.ln != ln
-			if g.ln == ln {
+			closed := g.closed
+			temporary := false
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				temporary = true
+			}
+			if !intentional && !closed && !temporary && g.ln == ln {
 				g.ln = nil
 			}
-			closed := g.closed
 			g.mu.Unlock()
 			if closed {
 				return nil, http.ErrServerClosed
@@ -448,6 +462,14 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			if intentional || !st.enabled.Load() {
 				continue
 			}
+			if temporary {
+				// Serve backs off and retries Accept: keep g.ln
+				// bound so the retry reuses this socket instead of
+				// leaking it (rebind would hit EADDRINUSE forever,
+				// and disable could no longer close it).
+				return nil, err
+			}
+			_ = ln.Close()
 			return nil, err
 		}
 		// Check-and-register atomically with respect to
@@ -670,15 +692,14 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly boo
 			}
 		}(gen, until)
 	}
-	// Publish the whole transition atomically under the gate lock,
-	// draining in-flight writes first: holding authGate.Lock means
-	// no paste/keys can execute across the boundary (writers hold
-	// RLock from re-auth through tmux execution), so when this call
-	// returns no pre-transition write remains in flight. Queued
-	// writers then re-check readOnly()/enabled and are refused.
-	if d.web != nil {
-		d.web.authGate.Lock()
-	}
+	// Publish the transition atomically first: closing tracked
+	// connections/sockets unblocks any stalled in-flight response,
+	// so draining below cannot stall `rc expose off` behind a slow
+	// client (the previous drain-first order could block past the
+	// admin timeout while still reporting exposed). Writers queued
+	// behind inputLocks re-check readOnly()/enabled under authGate
+	// and are refused; writers already executing were admitted
+	// under the old window and drain here before we return.
 	d.exposeGate.state().applyExposure(enabled, gen, deadline, enabled && readOnly)
 	if !enabled && d.web != nil {
 		// Outstanding PoP challenges belong to the window that just
@@ -687,6 +708,7 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly boo
 		d.web.clearPoPChallenges()
 	}
 	if d.web != nil {
+		d.web.authGate.Lock()
 		d.web.authGate.Unlock()
 	}
 	if d.pcp != nil {
