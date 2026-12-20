@@ -531,6 +531,112 @@ func TestConsumeEnrollmentRollbackOnPersistenceFailure(t *testing.T) {
 	}
 }
 
+func TestReconcileSingleOwnerTrimsLegacyState(t *testing.T) {
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "state.json")
+	s, err := NewStore(path, 3650*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pub1 := testDeviceKey(t)
+	_, pub2 := testDeviceKey(t)
+	cap1, code1, _, _ := s.CreateEnrollment()
+	dev1, _, err := s.ConsumeEnrollmentWithPubkey(cap1, code1, "Old Phone", pub1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Second device created later (distinct CreatedAt via clock step).
+	base := s.now()
+	s.now = func() time.Time { return base.Add(time.Hour) }
+	cap2, code2, _, _ := s.CreateEnrollment()
+	dev2, _, err := s.ConsumeEnrollmentWithPubkey(cap2, code2, "New Phone", pub2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return base.Add(2 * time.Hour) }
+	// Persistence failure rolls back in-memory state.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReconcileSingleOwner(1, 30*24*time.Hour); err == nil {
+		_ = os.Chmod(dir, 0o700)
+		t.Fatal("reconcile succeeded against read-only dir")
+	}
+	_ = os.Chmod(dir, 0o700)
+	if views := s.ListDevices(); len(views) != 2 {
+		t.Fatalf("failed reconcile mutated devices: %+v", views)
+	}
+	changed, err := s.ReconcileSingleOwner(1, 30*24*time.Hour)
+	if err != nil || !changed {
+		t.Fatalf("reconcile changed=%v err=%v", changed, err)
+	}
+	views := s.ListDevices()
+	if len(views) != 1 || views[0].ID != dev2.ID {
+		t.Fatalf("reconcile kept wrong devices: %+v (want newest %s)", views, dev2.ID)
+	}
+	// Expiry clamped to CreatedAt+30d regardless of the old 3650d TTL.
+	s.mu.Lock()
+	got := s.state.Devices[0]
+	s.mu.Unlock()
+	if lim := got.CreatedAt.Add(30 * 24 * time.Hour); !got.ExpiresAt.Equal(lim) {
+		t.Fatalf("expiry=%v want clamp %v (dev1=%s)", got.ExpiresAt, lim, dev1.ID)
+	}
+	// Persisted: a fresh store sees the trimmed state.
+	reloaded, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if views := reloaded.ListDevices(); len(views) != 1 || views[0].ID != dev2.ID {
+		t.Fatalf("reloaded devices after reconcile: %+v", views)
+	}
+	// Idempotent second run.
+	changed, err = s.ReconcileSingleOwner(1, 30*24*time.Hour)
+	if err != nil || changed {
+		t.Fatalf("second reconcile changed=%v err=%v, want no-op", changed, err)
+	}
+}
+
+func TestDeviceProtoBackfillOnLoad(t *testing.T) {
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "state.json")
+	s, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pub := testDeviceKey(t)
+	capability, code, _, _ := s.CreateEnrollment()
+	dev, _, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Phone", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Strip the version fields to simulate pre-versioning state.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	devices := doc["devices"].([]any)
+	devices[0].(map[string]any)["proto_version"] = 0
+	delete(devices[0].(map[string]any), "key_alg")
+	out, _ := json.Marshal(doc)
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.mu.Lock()
+	got := reloaded.state.Devices[0]
+	reloaded.mu.Unlock()
+	if got.ID != dev.ID || got.ProtoVersion != currentProtoVersion || got.KeyAlg != deviceKeyAlg {
+		t.Fatalf("backfill proto=%d alg=%q, want %d/%q", got.ProtoVersion, got.KeyAlg, currentProtoVersion, deviceKeyAlg)
+	}
+}
+
 func TestTouchDeviceLastSeenOnlyAfterExplicitTouch(t *testing.T) {
 	dir := shortTempDir(t)
 	path := filepath.Join(dir, "state.json")

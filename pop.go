@@ -51,10 +51,20 @@ func (s *WebServer) issuePoPChallenge(deviceID string) (string, time.Time, error
 	exp := now.Add(popChallengeTTL)
 	s.popMu.Lock()
 	defer s.popMu.Unlock()
+	deviceCount := 0
 	for k, e := range s.popChallenges {
 		if !now.Before(e.exp) {
 			delete(s.popChallenges, k)
+			continue
 		}
+		if e.deviceID == deviceID {
+			deviceCount++
+		}
+	}
+	// Per-device cap first: one (stolen) cookie must not fill the
+	// global pool and starve the legitimate device's challenges.
+	if deviceCount >= popMaxChallengesPerDevice {
+		return "", time.Time{}, errTooManyChallenges
 	}
 	if len(s.popChallenges) >= popMaxChallenges {
 		return "", time.Time{}, errTooManyChallenges
@@ -136,10 +146,7 @@ const (
 )
 
 func (s *WebServer) verifyPoP(r *http.Request, device Device, bodyHashHex string) bool {
-	if device.ProtoVersion != 0 && device.ProtoVersion != currentProtoVersion {
-		return false
-	}
-	if device.KeyAlg != "" && device.KeyAlg != deviceKeyAlg {
+	if device.PublicKey != "" && (device.ProtoVersion != currentProtoVersion || device.KeyAlg != deviceKeyAlg) {
 		return false
 	}
 	nonce := r.Header.Get(popNonceHeader)

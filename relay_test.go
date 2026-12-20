@@ -734,16 +734,19 @@ func TestRelayConnectRejectsNonLoopbackTarget(t *testing.T) {
 }
 
 func TestRelayTokenStrengthFloor(t *testing.T) {
-	weak := []string{"", "short", "test-token", strings.Repeat("a", 31), strings.Repeat("ab", 15)}
+	weak := []string{"", "short", "test-token", strings.Repeat("a", 31), strings.Repeat("ab", 15),
+		// 32 hex chars are only 16 bytes of material.
+		strings.Repeat("ab", 16),
+		// A human passphrase is not 32 bytes of key material.
+		"raw-passphrase-material-of-32+-bytes!!"}
 	for _, tok := range weak {
 		if relayTokenStrongEnough(tok) {
 			t.Errorf("weak token %q accepted", tok)
 		}
 	}
 	strong := []string{
-		strings.Repeat("ab", 32),                 // 32 bytes hex
-		opensslRandB64Fixture,                    // 32 bytes base64
-		"raw-passphrase-material-of-32+-bytes!!", // >=32 raw bytes
+		strings.Repeat("ab", 32), // 32 bytes hex
+		opensslRandB64Fixture,    // 32 bytes base64
 	}
 	for _, tok := range strong {
 		if !relayTokenStrongEnough(tok) {

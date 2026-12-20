@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -606,6 +607,65 @@ func (s *Store) TouchDevice(id string) {
 		}
 		return
 	}
+}
+
+// ReconcileSingleOwner brings legacy persisted state in line with the
+// single-owner invariants enforced for new enrollments: device
+// expiries are clamped to maxTTL past creation, and if more than
+// maxDevices devices are still active, all but the newest are
+// revoked. Called at daemon startup when a remote listener is
+// configured, so an upgraded install cannot silently keep excess
+// devices or decade-long expiries the operator believes are gone.
+// Returns whether state changed. Transactional like other mutations.
+func (s *Store) ReconcileSingleOwner(maxDevices int, maxTTL time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	backup := append([]Device(nil), s.state.Devices...)
+	oldDirty := s.dirty
+	changed := false
+	for i := range s.state.Devices {
+		d := &s.state.Devices[i]
+		if lim := d.CreatedAt.Add(maxTTL); d.ExpiresAt.After(lim) {
+			d.ExpiresAt = lim
+			changed = true
+		}
+	}
+	if maxDevices > 0 {
+		var active []int
+		for i := range s.state.Devices {
+			if now.Before(s.state.Devices[i].ExpiresAt) {
+				active = append(active, i)
+			}
+		}
+		if len(active) > maxDevices {
+			sort.Slice(active, func(a, b int) bool {
+				return s.state.Devices[active[a]].CreatedAt.After(s.state.Devices[active[b]].CreatedAt)
+			})
+			keep := make(map[int]bool, maxDevices)
+			for _, idx := range active[:maxDevices] {
+				keep[idx] = true
+			}
+			kept := s.state.Devices[:0]
+			for i, d := range s.state.Devices {
+				if keep[i] || !now.Before(d.ExpiresAt) {
+					kept = append(kept, d)
+				}
+			}
+			s.state.Devices = kept
+			changed = true
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	s.dirty = true
+	if err := s.saveLocked(); err != nil {
+		s.state.Devices = backup
+		s.dirty = oldDirty
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) ListDevices() []DeviceView {

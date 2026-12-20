@@ -102,6 +102,15 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		return nil, err
 	}
 	store.SetMaxDevices(cfg.MaxDevices)
+	if cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
+		changed, err := store.ReconcileSingleOwner(cfg.MaxDevices, 30*24*time.Hour)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile device state: %w", err)
+		}
+		if changed {
+			logger.Printf("rc: single-owner reconciliation trimmed legacy device state (excess devices revoked, expiries clamped to 30d)")
+		}
+	}
 	var macIdentity ed25519.PrivateKey
 	if paths.MacIdentity != "" {
 		macIdentity, err = loadOrCreateMacIdentity(paths.MacIdentity)
@@ -141,6 +150,19 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 	}
 	d.web.readOnlyHook = func() bool {
 		return d.exposeGate != nil && d.exposeGate.state().readOnly.Load()
+	}
+	d.web.exposureHook = func() bool {
+		if d.exposeGate == nil {
+			return true // local-only mode: no gate to outlive
+		}
+		st := d.exposeGate.state()
+		if !st.enabled.Load() {
+			return false
+		}
+		if dl := st.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+			return false
+		}
+		return true
 	}
 	if cfg.PCPEnabled {
 		if nonces, nerr := loadOrCreatePCPNonces(paths.DataDir); nerr != nil {
@@ -353,9 +375,19 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			if ln != nil {
 				_ = ln.Close()
 			}
+			// Capture the wakeup channel and re-check enabled
+			// atomically under st.mu: a toggle landing between the
+			// enabled check above and the capture would otherwise
+			// park this loop on the NEXT channel while exposure is
+			// already on (missed wakeup — socket never rebinds,
+			// status reports exposed on a dead port).
 			st.mu.Lock()
 			ch := st.changedChanLocked()
+			stillDisabled := !st.enabled.Load()
 			st.mu.Unlock()
+			if !stillDisabled {
+				continue
+			}
 			select {
 			case <-ch:
 				continue

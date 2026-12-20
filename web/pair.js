@@ -162,7 +162,7 @@ async function showMacFingerprint(macPubB64u) {
       }
       const body = await res.json().catch(() => ({}));
       const verdict = await checkEnrollSignature(macPub, res, body, deviceKey ? deviceKey.pubkeyB64u : '', cap);
-      if (verdict === 'bad') {
+      if (verdict === 'bad' || (verdict === 'unsupported' && body.pubkey)) {
         setErrorText('Mac identity signature mismatch (the server did not prove it is the Mac from the QR code). Not continuing \u2014 run rc pair on the Mac again.');
         btn.disabled = false;
         return;

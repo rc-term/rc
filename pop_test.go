@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testDeviceKey(t *testing.T) (*ecdsa.PrivateKey, string) {
@@ -28,6 +29,79 @@ func testDeviceKey(t *testing.T) (*ecdsa.PrivateKey, string) {
 		t.Fatal(err)
 	}
 	return priv, base64.RawURLEncoding.EncodeToString(der)
+}
+
+func TestChallengePerDeviceCap(t *testing.T) {
+	ws := &WebServer{popChallenges: make(map[string]popChallengeEntry)}
+	for i := 0; i < popMaxChallengesPerDevice; i++ {
+		if _, _, err := ws.issuePoPChallenge("dev-a"); err != nil {
+			t.Fatalf("issue %d for dev-a: %v", i, err)
+		}
+	}
+	if _, _, err := ws.issuePoPChallenge("dev-a"); err == nil {
+		t.Fatal("dev-a exceeded per-device challenge cap")
+	}
+	if _, _, err := ws.issuePoPChallenge("dev-b"); err != nil {
+		t.Fatalf("dev-b blocked by dev-a cap: %v", err)
+	}
+}
+
+func TestPairJSAlgMatchesGo(t *testing.T) {
+	raw, err := os.ReadFile("web/pair.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), deviceKeyAlg) {
+		t.Fatalf("pair.js does not carry the Go key algorithm %q", deviceKeyAlg)
+	}
+	if !strings.Contains(string(raw), "rc-enroll-v1") {
+		t.Fatal("pair.js missing enroll domain")
+	}
+}
+
+func TestLastSeenRecordedOnlyAfterPoP(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	priv, pub := testDeviceKey(t)
+	f := newWebFixture(t, e, nil, func(c *Config) { c.RequirePoP = true })
+	capability, secret, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, token, err := f.store.ConsumeEnrollmentWithPubkey(capability, secret, "Activity Phone", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.token = token
+	base := time.Now()
+	f.store.now = func() time.Time { return base.Add(10 * time.Minute) }
+	lastSeen := func() time.Time {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		for _, d := range f.store.state.Devices {
+			if d.ID == dev.ID {
+				return d.LastSeenAt
+			}
+		}
+		return time.Time{}
+	}
+	// Cookie-only bootstrap paths must not fabricate activity.
+	if status, _, _ := f.get("/api/challenge", nil); status != http.StatusOK {
+		t.Fatalf("challenge status=%d", status)
+	}
+	if status, _, _ := f.get("/", nil); status != http.StatusOK {
+		t.Fatalf("static status=%d", status)
+	}
+	if got := lastSeen(); !got.Equal(dev.LastSeenAt) {
+		t.Fatalf("cookie-only paths recorded activity: lastSeen=%v want %v", got, dev.LastSeenAt)
+	}
+	// A PoP-verified API call records activity at the (advanced) clock.
+	headers := signPoP(t, f, priv, dev.ID, cookieHeader(token), http.MethodGet, "/api/sessions", "")
+	if status, _, _ := f.get("/api/sessions", headers); status != http.StatusOK {
+		t.Fatalf("signed sessions status=%d", status)
+	}
+	if got := lastSeen(); !got.Equal(base.Add(10 * time.Minute)) {
+		t.Fatalf("PoP-verified call lastSeen=%v, want %v", got, base.Add(10*time.Minute))
+	}
 }
 
 func TestPoPRejectsMismatchedProtoVersionAndAlg(t *testing.T) {
@@ -410,19 +484,20 @@ func TestPoPChallengeRateLimitIsPerDevice(t *testing.T) {
 	}
 	victimCookie := cookieFromHdr(t, vhdr)
 
-	// Attacker floods its own challenge bucket until rate-limited.
-	saw429 := false
+	// Attacker floods its own challenge bucket until limited: the
+	// per-device pool cap (503) fires well before the rate bucket.
+	sawLimit := false
 	for i := 0; i < popRateLimit+20; i++ {
 		st, _, _ := f.get("/api/challenge", map[string]string{"Cookie": attackerCookie})
-		if st == 429 {
-			saw429 = true
+		if st == http.StatusTooManyRequests || st == http.StatusServiceUnavailable {
+			sawLimit = true
 			break
 		}
-		if st != 200 {
-			t.Fatalf("attacker challenge #%d status=%d want 200/429", i, st)
+		if st != http.StatusOK {
+			t.Fatalf("attacker challenge #%d status=%d want 200/429/503", i, st)
 		}
 	}
-	if !saw429 {
+	if !sawLimit {
 		t.Fatal("attacker challenge flood never hit the per-device limit")
 	}
 	// Victim (different device) is unaffected.

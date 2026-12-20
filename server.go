@@ -26,32 +26,33 @@ import (
 )
 
 const (
-	minPollInterval    = 50 * time.Millisecond
-	maxPollInterval    = time.Minute
-	maxCaptureLines    = 10000
-	minCaptureBytes    = 4 << 10
-	maxCaptureBytes    = 1 << 20
-	maxSSEClients      = 64
-	maxRequestBody     = 64 << 10
-	maxPasteText       = 48 << 10
-	sseKeepalive       = 15 * time.Second
-	sseWriteDeadline   = 10 * time.Second
-	csrfHeader         = "X-RC-CSRF"
-	requestIDHeader    = "X-RC-Request-Id"
-	popNonceHeader     = "X-RC-Pop-Nonce"
-	popBootHeader      = "X-RC-Pop-Boot"
-	popSigHeader       = "X-RC-Pop-Sig"
-	popRateLimit       = 120
-	popRateWindow      = time.Minute
-	popChallengeTTL    = 60 * time.Second
-	popMaxChallenges   = 512
-	sessionCookieName  = "rc_session"
-	enrollRateLimit    = 10
-	enrollRateWindow   = time.Minute
-	authFailRateLimit  = 30
-	authFailRateWindow = time.Minute
-	apiRateLimit       = 600
-	apiRateWindow      = time.Minute
+	minPollInterval           = 50 * time.Millisecond
+	maxPollInterval           = time.Minute
+	maxCaptureLines           = 10000
+	minCaptureBytes           = 4 << 10
+	maxCaptureBytes           = 1 << 20
+	maxSSEClients             = 64
+	maxRequestBody            = 64 << 10
+	maxPasteText              = 48 << 10
+	sseKeepalive              = 15 * time.Second
+	sseWriteDeadline          = 10 * time.Second
+	csrfHeader                = "X-RC-CSRF"
+	requestIDHeader           = "X-RC-Request-Id"
+	popNonceHeader            = "X-RC-Pop-Nonce"
+	popBootHeader             = "X-RC-Pop-Boot"
+	popSigHeader              = "X-RC-Pop-Sig"
+	popRateLimit              = 120
+	popRateWindow             = time.Minute
+	popChallengeTTL           = 60 * time.Second
+	popMaxChallenges          = 512
+	popMaxChallengesPerDevice = 8
+	sessionCookieName         = "rc_session"
+	enrollRateLimit           = 10
+	enrollRateWindow          = time.Minute
+	authFailRateLimit         = 30
+	authFailRateWindow        = time.Minute
+	apiRateLimit              = 600
+	apiRateWindow             = time.Minute
 )
 
 type WebOptions struct {
@@ -63,6 +64,11 @@ type WebOptions struct {
 	// ReadOnly, when set, server-enforces read-only exposure windows
 	// (writes refused). Nil means writable (local-only mode).
 	ReadOnly func() bool
+	// ExposureLive, when set, reports whether the exposure window is
+	// still live (enabled and within its wall deadline). Long-lived
+	// SSE streams consult it per event so a stream cannot outlive
+	// its window beyond the next keepalive tick. Nil means live.
+	ExposureLive func() bool
 }
 
 type WebServer struct {
@@ -96,6 +102,7 @@ type WebServer struct {
 	popMu         sync.Mutex
 	popChallenges map[string]popChallengeEntry
 	readOnlyHook  func() bool
+	exposureHook  func() bool
 	activityMu    sync.Mutex
 	activity      map[string]sessionActivity
 }
@@ -197,6 +204,7 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		popBoot:       popBoot,
 		popChallenges: make(map[string]popChallengeEntry),
 		readOnlyHook:  opt.ReadOnly,
+		exposureHook:  opt.ExposureLive,
 		activity:      make(map[string]sessionActivity),
 	}
 	s.hub = newHub(poll, opt.Tmux.Timeout, s.captureShared)
@@ -1221,6 +1229,9 @@ func (s *WebServer) handleEvents(w http.ResponseWriter, r *http.Request, id stri
 		default:
 		}
 		if !time.Now().Before(ai.device.ExpiresAt) {
+			return true
+		}
+		if s.exposureHook != nil && !s.exposureHook() {
 			return true
 		}
 		_, err := s.store.Authenticate(ai.token)

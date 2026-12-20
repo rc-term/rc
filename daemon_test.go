@@ -970,6 +970,41 @@ func TestSetExposureDefaultAndMaxTTL(t *testing.T) {
 	}
 }
 
+// Rapid off/on toggle storms must never wedge a listener: ending
+// enabled means the socket is bound and accepting.
+func TestGatedListenerToggleStormRebinds(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	g := newGatedListener(func() (net.Listener, error) { return net.Listen("tcp", addr) }, nil, nil)
+	defer g.Close()
+	accepted := make(chan net.Conn, 8)
+	go func() {
+		for {
+			c, err := g.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		g.SetEnabled(i%2 == 0)
+	}
+	g.SetEnabled(true)
+	c := dialRetry(t, addr)
+	defer c.Close()
+	select {
+	case ac := <-accepted:
+		ac.Close()
+	case <-time.After(3 * time.Second):
+		t.Fatal("listener never accepted after toggle storm ending enabled (missed wakeup)")
+	}
+}
+
 func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

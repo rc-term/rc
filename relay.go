@@ -220,8 +220,8 @@ type relayServer struct {
 }
 
 func runRelayServe(ctx context.Context, opts relayOptions) error {
-	if opts.token == "" {
-		return errors.New("relay token is empty")
+	if !relayTokenStrongEnough(opts.token) {
+		return errors.New("relay token too weak: need 32 bytes of material (e.g. openssl rand -base64 32)")
 	}
 	if opts.pendingTimeout <= 0 {
 		opts.pendingTimeout = 10 * time.Second
@@ -406,14 +406,25 @@ func (s *relayServer) releasePromotionLocked(srcIP string) {
 func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	srcIP := relayRemoteIP(conn)
+	recordFail := func() {
+		if s.fails != nil {
+			s.fails.fail(srcIP)
+		}
+	}
+	if s.fails != nil && s.fails.blocked(srcIP) {
+		return
+	}
 	r := bufio.NewReader(conn)
 	first, err := readRelayLine(r)
 	if err != nil {
+		recordFail()
 		return
 	}
 	if strings.HasPrefix(first, "HELLO stream v1 ") {
 		parts := strings.Fields(first)
 		if len(parts) != 5 {
+			recordFail()
 			return
 		}
 		id, macHex := parts[3], parts[4]
@@ -421,7 +432,11 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 		got, err := hex.DecodeString(macHex)
 		exp, _ := hex.DecodeString(expected)
 		if err != nil || !hmac.Equal(got, exp) {
+			recordFail()
 			return
+		}
+		if s.fails != nil {
+			s.fails.succeed(srcIP)
 		}
 		releasePreAuth() // authenticated from here on
 		s.mu.Lock()
@@ -446,10 +461,7 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 		return
 	}
 	if first != "HELLO control v1" {
-		return
-	}
-	srcIP := relayRemoteIP(conn)
-	if s.fails != nil && s.fails.blocked(srcIP) {
+		recordFail()
 		return
 	}
 	nonceBytes := make([]byte, 16)
@@ -462,20 +474,17 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	}
 	line, err := readRelayLine(r)
 	if err != nil {
+		recordFail()
 		return
 	}
 	parts := strings.Fields(line)
 	if len(parts) != 2 || parts[0] != "AUTH" {
-		if s.fails != nil {
-			s.fails.fail(srcIP)
-		}
+		recordFail()
 		return
 	}
 	got, err := hex.DecodeString(parts[1])
 	if err != nil || !hmac.Equal(got, relayMAC(s.opts.token, "rc-relay-v1\n"+nonce)) {
-		if s.fails != nil {
-			s.fails.fail(srcIP)
-		}
+		recordFail()
 		return
 	}
 	if s.fails != nil {
@@ -640,9 +649,23 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 			return err
 		}
 		opts.targetAddrs = pinned
+	} else {
+		// Preset addresses must still be loopback literals: the
+		// connector is a loopback-only splice with no pivot path,
+		// whoever computed the list.
+		if len(opts.targetAddrs) == 0 {
+			return errors.New("relay target resolved to no addresses")
+		}
+		for _, a := range opts.targetAddrs {
+			host, _, err := net.SplitHostPort(a)
+			ip := net.ParseIP(host)
+			if err != nil || ip == nil || !ip.IsLoopback() {
+				return fmt.Errorf("preset relay target %q is not a loopback IP:port", a)
+			}
+		}
 	}
-	if opts.token == "" {
-		return errors.New("relay token is empty")
+	if !relayTokenStrongEnough(opts.token) {
+		return errors.New("relay token too weak: need 32 bytes of material (e.g. openssl rand -base64 32)")
 	}
 	if opts.idleTimeout <= 0 {
 		opts.idleTimeout = 5 * time.Minute
@@ -813,15 +836,27 @@ func parseRelayFlags(args []string, allowed map[string]bool) (map[string]string,
 // base64 encodings are decoded first; anything else must simply be
 // at least 32 bytes long.
 func relayTokenStrongEnough(tok string) bool {
-	if b, err := hex.DecodeString(tok); err == nil && len(b) >= 32 {
-		return true
+	// Hex-shaped tokens are judged as hex only: 32 hex chars are
+	// 16 bytes of material and must not sneak through a length rule.
+	hexShaped := len(tok) >= 2 && len(tok)%2 == 0
+	if hexShaped {
+		for _, c := range []byte(tok) {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				hexShaped = false
+				break
+			}
+		}
+	}
+	if hexShaped {
+		b, err := hex.DecodeString(tok)
+		return err == nil && len(b) >= 32
 	}
 	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
 		if b, err := enc.DecodeString(tok); err == nil && len(b) >= 32 {
 			return true
 		}
 	}
-	return len(tok) >= 32
+	return false
 }
 
 func relayTokenFromEnv(name string) (string, error) {

@@ -64,7 +64,7 @@ deps-check: ## Fail if any external Go module crept in (zero-dependency invarian
 
 check: fmt-check vet deps-check test race ## Full local validation
 
-install: build ## Install binary and start launchd agent (macOS)
+install: deps-check build ## Install binary and start launchd agent (macOS)
 	./$(BIN) install
 
 uninstall: build ## Uninstall LaunchAgent/binary (preserve state)
