@@ -37,7 +37,9 @@ import (
 const (
 	relayMaxPending      = 64
 	relayMaxStreams      = 64
-	relayMaxPendingPerIP = 4 // one source cannot pin every pending slot
+	relayMaxPendingPerIP = 4  // one source cannot pin every pending slot
+	relayMaxStreamsPerIP = 16 // promoted streams per source IP (of 64 global)
+	relayMaxPreAuth      = 32 // unauthenticated control-handshake slots
 	relayLineLimit       = 512
 	relayDialTimeout     = 10 * time.Second
 )
@@ -208,6 +210,7 @@ type relayServer struct {
 	mu            sync.Mutex
 	pending       map[string]*relayPending
 	pendingIPs    map[string]int
+	activeIPs     map[string]int
 	streams       int
 	controlConn   net.Conn
 	controlWriter net.Conn
@@ -242,7 +245,7 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 		return fmt.Errorf("relay public listen: %w", err)
 	}
 	defer publicLn.Close()
-	s := &relayServer{opts: opts, ctx: ctx, pending: make(map[string]*relayPending), pendingIPs: make(map[string]int)}
+	s := &relayServer{opts: opts, ctx: ctx, pending: make(map[string]*relayPending), pendingIPs: make(map[string]int), activeIPs: make(map[string]int)}
 	if opts.ready != nil {
 		opts.ready(publicLn.Addr().String(), controlLn.Addr().String())
 	}
@@ -251,19 +254,24 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 		_ = controlLn.Close()
 		_ = publicLn.Close()
 	}()
-	controlSem := make(chan struct{}, 128)
+	// Pre-auth slots are released the moment a connection
+	// authenticates, so an unauthenticated flood on the control
+	// port cannot starve legitimate stream/control handshakes.
+	// Authenticated streams are bounded by s.streams instead.
+	preAuthSem := make(chan struct{}, relayMaxPreAuth)
 	go func() {
 		for {
 			conn, err := controlLn.Accept()
 			if err != nil {
 				return
 			}
-			// Bound concurrent (pre-auth) control connections.
 			select {
-			case controlSem <- struct{}{}:
+			case preAuthSem <- struct{}{}:
 				go func() {
-					defer func() { <-controlSem }()
-					s.handleControl(conn)
+					var once sync.Once
+					release := func() { once.Do(func() { <-preAuthSem }) }
+					defer release()
+					s.handleControl(conn, release)
 				}()
 			default:
 				_ = conn.Close()
@@ -360,7 +368,40 @@ func (s *relayServer) handlePublic(conn net.Conn) {
 	}
 }
 
-func (s *relayServer) handleControl(conn net.Conn) {
+// admitPromotionLocked checks the global and per-IP stream caps
+// and, on success, promotes the pending entry. Caller holds s.mu
+// and has verified pending[id] == p.
+func (s *relayServer) admitPromotionLocked(id string, p *relayPending) (string, bool) {
+	if s.streams >= relayMaxStreams {
+		return "", false
+	}
+	srcIP := connSourceIP(p.conn)
+	if srcIP != "" && s.activeIPs[srcIP] >= relayMaxStreamsPerIP {
+		return "", false
+	}
+	s.deletePendingLocked(id)
+	s.streams++
+	if srcIP != "" {
+		if s.activeIPs == nil {
+			s.activeIPs = map[string]int{}
+		}
+		s.activeIPs[srcIP]++
+	}
+	return srcIP, true
+}
+
+// releasePromotionLocked undoes admitPromotionLocked. Caller holds s.mu.
+func (s *relayServer) releasePromotionLocked(srcIP string) {
+	s.streams--
+	if srcIP != "" && s.activeIPs[srcIP] > 0 {
+		s.activeIPs[srcIP]--
+		if s.activeIPs[srcIP] == 0 {
+			delete(s.activeIPs, srcIP)
+		}
+	}
+}
+
+func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	r := bufio.NewReader(conn)
@@ -380,16 +421,15 @@ func (s *relayServer) handleControl(conn net.Conn) {
 		if err != nil || !hmac.Equal(got, exp) {
 			return
 		}
+		releasePreAuth() // authenticated from here on
 		s.mu.Lock()
 		p, ok := s.pending[id]
-		// Re-check the combined cap at promotion: pending entries
-		// admitted earlier must not push active streams past the max.
-		if ok && s.streams >= relayMaxStreams {
-			ok = false // leave pending; its timer expires it
-		}
+		srcIP := ""
 		if ok {
-			s.deletePendingLocked(id)
-			s.streams++
+			// Re-check caps at promotion: pending entries admitted
+			// earlier must not push active streams past the maxima.
+			// On refusal the entry stays pending; its timer expires it.
+			srcIP, ok = s.admitPromotionLocked(id, p)
 		}
 		s.mu.Unlock()
 		if !ok {
@@ -399,7 +439,7 @@ func (s *relayServer) handleControl(conn net.Conn) {
 		_ = conn.SetDeadline(time.Time{})
 		spliceRelays(p.conn, &bufferedConn{Conn: conn, r: r}, s.opts.idleTimeout, s.ctx)
 		s.mu.Lock()
-		s.streams--
+		s.releasePromotionLocked(srcIP)
 		s.mu.Unlock()
 		return
 	}
@@ -429,6 +469,7 @@ func (s *relayServer) handleControl(conn net.Conn) {
 	if _, err := io.WriteString(conn, "OK\n"); err != nil {
 		return
 	}
+	releasePreAuth() // authenticated from here on
 	_ = conn.SetDeadline(time.Time{})
 	// Register as the (single) connector, replacing any previous one.
 	wmu := &sync.Mutex{}
@@ -477,27 +518,40 @@ type relayConnectOptions struct {
 	logf        func(format string, args ...any)
 }
 
-// pinRelayTarget validates the target and resolves it ONCE to
-// literal IP:port addresses. Per-stream dials use only these
-// pinned addresses, closing the validate-now/dial-by-name DNS
-// rebinding window.
+// relayLookupHost resolves target hostnames for pinning; a package
+// variable so tests can stub resolution outcomes.
+var relayLookupHost = net.LookupHost
+
+// pinRelayTarget validates and resolves the target in a SINGLE
+// lookup to literal IP:port addresses. Per-stream dials use only
+// these pinned addresses, closing the validate-now/dial-by-name
+// DNS rebinding window. When allowNonLoopback is false every
+// resolved address (including for "localhost") must be loopback.
 func pinRelayTarget(target string, allowNonLoopback bool) ([]string, error) {
-	if err := validateRelayTarget(target, allowNonLoopback); err != nil {
-		return nil, err
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, fmt.Errorf("invalid relay target %q: %w", target, err)
 	}
-	host, port, _ := net.SplitHostPort(target)
 	if ip := net.ParseIP(host); ip != nil {
+		if !allowNonLoopback && !ip.IsLoopback() {
+			return nil, fmt.Errorf("relay target %q is not loopback (pass --allow-nonloopback-target to override)", target)
+		}
 		return []string{net.JoinHostPort(ip.String(), port)}, nil
 	}
-	ips, err := net.LookupHost(host)
+	ips, err := relayLookupHost(host)
 	if err != nil {
 		return nil, fmt.Errorf("relay target %q: %w", target, err)
 	}
 	out := []string{}
 	for _, s := range ips {
-		if ip := net.ParseIP(s); ip != nil {
-			out = append(out, net.JoinHostPort(ip.String(), port))
+		ip := net.ParseIP(s)
+		if ip == nil {
+			continue
 		}
+		if !allowNonLoopback && !ip.IsLoopback() {
+			return nil, fmt.Errorf("relay target %q does not resolve only to loopback (pass --allow-nonloopback-target to override)", target)
+		}
+		out = append(out, net.JoinHostPort(ip.String(), port))
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("relay target %q resolved to no addresses", target)
@@ -517,16 +571,13 @@ func validateRelayTarget(target string, allowNonLoopback bool) error {
 	if allowNonLoopback {
 		return nil
 	}
-	if host == "localhost" {
-		return nil
-	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			return nil
 		}
 		return fmt.Errorf("relay target %q is not loopback (pass --allow-nonloopback-target to override)", target)
 	}
-	ips, err := net.LookupHost(host)
+	ips, err := relayLookupHost(host)
 	if err != nil {
 		return fmt.Errorf("relay target %q: %w", target, err)
 	}
@@ -803,7 +854,20 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	if target == "" {
 		target = "127.0.0.1:8788"
 	}
-	_, allowNonLoopback := flags["allow-nonloopback-target"]
+	// Strict boolean: presence alone must not enable the override,
+	// or a wrapper passing =false silently opens the LAN pivot.
+	allowNonLoopback := false
+	if v, present := flags["allow-nonloopback-target"]; present {
+		switch v {
+		case "", "true":
+			allowNonLoopback = true
+		case "false":
+			allowNonLoopback = false
+		default:
+			fmt.Fprintf(stderr, "rc: --allow-nonloopback-target must be a boolean (got %q)\n", v)
+			return 2
+		}
+	}
 	if err := validateRelayTarget(target, allowNonLoopback); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 2

@@ -698,3 +698,97 @@ func TestRelayPendingIPMapHygiene(t *testing.T) {
 		t.Fatalf("pendingIPs leaked zero entry: %v", s.pendingIPs)
 	}
 }
+
+// Pinning resolves exactly once and enforces loopback on the
+// resolved addresses — including for "localhost".
+func TestPinRelayTargetSingleLookupEnforcesLoopback(t *testing.T) {
+	calls := 0
+	orig := relayLookupHost
+	relayLookupHost = func(host string) ([]string, error) {
+		calls++
+		return []string{"192.168.1.10"}, nil
+	}
+	defer func() { relayLookupHost = orig }()
+	if _, err := pinRelayTarget("localhost:8788", false); err == nil {
+		t.Fatal("localhost resolving to a LAN IP was pinned without opt-in")
+	}
+	if calls != 1 {
+		t.Fatalf("pin made %d lookups, want exactly 1", calls)
+	}
+	addrs, err := pinRelayTarget("localhost:8788", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != "192.168.1.10:8788" {
+		t.Fatalf("pinned=%v", addrs)
+	}
+	if calls != 2 {
+		t.Fatalf("pin made %d lookups total, want 2 (one per pin)", calls)
+	}
+}
+
+// The non-loopback override is a strict boolean: =false must not
+// enable it, and junk values are usage errors.
+func TestRelayConnectAllowFlagStrictBoolean(t *testing.T) {
+	t.Setenv("RC_RELAY_TOKEN", "test-token")
+	fp := strings.Repeat("0", 64)
+	base := []string{"--relay", "127.0.0.1:1", "--fingerprint", fp, "--target", "192.168.1.10:8788"}
+	var errBuf bytes.Buffer
+	if rc := cmdRelayConnect(append(append([]string{}, base...), "--allow-nonloopback-target=false"), io.Discard, &errBuf); rc != 2 {
+		t.Fatalf("=false rc=%d want 2 (stderr=%q)", rc, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "not loopback") {
+		t.Fatalf("=false stderr=%q want loopback refusal", errBuf.String())
+	}
+	errBuf.Reset()
+	if rc := cmdRelayConnect(append(append([]string{}, base...), "--allow-nonloopback-target=bogus"), io.Discard, &errBuf); rc != 2 {
+		t.Fatalf("=bogus rc=%d want 2 (stderr=%q)", rc, errBuf.String())
+	}
+}
+
+// Promotion enforces the per-source-IP stream cap on top of the
+// global cap, and release restores both counters.
+func TestRelayPromotionPerIPCap(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	srv, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	s := &relayServer{
+		pending:    map[string]*relayPending{},
+		pendingIPs: map[string]int{"127.0.0.1": 1},
+		activeIPs:  map[string]int{"127.0.0.1": relayMaxStreamsPerIP},
+	}
+	p := &relayPending{conn: srv}
+	s.pending["x"] = p
+	s.mu.Lock()
+	if _, ok := s.admitPromotionLocked("x", p); ok {
+		t.Fatal("promotion admitted past per-IP stream cap")
+	}
+	s.activeIPs["127.0.0.1"] = relayMaxStreamsPerIP - 1
+	srcIP, ok := s.admitPromotionLocked("x", p)
+	s.mu.Unlock()
+	if !ok {
+		t.Fatal("promotion refused below per-IP cap")
+	}
+	if srcIP != "127.0.0.1" || s.streams != 1 || s.activeIPs["127.0.0.1"] != relayMaxStreamsPerIP {
+		t.Fatalf("post-admit srcIP=%q streams=%d activeIPs=%v", srcIP, s.streams, s.activeIPs)
+	}
+	s.mu.Lock()
+	s.releasePromotionLocked(srcIP)
+	s.mu.Unlock()
+	// The 15 pre-existing same-IP streams remain counted; ours is gone.
+	if s.streams != 0 || s.activeIPs["127.0.0.1"] != relayMaxStreamsPerIP-1 {
+		t.Fatalf("post-release streams=%d activeIPs=%v want 0/%d", s.streams, s.activeIPs, relayMaxStreamsPerIP-1)
+	}
+}
