@@ -116,7 +116,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 	}
 	var tlsCfg *tls.Config
 	if cfg.TLSListen != "" || cfg.DirectListen != "" {
-		tlsCfg, err = LoadTLS(cfg)
+		tlsCfg, err = loadTLS(cfg, logger.Printf)
 		if err != nil {
 			web.Close()
 			return nil, err

@@ -121,8 +121,11 @@ func TestLoadTLSValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTLS valid: %v", err)
 	}
-	if tlsCfg.MinVersion != tls.VersionTLS13 || len(tlsCfg.Certificates) != 1 {
-		t.Fatalf("unexpected tls config: min=%x certs=%d", tlsCfg.MinVersion, len(tlsCfg.Certificates))
+	if tlsCfg.MinVersion != tls.VersionTLS13 || tlsCfg.GetCertificate == nil {
+		t.Fatalf("unexpected tls config: min=%x getCert=%v", tlsCfg.MinVersion, tlsCfg.GetCertificate != nil)
+	}
+	if _, err := tlsCfg.GetCertificate(nil); err != nil {
+		t.Fatalf("GetCertificate on valid config: %v", err)
 	}
 	// Missing SAN for configured public host.
 	cfg := base
@@ -441,5 +444,94 @@ func TestDaemonTLSRepeatedShutdown(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("iteration %d Stop took %s", i, elapsed)
 		}
+	}
+}
+
+func TestCertReloaderReloadsAndFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	bump := time.Now().Add(time.Hour)
+	writePair := func(notAfter time.Time) {
+		t.Helper()
+		c := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), notAfter)
+		for _, p := range []struct{ from, to string }{{c.certPath, certPath}, {c.keyPath, keyPath}} {
+			b, err := os.ReadFile(p.from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p.to, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bump = bump.Add(time.Second)
+		if err := os.Chtimes(certPath, bump, bump); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(keyPath, bump, bump); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePair(time.Now().Add(24 * time.Hour))
+	cfg := DefaultConfig()
+	cfg.TLSListen = "127.0.0.1:8788"
+	cfg.TLSCert = certPath
+	cfg.TLSKey = keyPath
+	cfg.PublicURL = "https://rc.test:8443"
+	cfg.PublicHosts = []string{"rc.test"}
+	tlsCfg, err := loadTLS(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tlsCfg.GetCertificate == nil {
+		t.Fatal("tls config has no GetCertificate")
+	}
+	c1, err := tlsCfg.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstExpiry := c1.Leaf.NotAfter
+	// External renewal replaces both files: next handshake serves the new leaf.
+	writePair(time.Now().Add(48 * time.Hour))
+	c2, err := tlsCfg.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.Leaf.NotAfter.After(firstExpiry) {
+		t.Fatalf("reload did not pick up new cert: expiry %s want after %s", c2.Leaf.NotAfter, firstExpiry)
+	}
+	// A corrupted replacement keeps serving the previous certificate.
+	if err := os.WriteFile(keyPath, []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bump = bump.Add(time.Second)
+	if err := os.Chtimes(keyPath, bump, bump); err != nil {
+		t.Fatal(err)
+	}
+	c3, err := tlsCfg.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c3.Leaf.NotAfter.Equal(c2.Leaf.NotAfter) {
+		t.Fatal("corrupt replacement displaced the previous certificate")
+	}
+	// An expired current certificate fails closed.
+	r := &certReloader{certFile: certPath, keyFile: keyPath}
+	expired := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+	pair, err := tls.LoadX509KeyPair(expired.certPath, expired.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.Leaf = leaf
+	r.cur = &pair
+	r.noteMods()
+	// Files on disk are the corrupt key, so reload fails and the
+	// expired current cert must not be served.
+	if _, err := r.GetCertificate(nil); err == nil {
+		t.Fatal("expired certificate was served; want fail-closed error")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -622,14 +623,31 @@ func validateTLSPrivateKey(path string) error {
 	return nil
 }
 
-func LoadTLS(cfg Config) (*tls.Config, error) {
-	if (cfg.TLSListen == "" && cfg.DirectListen == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
-		return nil, errors.New("tls is not configured")
-	}
-	if err := validateTLSPrivateKey(cfg.TLSKey); err != nil {
+// certReloader serves the configured certificate/key pair and picks
+// up external renewals (e.g. an operator-run lego/certbot DNS-01 job)
+// without a daemon restart — restarting would also reset the
+// exposure gate, which must stay off by default. Reloads go through
+// exactly the same validation as the initial load; on any error the
+// previous certificate keeps being served (covering the two-file
+// non-atomic replacement window), unless it has expired, in which
+// case handshakes fail closed.
+type certReloader struct {
+	certFile string
+	keyFile  string
+	hosts    []string // normalized hostnames the leaf must cover
+	logf     func(format string, args ...any)
+
+	mu      sync.Mutex
+	cur     *tls.Certificate
+	certMod time.Time
+	keyMod  time.Time
+}
+
+func (r *certReloader) load() (*tls.Certificate, error) {
+	if err := validateTLSPrivateKey(r.keyFile); err != nil {
 		return nil, err
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("load tls certificate: %w", err)
 	}
@@ -645,6 +663,60 @@ func LoadTLS(cfg Config) (*tls.Config, error) {
 		return nil, fmt.Errorf("tls certificate is not valid at %s (valid %s to %s)", now.Format(time.RFC3339), leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))
 	}
 	cert.Leaf = leaf
+	for _, h := range r.hosts {
+		if err := leaf.VerifyHostname(h); err != nil {
+			return nil, fmt.Errorf("tls certificate does not cover host %q: %w", h, err)
+		}
+	}
+	return &cert, nil
+}
+
+func (r *certReloader) noteMods() {
+	if fi, err := os.Stat(r.certFile); err == nil {
+		r.certMod = fi.ModTime()
+	}
+	if fi, err := os.Stat(r.keyFile); err == nil {
+		r.keyMod = fi.ModTime()
+	}
+}
+
+func (r *certReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stale := true
+	if ci, err := os.Stat(r.certFile); err == nil {
+		if ki, err := os.Stat(r.keyFile); err == nil {
+			stale = !ci.ModTime().Equal(r.certMod) || !ki.ModTime().Equal(r.keyMod)
+		}
+	}
+	if stale {
+		if nc, err := r.load(); err == nil {
+			r.cur = nc
+			r.noteMods()
+			if r.logf != nil {
+				r.logf("rc: tls certificate reloaded (expires %s)", nc.Leaf.NotAfter.Format(time.RFC3339))
+			}
+		} else if r.logf != nil {
+			r.logf("rc: tls certificate reload failed: %v (keeping previous certificate)", err)
+		}
+	}
+	if r.cur == nil {
+		return nil, errors.New("no valid tls certificate loaded")
+	}
+	if time.Now().After(r.cur.Leaf.NotAfter) {
+		return nil, fmt.Errorf("tls certificate expired at %s", r.cur.Leaf.NotAfter.Format(time.RFC3339))
+	}
+	return r.cur, nil
+}
+
+func LoadTLS(cfg Config) (*tls.Config, error) {
+	return loadTLS(cfg, nil)
+}
+
+func loadTLS(cfg Config, logf func(format string, args ...any)) (*tls.Config, error) {
+	if (cfg.TLSListen == "" && cfg.DirectListen == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
+		return nil, errors.New("tls is not configured")
+	}
 	needed := []string{}
 	if u, err := parsePublicURL(cfg.PublicURL); err == nil {
 		needed = append(needed, hostFromURL(u))
@@ -656,17 +728,22 @@ func LoadTLS(cfg Config) (*tls.Config, error) {
 	}
 	sort.Strings(needed)
 	seen := make(map[string]bool)
+	hosts := []string{}
 	for _, h := range needed {
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
-		if err := leaf.VerifyHostname(h); err != nil {
-			return nil, fmt.Errorf("tls certificate does not cover host %q: %w", h, err)
+		if !seen[h] {
+			seen[h] = true
+			hosts = append(hosts, h)
 		}
 	}
+	r := &certReloader{certFile: cfg.TLSCert, keyFile: cfg.TLSKey, hosts: hosts, logf: logf}
+	first, err := r.load()
+	if err != nil {
+		return nil, err
+	}
+	r.cur = first
+	r.noteMods()
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: r.GetCertificate,
 	}, nil
 }
