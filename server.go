@@ -1021,19 +1021,18 @@ func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusBadRequest, "invalid request id")
 		return
 	}
-	s.authGate.RLock()
-	defer s.authGate.RUnlock()
-	ai, ok := s.reauthUnderGate(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "authentication required")
-		return
-	}
+	// Lock order: deduper reservation -> per-session input lock ->
+	// authGate. Revocation (authGate.Lock) must never wait behind
+	// queued inputs: a queued request holds nothing the revoke path
+	// needs, and once revocation lands its re-auth under the gate
+	// fails before anything executes.
+	ai0, _ := r.Context().Value(authCtxKey{}).(authInfo)
 	finish := func(bool) {}
 	if reqID != "" {
 		fingerprint := inputFingerprint("paste", id, []byte(text))
 		var duplicate bool
 		var err error
-		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai.device.ID+"\x00"+reqID, fingerprint)
+		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai0.device.ID+"\x00"+reqID, fingerprint)
 		if err != nil {
 			s.writeDedupeError(w, err)
 			return
@@ -1046,6 +1045,13 @@ func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id strin
 	}
 	unlock := s.inputLocks.lock(id)
 	defer unlock()
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	ai, ok := s.reauthUnderGate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*s.tmux.Timeout)
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)
@@ -1086,19 +1092,15 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 		writeError(w, http.StatusBadRequest, "invalid request id")
 		return
 	}
-	s.authGate.RLock()
-	defer s.authGate.RUnlock()
-	ai, ok := s.reauthUnderGate(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "authentication required")
-		return
-	}
+	// Lock order as in handlePaste: deduper -> input lock -> authGate,
+	// so revocation never waits behind queued key submissions.
+	ai0, _ := r.Context().Value(authCtxKey{}).(authInfo)
 	finish := func(bool) {}
 	if reqID != "" {
 		fingerprint := inputFingerprint("keys", id, []byte(req.Key))
 		var duplicate bool
 		var err error
-		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai.device.ID+"\x00"+reqID, fingerprint)
+		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai0.device.ID+"\x00"+reqID, fingerprint)
 		if err != nil {
 			s.writeDedupeError(w, err)
 			return
@@ -1111,6 +1113,13 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 	}
 	unlock := s.inputLocks.lock(id)
 	defer unlock()
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	ai, ok := s.reauthUnderGate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*s.tmux.Timeout)
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)

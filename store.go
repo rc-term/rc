@@ -640,6 +640,9 @@ func (s *Store) Off() (devices int, shares int, err error) {
 	devices = len(s.state.Devices)
 	shares = len(s.state.Shares)
 	if devices == 0 && shares == 0 {
+		// Still drop pending enrollments atomically: emergency off
+		// must not leave a redeemable enrollment behind.
+		s.enrollments = make(map[[32]byte]enrollment)
 		return 0, 0, nil
 	}
 	old := clonePersistedState(s.state)
@@ -650,6 +653,10 @@ func (s *Store) Off() (devices int, shares int, err error) {
 	if err := s.commitMutation(old, oldDirty); err != nil {
 		return 0, 0, err
 	}
+	// Clear enrollments under the same lock hold, after the commit:
+	// a concurrent redemption either lands before Off (and is wiped
+	// above) or after (and finds no live enrollment).
+	s.enrollments = make(map[[32]byte]enrollment)
 	return devices, shares, nil
 }
 

@@ -1235,3 +1235,50 @@ func TestSetExposureNegativeTTL(t *testing.T) {
 		t.Fatal("exposure enabled despite rejected negative ttl")
 	}
 }
+
+// rc off is the emergency stop: it must close direct exposure (and
+// with it live direct connections), not only devices and shares.
+func TestAdminOffDisablesDirectExposure(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	directPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
+	_ = startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 3600}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A live raw connection on the direct listener.
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("[::1]:%d", directPort), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial direct listener: %v", err)
+	}
+	defer conn.Close()
+	if err := admin.do(http.MethodPost, "/admin/off", map[string]any{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Exposed || st.ExposedUntil != "" {
+		t.Fatalf("exposure still on after rc off: exposed=%v until=%q", st.Exposed, st.ExposedUntil)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("live direct connection survived rc off")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("live direct connection still open after rc off (read timed out)")
+	}
+}

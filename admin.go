@@ -331,7 +331,13 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
-			d.logger.Printf("remote access off: revoked %d devices, cleared %d shares", devices, shares)
+			// The emergency stop must also close the public side:
+			// drop the exposure gate (live direct connections and
+			// PCP mappings included), not just devices/shares.
+			if d.exposeGate != nil {
+				_ = d.setExposure(false, 0)
+			}
+			d.logger.Printf("remote access off: revoked %d devices, cleared %d shares, direct exposure disabled", devices, shares)
 			writeJSON(w, http.StatusOK, AdminOffResponse{Devices: devices, Shares: shares})
 		case "/admin/pair":
 			if r.Method != http.MethodPost {

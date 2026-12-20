@@ -1604,3 +1604,54 @@ func TestCaptureIncludesANSIStyling(t *testing.T) {
 		t.Fatalf("snapshot plain text damaged: %q", snap.Text)
 	}
 }
+
+// Revocation must not wait behind inputs queued on the per-session
+// input lock, and queued inputs must fail re-authentication instead
+// of executing after the revoke request.
+func TestRevokeDoesNotWaitForQueuedInputs(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "gate", 80, 12, "/bin/cat")
+	f := newWebFixture(t, e, []string{"gate"}, nil)
+	// Hold the per-session input lock so the paste below queues.
+	unlock := f.web.inputLocks.lock(sid)
+	done := make(chan int, 1)
+	go func() {
+		st, _, _ := f.post(f.sessionURLPath(sid, "paste"), `{"text":"hello"}`, nil)
+		done <- st
+	}()
+	// Let the paste goroutine reach the input-lock queue.
+	time.Sleep(500 * time.Millisecond)
+	revoked := make(chan error, 1)
+	go func() {
+		_, err := f.web.RevokeDevice(f.device.ID)
+		revoked <- err
+	}()
+	select {
+	case err := <-revoked:
+		if err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("revoke blocked behind queued input (authGate held across input lock queue)")
+	}
+	unlock()
+	select {
+	case st := <-done:
+		if st != http.StatusUnauthorized {
+			t.Fatalf("queued paste status=%d want 401 after revocation", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued paste never returned")
+	}
+	meta, err := e.tm.ResolveSessionName(context.Background(), "gate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, _, err := f.tm.Capture(context.Background(), meta.PaneID, 50, 1<<16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text, "hello") {
+		t.Fatalf("queued paste executed after revocation: %q", text)
+	}
+}

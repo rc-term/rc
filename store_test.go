@@ -625,3 +625,50 @@ func TestStoreMaxDevices(t *testing.T) {
 		t.Fatalf("wrong secret at limit err=%v want errInvalidEnrollment", err)
 	}
 }
+
+// Off must atomically drop pending enrollments: once Off returns,
+// no previously issued enrollment can redeem, on both the
+// devices-present and devices-empty paths.
+func TestOffClearsPendingEnrollmentsAtomically(t *testing.T) {
+	// Devices-empty path.
+	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700)
+	s, err := NewStore(filepath.Join(dir, "state.json"), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap1, sec1, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Off(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(cap1, sec1, "late", ""); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("enrollment survived Off (empty path): err=%v", err)
+	}
+	// Devices-present path.
+	if _, _, err := s.Off(); err != nil {
+		t.Fatal(err)
+	}
+	cap2, sec2, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(cap2, sec2, "first", ""); err != nil {
+		t.Fatalf("enroll first device: %v", err)
+	}
+	cap3, sec3, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Off(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(cap3, sec3, "late", ""); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("enrollment survived Off (devices path): err=%v", err)
+	}
+	if got := s.ListDevices(); len(got) != 0 {
+		t.Fatalf("devices remain after Off: %v", got)
+	}
+}
