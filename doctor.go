@@ -104,6 +104,9 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		if cfg.DirectListenV4 != "" {
 			r.line("WARN", "direct", fmt.Sprintf("direct_listen_v4 %s configured (shares the exposure gate); exposure starts disabled at every daemon start", cfg.DirectListenV4))
 		}
+		if cfg.PCPEnabled {
+			r.line("WARN", "direct", "pcp_enabled: while exposure is on the daemon requests temporary PCP mappings from the default gateway (UDP 5351, <=30m lifetimes, deleted on expose off; crash-orphaned mappings expire server-side)")
+		}
 	}
 
 	if cfgValid && cfg.ReverseProxy {
@@ -196,6 +199,9 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 					state = "ENABLED"
 				}
 				r.line(lvl, "direct", fmt.Sprintf("exposure %s (toggle with rc expose on|off)", state))
+			}
+			if st.PCPStatus != "" {
+				r.line("OK", "pcp", "active mappings: "+st.PCPStatus)
 			}
 		}
 	}

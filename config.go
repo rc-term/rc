@@ -194,6 +194,7 @@ type Config struct {
 	MaxDevices     int         `json:"max_devices,omitempty"`
 	DirectListen   string      `json:"direct_listen,omitempty"`
 	DirectListenV4 string      `json:"direct_listen_v4,omitempty"` // optional IPv4 companion listener (same port, same expose gate)
+	PCPEnabled     bool        `json:"pcp_enabled,omitempty"`      // request temporary PCP mappings while exposure is on
 	DDNS           *DDNSConfig `json:"ddns,omitempty"`
 	PollInterval   string      `json:"poll_interval,omitempty"`
 	MaxLines       int         `json:"max_lines,omitempty"`
@@ -541,6 +542,9 @@ func ValidateConfig(cfg Config) error {
 		if !cfg.RequirePoP {
 			return errors.New("direct_listen/direct_listen_v4 requires require_pop=true (a public listener must use device-bound proof of possession)")
 		}
+	}
+	if cfg.PCPEnabled && cfg.DirectListen == "" && cfg.DirectListenV4 == "" {
+		return errors.New("pcp_enabled requires direct_listen or direct_listen_v4")
 	}
 	if cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
 		if cfg.TLSListen != "" {

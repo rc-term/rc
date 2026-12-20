@@ -26,6 +26,7 @@ type AdminStatus struct {
 	DirectListenV4 string    `json:"direct_listen_v4,omitempty"`
 	Exposed        bool      `json:"exposed"`
 	ExposedUntil   string    `json:"exposed_until,omitempty"`
+	PCPStatus      string    `json:"pcp_status,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -77,6 +78,10 @@ func (d *Daemon) status() AdminStatus {
 	if u := d.exposedUntil(); !u.IsZero() {
 		until = u.Format(time.RFC3339)
 	}
+	pcpStatus := ""
+	if d.pcp != nil {
+		pcpStatus = d.pcp.Status()
+	}
 	return AdminStatus{
 		Version:        Version,
 		PID:            os.Getpid(),
@@ -89,6 +94,7 @@ func (d *Daemon) status() AdminStatus {
 		DirectListenV4: d.cfg.DirectListenV4,
 		Exposed:        exposed,
 		ExposedUntil:   until,
+		PCPStatus:      pcpStatus,
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
 		Devices:        devices,

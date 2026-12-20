@@ -47,6 +47,7 @@ type Daemon struct {
 	tlsLn        net.Listener
 	tlsLnV4      net.Listener
 	exposeGate   *gatedListener // primary direct listener; disabled at start
+	pcp          *pcpManager    // non-nil only with pcp_enabled; mappings follow the gate
 	exposeGateV4 *gatedListener // optional IPv4 companion, shares the primary gate state
 	// Exposure TTL state (guarded by mu): a generation counter makes
 	// manual on/off supersede any pending expiry timer.
@@ -126,7 +127,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Daemon{
+	d := &Daemon{
 		paths:   paths,
 		cfg:     cfg,
 		tmux:    tm,
@@ -137,7 +138,21 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 		fatalCh: make(chan error, 4),
-	}, nil
+	}
+	if cfg.PCPEnabled {
+		if nonces, nerr := loadOrCreatePCPNonces(paths.DataDir); nerr != nil {
+			logger.Printf("rc: pcp disabled: %v", nerr)
+		} else {
+			d.pcp = &pcpManager{
+				nonces:     nonces,
+				specs:      d.pcpSpecs,
+				gatewayFor: pcpGateway,
+				enabled:    func() bool { return d.exposeGate != nil && d.exposeGate.Enabled() },
+				logf:       logger.Printf,
+			}
+		}
+	}
+	return d, nil
 }
 
 func (d *Daemon) Fatal() <-chan error { return d.fatalCh }
@@ -342,11 +357,18 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
 			d.exposeTimer = nil
 			d.exposeUntil = time.Time{}
 			d.mu.Unlock()
-			d.exposeGate.SetEnabled(false)
+			_ = d.setExposure(false, 0)
 			d.logger.Printf("direct exposure auto-disabled (ttl expired)")
 		})
 	}
 	d.exposeGate.SetEnabled(enabled)
+	if d.pcp != nil {
+		if enabled {
+			d.pcp.Start(d.exposeUntil)
+		} else {
+			d.pcp.Stop()
+		}
+	}
 	return nil
 }
 
@@ -668,6 +690,10 @@ func shutdownHTTPServer(s *http.Server, ctx context.Context) {
 func (d *Daemon) Stop(ctx context.Context) error {
 	d.stopOnce.Do(func() {
 		d.cancel()
+		if d.pcp != nil {
+			d.pcp.Stop()
+			d.pcp.Wait(3 * time.Second)
+		}
 		servers := []*http.Server{}
 		d.mu.Lock()
 		if d.adminSrv != nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -254,12 +255,15 @@ func discoverEgress(ctx context.Context, url string) (string, error) {
 
 func cmdNet(paths Paths, args []string, stdout, stderr io.Writer) int {
 	egress := false
+	probePCPFlag := false
 	for _, a := range args {
 		switch a {
 		case "--egress":
 			egress = true
+		case "--pcp":
+			probePCPFlag = true
 		default:
-			fmt.Fprintf(stderr, "rc: usage: rc net [--egress]\n")
+			fmt.Fprintf(stderr, "rc: usage: rc net [--egress] [--pcp]\n")
 			return 2
 		}
 	}
@@ -315,6 +319,24 @@ func cmdNet(paths Paths, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "egress via api64.ipify.org (IPv6 if available): %s\n", ip)
 		} else {
 			fmt.Fprintf(stdout, "egress IPv6: unavailable (%v)\n", err)
+		}
+	}
+	if probePCPFlag {
+		for _, fam := range []int{6, 4} {
+			gw, err := pcpGateway(fam)
+			if err != nil {
+				fmt.Fprintf(stdout, "pcp v%d: unavailable (%v)\n", fam, err)
+				continue
+			}
+			epoch, err := probePCP(ctx, gw)
+			switch {
+			case errors.Is(err, errPCPUnsupportedVersion):
+				fmt.Fprintf(stdout, "pcp v%d: gateway answers NAT-PMP-style only (PCP unavailable)\n", fam)
+			case err != nil:
+				fmt.Fprintf(stdout, "pcp v%d: no response in 3s (unsupported or UDP filtered)\n", fam)
+			default:
+				fmt.Fprintf(stdout, "pcp v%d: PCP supported (epoch %d)\n", fam, epoch)
+			}
 		}
 	}
 	return 0
