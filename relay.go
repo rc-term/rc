@@ -409,13 +409,13 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	if err != nil {
 		return
 	}
-	if strings.HasPrefix(first, "HELLO stream ") {
+	if strings.HasPrefix(first, "HELLO stream v1 ") {
 		parts := strings.Fields(first)
-		if len(parts) != 4 {
+		if len(parts) != 5 {
 			return
 		}
-		id, macHex := parts[2], parts[3]
-		expected := relayHexMAC(s.opts.token, "rc-relay-stream\n"+id)
+		id, macHex := parts[3], parts[4]
+		expected := relayHexMAC(s.opts.token, "rc-relay-stream-v1\n"+id)
 		got, err := hex.DecodeString(macHex)
 		exp, _ := hex.DecodeString(expected)
 		if err != nil || !hmac.Equal(got, exp) {
@@ -443,7 +443,7 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 		s.mu.Unlock()
 		return
 	}
-	if first != "HELLO control" {
+	if first != "HELLO control v1" {
 		return
 	}
 	nonceBytes := make([]byte, 16)
@@ -667,7 +667,7 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 				}
 			}()
 			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-			if _, err := io.WriteString(conn, "HELLO control\n"); err != nil {
+			if _, err := io.WriteString(conn, "HELLO control v1\n"); err != nil {
 				return
 			}
 			r := bufio.NewReader(conn)
@@ -758,9 +758,9 @@ func (o relayConnectOptions) handleOpen(ctx context.Context, id string) {
 		_ = targetConn.Close()
 		return
 	}
-	mac := relayHexMAC(o.token, "rc-relay-stream\n"+id)
+	mac := relayHexMAC(o.token, "rc-relay-stream-v1\n"+id)
 	_ = streamConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, werr := io.WriteString(streamConn, "HELLO stream "+id+" "+mac+"\n")
+	_, werr := io.WriteString(streamConn, "HELLO stream v1 "+id+" "+mac+"\n")
 	_ = streamConn.SetWriteDeadline(time.Time{})
 	if werr != nil {
 		_ = streamConn.Close()

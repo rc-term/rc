@@ -24,6 +24,15 @@ import (
 
 const popDomain = "rc-pop-v1"
 
+// currentProtoVersion is the single compiled-in device protocol
+// version. It is never negotiated and never configurable: a device
+// bound to any other version fails PoP verification closed and must
+// be re-paired. deviceKeyAlg names the one accepted device key type.
+const (
+	currentProtoVersion = 1
+	deviceKeyAlg        = "ecdsa-p256-spki"
+)
+
 type popChallengeEntry struct {
 	deviceID string
 	exp      time.Time
@@ -127,6 +136,12 @@ const (
 )
 
 func (s *WebServer) verifyPoP(r *http.Request, device Device, bodyHashHex string) bool {
+	if device.ProtoVersion != 0 && device.ProtoVersion != currentProtoVersion {
+		return false
+	}
+	if device.KeyAlg != "" && device.KeyAlg != deviceKeyAlg {
+		return false
+	}
 	nonce := r.Header.Get(popNonceHeader)
 	boot := r.Header.Get(popBootHeader)
 	sigB64u := r.Header.Get(popSigHeader)

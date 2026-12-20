@@ -415,6 +415,7 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// must carry a fresh signature from the device key. A stolen cookie
 	// alone therefore cannot read snapshots/streams or submit input. No
 	// cookie-only fallback exists once a device key is bound.
+	popVerified := false
 	if strings.HasPrefix(path, "/api/") && path != "/api/challenge" {
 		if s.cfg.RequirePoP && device.PublicKey == "" {
 			w.Header().Set("X-RC-PoP-Required", "1")
@@ -432,7 +433,17 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
+			popVerified = true
 		}
+	}
+	// Activity is recorded only after proof of possession (or, for a
+	// keyless local device, after full cookie authentication on a real
+	// API call) — never on the cookie-only challenge bootstrap or
+	// static asset paths, so a stolen cookie cannot fabricate liveness.
+	if popVerified {
+		s.store.TouchDevice(device.ID)
+	} else if !s.popRequired(device) && strings.HasPrefix(path, "/api/") && path != "/api/challenge" {
+		s.store.TouchDevice(device.ID)
 	}
 
 	// /api/challenge is exempt from the shared global bucket: it has its

@@ -30,6 +30,54 @@ func testDeviceKey(t *testing.T) (*ecdsa.PrivateKey, string) {
 	return priv, base64.RawURLEncoding.EncodeToString(der)
 }
 
+func TestPoPRejectsMismatchedProtoVersionAndAlg(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	priv, pub := testDeviceKey(t)
+	f := newWebFixture(t, e, nil, func(c *Config) { c.RequirePoP = true })
+	// Replace the fixture's keyless device with a keyed one.
+	capability, secret, _, err := f.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, token, err := f.store.ConsumeEnrollmentWithPubkey(capability, secret, "Versioned Phone", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dev.ProtoVersion != currentProtoVersion || dev.KeyAlg != deviceKeyAlg {
+		t.Fatalf("enrolled device proto=%d alg=%q, want %d/%q", dev.ProtoVersion, dev.KeyAlg, currentProtoVersion, deviceKeyAlg)
+	}
+	f.token = token
+	headers := signPoP(t, f, priv, dev.ID, cookieHeader(token), http.MethodGet, "/api/sessions", "")
+	if status, _, _ := f.get("/api/sessions", headers); status != http.StatusOK {
+		t.Fatalf("valid v1 PoP = %d, want 200", status)
+	}
+	// A device record bound to a future protocol version or unknown
+	// algorithm must fail closed even with an otherwise valid signature.
+	f.store.mu.Lock()
+	for i := range f.store.state.Devices {
+		if f.store.state.Devices[i].ID == dev.ID {
+			f.store.state.Devices[i].ProtoVersion = currentProtoVersion + 1
+		}
+	}
+	f.store.mu.Unlock()
+	headers = signPoP(t, f, priv, dev.ID, cookieHeader(token), http.MethodGet, "/api/sessions", "")
+	if status, _, _ := f.get("/api/sessions", headers); status != http.StatusUnauthorized {
+		t.Fatalf("future-proto PoP = %d, want 401", status)
+	}
+	f.store.mu.Lock()
+	for i := range f.store.state.Devices {
+		if f.store.state.Devices[i].ID == dev.ID {
+			f.store.state.Devices[i].ProtoVersion = currentProtoVersion
+			f.store.state.Devices[i].KeyAlg = "ecdsa-p384-spki"
+		}
+	}
+	f.store.mu.Unlock()
+	headers = signPoP(t, f, priv, dev.ID, cookieHeader(token), http.MethodGet, "/api/sessions", "")
+	if status, _, _ := f.get("/api/sessions", headers); status != http.StatusUnauthorized {
+		t.Fatalf("unknown-alg PoP = %d, want 401", status)
+	}
+}
+
 func signPoP(t *testing.T, f *webFixture, priv *ecdsa.PrivateKey, deviceID, cookie, method, path, body string) map[string]string {
 	t.Helper()
 	status, _, chalBody := f.get("/api/challenge", map[string]string{"Cookie": cookie})

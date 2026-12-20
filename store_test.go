@@ -531,7 +531,7 @@ func TestConsumeEnrollmentRollbackOnPersistenceFailure(t *testing.T) {
 	}
 }
 
-func TestAuthenticateLastSeenRollbackOnPersistenceFailure(t *testing.T) {
+func TestTouchDeviceLastSeenOnlyAfterExplicitTouch(t *testing.T) {
 	dir := shortTempDir(t)
 	path := filepath.Join(dir, "state.json")
 	s, err := NewStore(path, time.Hour)
@@ -545,26 +545,28 @@ func TestAuthenticateLastSeenRollbackOnPersistenceFailure(t *testing.T) {
 	}
 	base := s.now()
 	s.now = func() time.Time { return base.Add(10 * time.Minute) }
+	// Cookie authentication alone never records activity.
+	if _, err := s.Authenticate(raw); err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	if views := s.ListDevices(); len(views) != 1 || !views[0].LastSeenAt.Equal(dev.LastSeenAt) {
+		t.Fatalf("Authenticate recorded activity: %+v", views)
+	}
+	// Touch rolls back the in-memory timestamp when persistence fails.
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Authenticate(raw); err == nil {
-		_ = os.Chmod(dir, 0o700)
-		t.Fatal("Authenticate succeeded when throttled persistence failed")
-	}
+	s.TouchDevice(dev.ID)
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if views := s.ListDevices(); len(views) != 1 || !views[0].LastSeenAt.Equal(dev.LastSeenAt) {
+		t.Fatalf("failed touch changed in-memory LastSeenAt: %+v", views)
+	}
+	s.TouchDevice(dev.ID)
 	views := s.ListDevices()
-	if len(views) != 1 || !views[0].LastSeenAt.Equal(dev.LastSeenAt) {
-		t.Fatalf("failed persist changed in-memory LastSeenAt: %+v", views)
-	}
-	if _, err := s.Authenticate(raw); err != nil {
-		t.Fatalf("retry authenticate: %v", err)
-	}
-	views = s.ListDevices()
 	if len(views) != 1 || !views[0].LastSeenAt.Equal(base.Add(10*time.Minute)) {
-		t.Fatalf("retry did not persist LastSeenAt: %+v", views)
+		t.Fatalf("touch did not persist LastSeenAt: %+v", views)
 	}
 	reloaded, err := NewStore(path, time.Hour)
 	if err != nil {

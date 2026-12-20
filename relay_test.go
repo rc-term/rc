@@ -361,7 +361,7 @@ func TestRelayRejectsBadStreamMAC(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := fmt.Fprintf(conn, "HELLO stream %s %s\n", strings.Repeat("ab", 16), strings.Repeat("0", 64)); err != nil {
+	if _, err := fmt.Fprintf(conn, "HELLO stream v1 %s %s\n", strings.Repeat("ab", 16), strings.Repeat("0", 64)); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 16)
@@ -568,7 +568,7 @@ func TestValidateRelayTarget(t *testing.T) {
 }
 
 func FuzzReadRelayLine(f *testing.F) {
-	f.Add("HELLO control\n")
+	f.Add("HELLO control v1\n")
 	f.Add("OPEN abc\n")
 	f.Add("\n")
 	f.Add("no-newline-at-all")

@@ -39,13 +39,15 @@ var (
 )
 
 type Device struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	TokenHash  string    `json:"token_hash"`
-	PublicKey  string    `json:"pubkey,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	LastSeenAt time.Time `json:"last_seen_at"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	TokenHash    string    `json:"token_hash"`
+	PublicKey    string    `json:"pubkey,omitempty"`
+	ProtoVersion int       `json:"proto_version,omitempty"`
+	KeyAlg       string    `json:"key_alg,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
 }
 
 type DeviceView struct {
@@ -218,6 +220,14 @@ func (s *Store) load() error {
 		if d.PublicKey != "" {
 			if _, err := parseDevicePublicKey(d.PublicKey); err != nil {
 				return fmt.Errorf("invalid device public key in state: %w", err)
+			}
+			// Devices enrolled before protocol versioning existed are
+			// v1 by construction (the only protocol ever shipped).
+			if d.ProtoVersion == 0 {
+				d.ProtoVersion = currentProtoVersion
+			}
+			if d.KeyAlg == "" {
+				d.KeyAlg = deviceKeyAlg
 			}
 		}
 		if d.CreatedAt.IsZero() || d.ExpiresAt.IsZero() || d.ExpiresAt.Before(d.CreatedAt) {
@@ -526,6 +536,10 @@ func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(s.deviceTTL),
 	}
+	if pubkeyB64u != "" {
+		d.ProtoVersion = currentProtoVersion
+		d.KeyAlg = deviceKeyAlg
+	}
 	oldDirty := s.dirty
 	s.state.Devices = append(s.state.Devices, d)
 	s.dirty = true
@@ -541,7 +555,10 @@ func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u
 }
 
 // Authenticate resolves a device session token. It fails closed for missing,
-// unknown, expired or malformed tokens and persists last-seen throttled.
+// unknown, expired or malformed tokens. It has no side effects: activity
+// (last-seen) is recorded separately via TouchDevice, only after the
+// caller has verified proof of possession (or full cookie auth for a
+// keyless local device), never on the cookie-only bootstrap paths.
 func (s *Store) Authenticate(token string) (Device, error) {
 	if token == "" || len(token) > 256 {
 		return Device{}, errUnauthorized
@@ -558,6 +575,23 @@ func (s *Store) Authenticate(token string) (Device, error) {
 		if !now.Before(d.ExpiresAt) {
 			return Device{}, errUnauthorized
 		}
+		return *d, nil
+	}
+	return Device{}, errUnauthorized
+}
+
+// TouchDevice records throttled device activity. Failures roll back the
+// in-memory timestamp and are otherwise ignored: activity tracking must
+// never turn a successful authenticated request into a failure.
+func (s *Store) TouchDevice(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for i := range s.state.Devices {
+		d := &s.state.Devices[i]
+		if d.ID != id {
+			continue
+		}
 		if now.Sub(d.LastSeenAt) > time.Minute {
 			oldSeen := d.LastSeenAt
 			oldDirty := s.dirty
@@ -567,13 +601,11 @@ func (s *Store) Authenticate(token string) (Device, error) {
 				if err := s.saveLocked(); err != nil {
 					d.LastSeenAt = oldSeen
 					s.dirty = oldDirty
-					return Device{}, err
 				}
 			}
 		}
-		return *d, nil
+		return
 	}
-	return Device{}, errUnauthorized
 }
 
 func (s *Store) ListDevices() []DeviceView {

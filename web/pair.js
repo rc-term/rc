@@ -113,6 +113,18 @@ async function showMacFingerprint(macPubB64u) {
     return;
   }
   showMacFingerprint(macPub);
+  // Identity-pinning probe: when the QR pinned a Mac key, this browser
+  // must be able to verify Ed25519. Fail closed BEFORE the enrollment
+  // secret is sent \u2014 there is no "continue anyway" downgrade path.
+  if (macPub) {
+    try {
+      await crypto.subtle.importKey('raw', b64uDecode(macPub), { name: 'Ed25519' }, false, ['verify']);
+    } catch (_) {
+      setErrorText('This browser cannot verify the Mac identity (Ed25519 unsupported; needs Safari 17+ or a current browser). The pairing link was not used \u2014 update the browser and try again.');
+      document.getElementById('enroll').disabled = true;
+      return;
+    }
+  }
   // Capability probe: exercise WebCrypto + IndexedDB key storage up front so
   // an unsupported browser fails with a clear message, not mid-enroll.
   let deviceKey = null;
@@ -127,13 +139,8 @@ async function showMacFingerprint(macPubB64u) {
       '); enrolling cookie-only (server may require proof of possession).', 'warn');
   }
 
-  let pendingAckRedirect = false;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (pendingAckRedirect) {
-      window.location.replace('/');
-      return;
-    }
     const btn = document.getElementById('enroll');
     const nameEl = document.getElementById('deviceName');
     const name = (nameEl.value || 'Device').trim() || 'Device';
@@ -160,30 +167,6 @@ async function showMacFingerprint(macPubB64u) {
         btn.disabled = false;
         return;
       }
-      if (verdict === 'unsupported' && macPub) {
-        // Persist the device ID before offering Continue: without it the
-        // stored key can never sign (signPop needs the ID) and the device
-        // would loop on lost-key guidance. Failure here is enrollment-
-        // critical, exactly like the verified path below.
-        try {
-          const did = res.headers.get('X-RC-Device-Id');
-          if (deviceKey && did) {
-            deviceKey.record.deviceID = did;
-            await idbPut(deviceKey.db, KEY_ID, deviceKey.record);
-          } else if (deviceKey) {
-            throw new Error('missing device id');
-          }
-        } catch (_) {
-          setErrorText('Enrolled, but the device key record could not be saved in this browser. Run rc pair on the Mac and enroll again from this browser.');
-          btn.disabled = false;
-          return;
-        }
-        setStatus('Enrolled, but this browser cannot verify the Mac identity signature (Ed25519 unsupported here). Click “Continue anyway” to proceed over TLS without identity pinning.', 'warn');
-        btn.textContent = 'Continue anyway';
-        btn.disabled = false;
-        pendingAckRedirect = true;
-        return;
-      }
       try {
         const did = res.headers.get('X-RC-Device-Id');
         if (deviceKey && did) {
@@ -206,11 +189,11 @@ async function showMacFingerprint(macPubB64u) {
 })();
 
 // Verifies X-RC-Enroll-Sig against the QR-pinned Mac Ed25519 public key.
-// The server returns expiresAtUnix in the enroll JSON body for this check.
 // Fail-closed whenever a Mac key is pinned (the production QR path): a
-// missing signature or a verification failure counts as 'bad'. The only
-// 'unsupported' outcomes are a legacy fragment without a Mac key, or a
-// browser whose WebCrypto lacks Ed25519 entirely (NotSupportedError) — a
+// missing signature, a verification failure, or a browser without
+// Ed25519 all count as 'bad' (the pre-flight probe in the enroll flow
+// normally catches unsupported browsers before any secret is sent).
+// The only 'unsupported' outcome is a legacy fragment without a Mac key.
 // client capability an attacker cannot induce without already controlling
 // the delivered JS, in which case no client-side check could help anyway.
 async function checkEnrollSignature(macPubB64u, res, body, expectedPubkeyB64u, capability) {
@@ -234,11 +217,11 @@ async function checkEnrollSignature(macPubB64u, res, body, expectedPubkeyB64u, c
     const enc = new TextEncoder();
     const capDigest = await crypto.subtle.digest('SHA-256', enc.encode(capability || ''));
     const capHashHex = Array.from(new Uint8Array(capDigest)).map((b) => b.toString(16).padStart(2, '0')).join('');
-    const canonical = 'rc-enroll-v1\n' + deviceID + '\n' + (body.pubkey || '') + '\n' + body.expiresAtUnix + '\n' + capHashHex;
+    const canonical = 'rc-enroll-v1\n' + (body.pubkey ? 'ecdsa-p256-spki' : '') + '\n' + deviceID + '\n' + (body.pubkey || '') + '\n' + body.expiresAtUnix + '\n' + capHashHex;
     const digest = await crypto.subtle.digest('SHA-256', enc.encode(canonical));
     const ok = await crypto.subtle.verify('Ed25519', pub, b64uDecode(sigB64u), digest);
     return ok ? 'ok' : 'bad';
   } catch (e) {
-    return e && e.name === 'NotSupportedError' ? 'unsupported' : 'bad';
+    return 'bad';
   }
 }

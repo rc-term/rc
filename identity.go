@@ -103,6 +103,10 @@ func macFingerprint(pubB64u string) string {
 func enrollSignatureMessage(deviceID, devicePubkeyB64u string, expiresUnix int64, capability string) []byte {
 	h := sha256.New()
 	capHash := sha256.Sum256([]byte(capability))
-	fmt.Fprintf(h, "rc-enroll-v1\n%s\n%s\n%d\n%x", deviceID, devicePubkeyB64u, expiresUnix, capHash)
+	keyAlg := ""
+	if devicePubkeyB64u != "" {
+		keyAlg = deviceKeyAlg
+	}
+	fmt.Fprintf(h, "rc-enroll-v1\n%s\n%s\n%s\n%d\n%x", keyAlg, deviceID, devicePubkeyB64u, expiresUnix, capHash)
 	return h.Sum(nil)
 }
