@@ -303,6 +303,9 @@ func (s *relayServer) deletePendingLocked(id string) *relayPending {
 	delete(s.pending, id)
 	if ip := connSourceIP(p.conn); ip != "" && s.pendingIPs[ip] > 0 {
 		s.pendingIPs[ip]--
+		if s.pendingIPs[ip] == 0 {
+			delete(s.pendingIPs, ip)
+		}
 	}
 	return p
 }
@@ -466,8 +469,40 @@ type relayConnectOptions struct {
 	// allowNonLoopbackTarget permits a LAN target; default false
 	// keeps the connector a loopback-only splice (no LAN pivot).
 	allowNonLoopbackTarget bool
-	idleTimeout            time.Duration
-	logf                   func(format string, args ...any)
+	// targetAddrs are the startup-pinned IP:port dial addresses
+	// (resolved once, so per-stream dials cannot be rebound by DNS
+	// to a different host). Computed by runRelayConnect when nil.
+	targetAddrs []string
+	idleTimeout time.Duration
+	logf        func(format string, args ...any)
+}
+
+// pinRelayTarget validates the target and resolves it ONCE to
+// literal IP:port addresses. Per-stream dials use only these
+// pinned addresses, closing the validate-now/dial-by-name DNS
+// rebinding window.
+func pinRelayTarget(target string, allowNonLoopback bool) ([]string, error) {
+	if err := validateRelayTarget(target, allowNonLoopback); err != nil {
+		return nil, err
+	}
+	host, port, _ := net.SplitHostPort(target)
+	if ip := net.ParseIP(host); ip != nil {
+		return []string{net.JoinHostPort(ip.String(), port)}, nil
+	}
+	ips, err := net.LookupHost(host)
+	if err != nil {
+		return nil, fmt.Errorf("relay target %q: %w", target, err)
+	}
+	out := []string{}
+	for _, s := range ips {
+		if ip := net.ParseIP(s); ip != nil {
+			out = append(out, net.JoinHostPort(ip.String(), port))
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("relay target %q resolved to no addresses", target)
+	}
+	return out, nil
 }
 
 // validateRelayTarget refuses non-loopback connector targets unless
@@ -537,8 +572,12 @@ func relayDialTLS(addr, fingerprint string) (*tls.Conn, error) {
 }
 
 func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
-	if err := validateRelayTarget(opts.target, opts.allowNonLoopbackTarget); err != nil {
-		return err
+	if opts.targetAddrs == nil {
+		pinned, err := pinRelayTarget(opts.target, opts.allowNonLoopbackTarget)
+		if err != nil {
+			return err
+		}
+		opts.targetAddrs = pinned
 	}
 	if opts.token == "" {
 		return errors.New("relay token is empty")
@@ -647,10 +686,19 @@ func (o relayConnectOptions) handleOpen(ctx context.Context, id string) {
 		return
 	}
 	dialer := net.Dialer{Timeout: relayDialTimeout}
-	targetConn, err := dialer.DialContext(ctx, "tcp", o.target)
-	if err != nil {
+	var targetConn net.Conn
+	var lastErr error
+	for _, addr := range o.targetAddrs {
+		c, derr := dialer.DialContext(ctx, "tcp", addr)
+		if derr == nil {
+			targetConn = c
+			break
+		}
+		lastErr = derr
+	}
+	if targetConn == nil {
 		if o.logf != nil {
-			o.logf("relay stream %s: target dial: %v", id, err)
+			o.logf("relay stream %s: target dial: %v", id, lastErr)
 		}
 		return
 	}

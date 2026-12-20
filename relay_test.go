@@ -615,3 +615,66 @@ func TestSpliceCtxCancel(t *testing.T) {
 type relayStatusError struct{ code int }
 
 func (e *relayStatusError) Error() string { return fmt.Sprintf("status %d", e.code) }
+
+// Pinned relay targets are literal IPs resolved once at startup.
+func TestPinRelayTarget(t *testing.T) {
+	addrs, err := pinRelayTarget("127.0.0.1:8787", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != "127.0.0.1:8787" {
+		t.Fatalf("pinned=%v", addrs)
+	}
+	addrs, err = pinRelayTarget("localhost:8787", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) == 0 {
+		t.Fatal("localhost pinned to no addresses")
+	}
+	for _, a := range addrs {
+		host, port, err := net.SplitHostPort(a)
+		if err != nil {
+			t.Fatalf("pinned addr %q: %v", a, err)
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() || port != "8787" {
+			t.Fatalf("pinned addr %q not a loopback IP:port", a)
+		}
+	}
+	if _, err := pinRelayTarget("example.com:8787", false); err == nil {
+		t.Fatal("non-loopback target pinned without opt-in")
+	}
+}
+
+// Deleting the last pending stream for an IP removes its
+// pendingIPs entry instead of leaking a zero counter.
+func TestRelayPendingIPMapHygiene(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	srv, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	s := &relayServer{
+		pending:    map[string]*relayPending{},
+		pendingIPs: map[string]int{},
+	}
+	s.pending["x"] = &relayPending{conn: srv}
+	s.pendingIPs["127.0.0.1"] = 1
+	if s.deletePendingLocked("x") == nil {
+		t.Fatal("pending stream not found")
+	}
+	if len(s.pendingIPs) != 0 {
+		t.Fatalf("pendingIPs leaked zero entry: %v", s.pendingIPs)
+	}
+}
