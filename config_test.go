@@ -164,30 +164,51 @@ func TestConfigJSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestValidateConfigReverseProxy(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.ReverseProxy = true
-	cfg.PublicURL = "https://rc.example.com"
-	cfg.PublicHosts = []string{"rc.example.com"}
-	if err := ValidateConfig(cfg); err != nil {
-		t.Fatalf("reverse_proxy https config rejected: %v", err)
+func TestLegacyReverseProxyKeyRejected(t *testing.T) {
+	// The reverse_proxy mode was removed: TLS always terminates on this
+	// machine. A legacy config carrying the key must fail closed at load
+	// (strict unknown-field decoding), never silently ignore it.
+	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","reverse_proxy":true}`)
+	var decoded Config
+	dec := json.NewDecoder(strings.NewReader(string(legacy)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&decoded); err == nil {
+		t.Fatal("legacy reverse_proxy key decoded without error; config load must reject it")
 	}
-	invalid := []struct {
+	// https without a local TLS listener stays invalid.
+	c := DefaultConfig()
+	c.PublicURL = "https://rc.example.com"
+	if err := ValidateConfig(c); err == nil {
+		t.Fatal("https public_url without local TLS listener accepted")
+	}
+}
+
+func TestValidateConfigRemoteInvariants(t *testing.T) {
+	base := func() Config {
+		c := DefaultConfig()
+		c.TLSListen = "127.0.0.1:8788"
+		c.TLSCert = "/tmp/rc-test-cert.pem"
+		c.TLSKey = "/tmp/rc-test-key.pem"
+		c.PublicURL = "https://rc.example.com"
+		c.PublicHosts = []string{"rc.example.com"}
+		c.RequirePoP = true
+		return c
+	}
+	if err := ValidateConfig(base()); err != nil {
+		t.Fatalf("valid remote config rejected: %v", err)
+	}
+	bad := []struct {
 		name string
 		mod  func(*Config)
 	}{
-		{"with tls fields", func(c *Config) {
-			c.ReverseProxy = true
-			c.PublicURL = "https://rc.example.com"
-			c.TLSListen, c.TLSCert, c.TLSKey = "127.0.0.1:8788", "/tmp/cert.pem", "/tmp/key.pem"
-		}},
-		{"http public", func(c *Config) { c.ReverseProxy = true; c.PublicURL = "http://rc.example.com" }},
-		{"loopback http public", func(c *Config) { c.ReverseProxy = true; c.PublicURL = "http://127.0.0.1:8787" }},
-		{"loopback https public", func(c *Config) { c.ReverseProxy = true; c.PublicURL = "https://127.0.0.1:8787" }},
-		{"off https without tls", func(c *Config) { c.PublicURL = "https://rc.example.com" }},
+		{"no require_pop", func(c *Config) { c.RequirePoP = false }},
+		{"max_devices 0", func(c *Config) { c.MaxDevices = 0 }},
+		{"max_devices 2", func(c *Config) { c.MaxDevices = 2 }},
+		{"device ttl 31", func(c *Config) { c.DeviceTTLDays = 31 }},
+		{"loopback public_url", func(c *Config) { c.PublicURL = "https://127.0.0.1:8788" }},
 	}
-	for _, tc := range invalid {
-		c := DefaultConfig()
+	for _, tc := range bad {
+		c := base()
 		tc.mod(&c)
 		if err := ValidateConfig(c); err == nil {
 			t.Errorf("%s: expected validation error, got nil", tc.name)
@@ -222,7 +243,6 @@ func TestValidateConfigDirectListen(t *testing.T) {
 		{"empty host", func(c *Config) { c.DirectListen = ":8443" }},
 		{"no require_pop", func(c *Config) { c.RequirePoP = false }},
 		{"with tls_listen", func(c *Config) { c.TLSListen = "127.0.0.1:8788" }},
-		{"with reverse_proxy", func(c *Config) { c.ReverseProxy = true }},
 		{"without cert", func(c *Config) { c.TLSCert = "" }},
 		{"http public_url", func(c *Config) { c.PublicURL = "http://rc.example.com:8443" }},
 		{"loopback public_url", func(c *Config) {

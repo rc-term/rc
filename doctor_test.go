@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -153,6 +154,7 @@ func TestDoctorTLSValidation(t *testing.T) {
 	cfg.TLSKey = cert.keyPath
 	cfg.PublicURL = "https://rc.test"
 	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
 	if err := saveConfig(paths.Config, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -231,22 +233,6 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		t.Fatalf("doctor missing require_pop OK line:\n%s", out)
 	}
 
-	// require_pop on behind a TLS-terminating reverse proxy: relay WARN,
-	// and no contradictory plain OK line for proof-of-possession.
-	paths = doctorWithDevices(t, func(c *Config) {
-		c.RequirePoP = true
-		c.ReverseProxy = true
-		c.PublicURL = "https://rc.example.com"
-		c.PublicHosts = []string{"rc.example.com"}
-	}, false, true)
-	code, out, _ = runDoctorBuffers(paths)
-	if code != 0 || !strings.Contains(out, "WARN relay-confidentiality") {
-		t.Fatalf("reverse_proxy+require_pop doctor code=%d out=%s", code, out)
-	}
-	if strings.Contains(out, "OK   proof-of-possession") {
-		t.Fatalf("doctor prints contradictory OK proof-of-possession line:\n%s", out)
-	}
-
 	// Remote TLS without require_pop warns.
 	{
 		paths := doctorPaths(t)
@@ -257,15 +243,17 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		cfg.TLSKey = cert.keyPath
 		cfg.PublicURL = "https://rc.test"
 		cfg.PublicHosts = []string{"rc.test"}
-		if err := saveConfig(paths.Config, cfg); err != nil {
+		// Write the (now invalid) config directly: saveConfig validates.
+		rawCfg, _ := json.Marshal(cfg)
+		if err := os.WriteFile(paths.Config, rawCfg, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
 			t.Fatal(err)
 		}
 		code, out, _ := runDoctorBuffers(paths)
-		if code != 0 || !strings.Contains(out, "remote TLS is configured but require_pop is off") {
-			t.Fatalf("remote TLS no-pop doctor code=%d out=%s", code, out)
+		if code == 0 || !strings.Contains(out, "FAIL config") || !strings.Contains(out, "require_pop=true") {
+			t.Fatalf("remote TLS no-pop doctor code=%d out=%s, want FAIL config naming require_pop=true", code, out)
 		}
 	}
 

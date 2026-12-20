@@ -104,6 +104,7 @@ func TestConfigValidation(t *testing.T) {
 	cfg.TLSListen = "127.0.0.1:8788"
 	cfg.TLSCert = "/tmp/cert.pem"
 	cfg.TLSKey = "/tmp/key.pem"
+	cfg.RequirePoP = true
 	if err := ValidateConfig(cfg); err != nil {
 		t.Errorf("valid TLS config rejected: %v", err)
 	}

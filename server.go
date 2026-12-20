@@ -172,7 +172,7 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		tmux:          opt.Tmux,
 		store:         opt.Store,
 		logger:        logger,
-		allowed:       AllowedHosts(opt.Config),
+		allowed:       PublicAllowedHosts(opt.Config),
 		publicURL:     publicURL,
 		poll:          poll,
 		sseSlots:      make(chan struct{}, opt.Config.MaxClients),
@@ -315,37 +315,21 @@ func hostPart(hostport string) (string, bool) {
 	return "", false
 }
 
-// validHost applies a per-listener host policy: the plain HTTP loopback
-// listener accepts loopback host names only, unless reverse_proxy mode is
-// enabled, in which case it accepts the exact allowlist (loopback names
-// plus configured public hosts). The TLS listener always accepts only the
-// allowlist.
+// validHost applies a per-listener host policy: TLS connections accept
+// only the public allowlist (loopback names excluded), and the plain
+// HTTP listener — bound only in local-only mode — accepts loopback host
+// names only. There is no reverse-proxy mode: TLS always terminates on
+// this machine, so no forwarded header is ever trusted.
 func (s *WebServer) validHost(hostport string, tlsConn bool) bool {
 	h, ok := hostPart(hostport)
 	if !ok {
 		return false
 	}
-	if tlsConn || s.cfg.ReverseProxy {
+	if tlsConn {
 		_, allowed := s.allowed[h]
 		return allowed
 	}
 	return isLoopbackHostname(h)
-}
-
-// viaPublicProxy reports whether the request arrived on the plain listener
-// with an allowlisted public (non-loopback) Host while reverse_proxy mode
-// is enabled. HTTPS-ness is derived from configuration only; forwarded
-// headers are never consulted.
-func (s *WebServer) viaPublicProxy(r *http.Request) bool {
-	if r.TLS != nil || !s.cfg.ReverseProxy {
-		return false
-	}
-	h, ok := hostPart(r.Host)
-	if !ok || isLoopbackHostname(h) {
-		return false
-	}
-	_, allowed := s.allowed[h]
-	return allowed
 }
 
 func (s *WebServer) validOrigin(r *http.Request) bool {
@@ -360,8 +344,6 @@ func (s *WebServer) validOrigin(r *http.Request) bool {
 	wantScheme := "http"
 	if r.TLS != nil {
 		wantScheme = "https"
-	} else if s.viaPublicProxy(r) {
-		wantScheme = s.publicURL.Scheme
 	}
 	if !strings.EqualFold(u.Scheme, wantScheme) || !strings.EqualFold(u.Host, r.Host) || u.User != nil {
 		return false
@@ -374,7 +356,7 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// handler refreshes its own per-write deadline before every
 	// write, so long-lived streams are unaffected.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
-	setSecurityHeaders(w, r.TLS != nil || s.viaPublicProxy(r))
+	setSecurityHeaders(w, r.TLS != nil)
 	if !s.validHost(r.Host, r.TLS != nil) {
 		w.Header().Set("Connection", "close")
 		writeError(w, http.StatusForbidden, "invalid host")
@@ -675,7 +657,7 @@ func (s *WebServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok
 		MaxAge:   maxAge,
 		Expires:  expires,
 		HttpOnly: true,
-		Secure:   r.TLS != nil || s.viaPublicProxy(r),
+		Secure:   r.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
 	})
 }

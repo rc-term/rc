@@ -395,7 +395,7 @@ func issueLeaf(ca *localCA, host, certOut, keyOut string) (fingerprint string, e
 
 func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintf(stderr, "rc: usage: rc ca init <hostname> [--unconstrained] | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
+		fmt.Fprintf(stderr, "rc: usage: rc ca init <hostname> | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
 		return 2
 	}
 	if len(args) == 0 {
@@ -405,12 +405,9 @@ func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "init":
 		constrainHost := ""
-		unconstrained := false
 		bad := false
 		for _, a := range args[1:] {
 			switch {
-			case a == "--unconstrained" && !unconstrained:
-				unconstrained = true
 			case strings.HasPrefix(a, "-"):
 				bad = true
 			case constrainHost == "":
@@ -419,11 +416,8 @@ func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 				bad = true
 			}
 		}
-		if bad || (constrainHost == "" && !unconstrained) || (constrainHost != "" && unconstrained) {
+		if bad || constrainHost == "" {
 			return usage()
-		}
-		if unconstrained {
-			fmt.Fprintf(stderr, "warning: creating an UNCONSTRAINED rc CA: anyone with rc-ca.key can mint certificates trusted by your iPhone for any site until the profile is removed\n")
 		}
 		ca, created, err := initLocalCA(paths.DataDir, constrainHost)
 		if err != nil {

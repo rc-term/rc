@@ -426,6 +426,7 @@ func TestValidateConfigDDNS(t *testing.T) {
 		c.TLSListen = "127.0.0.1:8788"
 		c.TLSCert = "/tmp/rc-test-cert.pem"
 		c.TLSKey = "/tmp/rc-test-key.pem"
+		c.RequirePoP = true
 		c.DDNS = d
 		return c
 	}

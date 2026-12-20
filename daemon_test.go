@@ -69,6 +69,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
+	cfg.MaxDevices = 0 // local-only test daemon: pairing a second device is allowed
 	d := startTestDaemon(t, e, paths, cfg)
 
 	info, err := os.Stat(paths.Socket)
@@ -1294,6 +1295,7 @@ func TestTLSListenFloodDoesNotStarveLoopbackHTTP(t *testing.T) {
 	cfg := testDaemonConfig(port)
 	cfg.MaxConnections = 4
 	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.RequirePoP = true
 	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
 	cfg.TLSCert = cert.certPath
 	cfg.TLSKey = cert.keyPath

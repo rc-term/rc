@@ -5,9 +5,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -201,6 +204,7 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", port)
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", port)
 	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
 	cfg.TLSCert = cert.certPath
 	cfg.TLSKey = cert.keyPath
 	cfg.PollInterval = "60ms"
@@ -290,7 +294,10 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	tls12Transport.CloseIdleConnections()
 
 	// Enrollment over HTTPS sets Secure, HttpOnly, SameSite=Strict cookie and HSTS.
-	enrollBody, _ := json.Marshal(map[string]string{"code": code, "name": "HTTPS Phone"})
+	// require_pop is mandatory on remote listeners, so enrollment must
+	// bind a device key.
+	enrollPriv, enrollPubkey := testDeviceKey(t)
+	enrollBody, _ := json.Marshal(map[string]string{"code": code, "name": "HTTPS Phone", "pubkey": enrollPubkey})
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, strings.NewReader(string(enrollBody)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
@@ -299,6 +306,7 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HTTPS enroll: %v", err)
 	}
+	enrollDeviceID := resp.Header.Get("X-RC-Device-Id")
 	data, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -321,9 +329,10 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	}
 	listBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(string(listBody), sid) {
-		t.Fatalf("HTTPS list status=%d body=%s", resp.StatusCode, listBody)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("HTTPS list with cookie only status=%d body=%s, want 401 (PoP required)", resp.StatusCode, listBody)
 	}
+	_ = sid
 	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
 	req.Header.Set("Origin", "http://rc.test:"+fmt.Sprint(port))
@@ -348,7 +357,7 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Fatalf("evil Host over TLS status=%d", resp.StatusCode)
 	}
-	// Origin host must equal the request Host (Cloudflare httpHostHeader contract).
+	// Loopback Host values are never accepted on a TLS listener.
 	req, _ = http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
 	req.Header.Set("Origin", baseURL)
@@ -359,15 +368,47 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	}
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 403 || !strings.Contains(string(body), "invalid origin") {
-		t.Fatalf("Origin/Host mismatch over TLS status=%d body=%s want 403 invalid origin", resp.StatusCode, body)
+	if resp.StatusCode != 403 || !strings.Contains(string(body), "invalid host") {
+		t.Fatalf("loopback Host over TLS status=%d body=%s want 403 invalid host", resp.StatusCode, body)
 	}
-	// SSE over TLS works with the Secure cookie.
+	// SSE over TLS works with the Secure cookie plus a PoP signature
+	// (cookie alone is rejected under require_pop).
 	sseResp, err := func() (*http.Response, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		creq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/challenge", nil)
+		creq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+		cresp, err := client.Do(creq)
+		if err != nil {
+			return nil, err
+		}
+		defer cresp.Body.Close()
+		if cresp.StatusCode != 200 {
+			return nil, fmt.Errorf("challenge status=%d", cresp.StatusCode)
+		}
+		var chal struct {
+			Nonce string `json:"nonce"`
+			Boot  string `json:"boot"`
+		}
+		if err := json.NewDecoder(cresp.Body).Decode(&chal); err != nil {
+			return nil, err
+		}
+		decodedPath := "/api/sessions/" + sid + "/events"
+		emptyHash := sha256.Sum256(nil)
+		canonical := popDomain + "\n" + http.MethodGet + "\n" + decodedPath + "\n" + hex.EncodeToString(emptyHash[:]) + "\n" + enrollDeviceID + "\n" + chal.Nonce + "\n" + chal.Boot
+		digest := sha256.Sum256([]byte(canonical))
+		rNum, sNum, err := ecdsa.Sign(rand.Reader, enrollPriv, digest[:])
+		if err != nil {
+			return nil, err
+		}
+		sig := make([]byte, 64)
+		rNum.FillBytes(sig[:32])
+		sNum.FillBytes(sig[32:])
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/sessions/"+strings.ReplaceAll(sid, "$", "%24")+"/events", nil)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+		req.Header.Set(popNonceHeader, chal.Nonce)
+		req.Header.Set(popBootHeader, chal.Boot)
+		req.Header.Set(popSigHeader, base64.RawURLEncoding.EncodeToString(sig))
 		return client.Do(req)
 	}()
 	if err != nil {
@@ -405,6 +446,7 @@ func TestDaemonTLSRepeatedShutdown(t *testing.T) {
 	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", port)
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", port)
 	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
 	cfg.TLSCert = cert.certPath
 	cfg.TLSKey = cert.keyPath
 	cfg.PollInterval = "60ms"

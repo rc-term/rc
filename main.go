@@ -309,9 +309,6 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	if st.TLSListen != "" {
 		fmt.Fprintf(stdout, "https:    https://%s (origin target)\n", st.TLSListen)
 	}
-	if st.ReverseProxy {
-		fmt.Fprintf(stdout, "proxy:    loopback reverse-proxy mode (no local TLS)\n")
-	}
 	fmt.Fprintf(stdout, "pop:      require_pop=%v (device proof of possession)\n", st.RequirePoP)
 	if st.DirectListen != "" {
 		fmt.Fprintf(stdout, "direct:   %s exposed=%v (toggle: rc expose on|off)\n", st.DirectListen, st.Exposed)

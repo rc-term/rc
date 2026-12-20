@@ -189,7 +189,6 @@ type Config struct {
 	TLSCert        string      `json:"tls_cert,omitempty"`
 	TLSKey         string      `json:"tls_key,omitempty"`
 	PublicHosts    []string    `json:"public_hosts,omitempty"`
-	ReverseProxy   bool        `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool        `json:"require_pop,omitempty"`
 	MaxDevices     int         `json:"max_devices,omitempty"`
 	DirectListen   string      `json:"direct_listen,omitempty"`
@@ -212,6 +211,7 @@ func DefaultConfig() Config {
 		MaxLines:       defaultMaxLines,
 		MaxBytes:       defaultMaxBytes,
 		MaxClients:     defaultMaxClients,
+		MaxDevices:     1,
 		DeviceTTLDays:  int(defaultDeviceTTL / (24 * time.Hour)),
 		MaxConnections: defaultMaxConns,
 	}
@@ -518,9 +518,6 @@ func ValidateConfig(cfg Config) error {
 		if cfg.TLSListen != "" {
 			return errors.New("direct_listen/direct_listen_v4 and tls_listen are mutually exclusive (direct_listen replaces tls_listen)")
 		}
-		if cfg.ReverseProxy {
-			return errors.New("direct_listen/direct_listen_v4 must not be combined with reverse_proxy")
-		}
 		if cfg.DirectListen != "" {
 			if err := validateDirectListen(cfg.DirectListen); err != nil {
 				return err
@@ -545,9 +542,6 @@ func ValidateConfig(cfg Config) error {
 				return errors.New("direct_listen and direct_listen_v4 must use the same port (public_url carries one port)")
 			}
 		}
-		if !cfg.RequirePoP {
-			return errors.New("direct_listen/direct_listen_v4 requires require_pop=true (a public listener must use device-bound proof of possession)")
-		}
 	}
 	if cfg.PCPEnabled && cfg.DirectListen == "" && cfg.DirectListenV4 == "" {
 		return errors.New("pcp_enabled requires direct_listen or direct_listen_v4")
@@ -567,19 +561,22 @@ func ValidateConfig(cfg Config) error {
 	} else if cfg.TLSCert != "" || cfg.TLSKey != "" {
 		return errors.New("tls_cert/tls_key set without tls_listen, direct_listen or direct_listen_v4")
 	}
+	// Single-owner remote invariants: every remote listener (direct or
+	// behind an opaque relay) must require device-bound proof of
+	// possession and must allow exactly one authorized device. No
+	// configuration combination may silently weaken these factors.
+	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
+	if remote && !cfg.RequirePoP {
+		return errors.New("remote listeners (tls_listen/direct_listen/direct_listen_v4) require require_pop=true (device-bound proof of possession on every sensitive operation)")
+	}
+	if remote && cfg.MaxDevices != 1 {
+		return errors.New("remote listeners require max_devices=1 (single-owner mode); set \"max_devices\": 1 or remove the remote listener")
+	}
 	u, err := parsePublicURL(cfg.PublicURL)
 	if err != nil {
 		return err
 	}
-	if cfg.ReverseProxy {
-		if cfg.TLSListen != "" || cfg.TLSCert != "" || cfg.TLSKey != "" {
-			return errors.New("reverse_proxy must not be combined with tls_listen, tls_cert or tls_key")
-		}
-		if u.Scheme != "https" || isLoopbackHostname(hostFromURL(u)) {
-			return errors.New("reverse_proxy requires a non-loopback https public_url")
-		}
-	}
-	if u.Scheme == "https" && !cfg.ReverseProxy {
+	if u.Scheme == "https" {
 		if (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
 			return errors.New("https public_url requires tls_listen/direct_listen, tls_cert and tls_key")
 		}
@@ -596,7 +593,7 @@ func ValidateConfig(cfg Config) error {
 		if strings.ContainsAny(norm, ":") && net.ParseIP(norm) == nil {
 			return fmt.Errorf("invalid public_hosts entry %q", h)
 		}
-		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "" && !cfg.ReverseProxy)) {
+		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "")) {
 			return errors.New("non-loopback public_hosts require an https public_url with local TLS")
 		}
 		hosts[norm] = struct{}{}
@@ -607,8 +604,8 @@ func ValidateConfig(cfg Config) error {
 			return err
 		}
 	}
-	if (cfg.DirectListen != "" || cfg.DirectListenV4 != "") && (u.Scheme != "https" || isLoopbackHostname(pubHost)) {
-		return errors.New("direct_listen requires an https public_url with a non-loopback host")
+	if remote && (u.Scheme != "https" || isLoopbackHostname(pubHost)) {
+		return errors.New("remote listeners require an https public_url with a non-loopback host")
 	}
 	if cfg.DDNS != nil {
 		if err := validateDDNSConfig(cfg.DDNS, hosts, pubHost); err != nil {
@@ -627,8 +624,8 @@ func ValidateConfig(cfg Config) error {
 	if cfg.MaxClients < 1 || cfg.MaxClients > maxSSEClients {
 		return fmt.Errorf("max_clients must be between 1 and %d", maxSSEClients)
 	}
-	if cfg.DeviceTTLDays < 1 || cfg.DeviceTTLDays > 3650 {
-		return errors.New("device_ttl_days must be between 1 and 3650")
+	if cfg.DeviceTTLDays < 1 || cfg.DeviceTTLDays > 30 {
+		return errors.New("device_ttl_days must be between 1 and 30")
 	}
 	if cfg.MaxConnections < cfg.MaxClients || cfg.MaxConnections > 4096 {
 		return fmt.Errorf("max_connections must be between max_clients (%d) and 4096", cfg.MaxClients)
@@ -637,6 +634,18 @@ func ValidateConfig(cfg Config) error {
 		return errors.New("max_devices must be between 0 (unlimited) and 1000")
 	}
 	return nil
+}
+
+// PublicAllowedHosts returns the TLS-listener Host allowlist: configured
+// public hosts plus the public URL host, with loopback names removed.
+// A public TLS socket must never accept loopback Host values — local
+// administration uses the Unix socket, not a spoofable Host header.
+func PublicAllowedHosts(cfg Config) map[string]struct{} {
+	out := AllowedHosts(cfg)
+	for _, loopback := range []string{"localhost", "127.0.0.1", "::1"} {
+		delete(out, loopback)
+	}
+	return out
 }
 
 // AllowedHosts returns loopback names plus configured public hosts and the

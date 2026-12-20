@@ -20,7 +20,6 @@ type AdminStatus struct {
 	StartedAt      time.Time `json:"started_at"`
 	Listen         string    `json:"listen"`
 	TLSListen      string    `json:"tls_listen,omitempty"`
-	ReverseProxy   bool      `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool      `json:"require_pop,omitempty"`
 	DirectListen   string    `json:"direct_listen,omitempty"`
 	DirectListenV4 string    `json:"direct_listen_v4,omitempty"`
@@ -88,7 +87,6 @@ func (d *Daemon) status() AdminStatus {
 		StartedAt:      started,
 		Listen:         d.cfg.Listen,
 		TLSListen:      d.cfg.TLSListen,
-		ReverseProxy:   d.cfg.ReverseProxy,
 		RequirePoP:     d.cfg.RequirePoP,
 		DirectListen:   d.cfg.DirectListen,
 		DirectListenV4: d.cfg.DirectListenV4,

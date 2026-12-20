@@ -1190,9 +1190,12 @@ func TestPublicHostNotAcceptedOnPlainHTTP(t *testing.T) {
 		c.TLSListen = "127.0.0.1:8788"
 		c.TLSCert = "/tmp/review-cert.pem"
 		c.TLSKey = "/tmp/review-key.pem"
+		c.RequirePoP = true
 	})
-	if status, _, _ := f.get("/api/sessions", map[string]string{"Host": "127.0.0.1"}); status != 200 {
-		t.Fatalf("loopback host on HTTP status=%d", status)
+	// Loopback Host passes the host policy; the PoP gate then answers 401
+	// because the fixture device has no key under require_pop.
+	if status, _, _ := f.get("/api/sessions", map[string]string{"Host": "127.0.0.1"}); status != 401 {
+		t.Fatalf("loopback host on HTTP status=%d, want 401 (host accepted, PoP required)", status)
 	}
 	if status, _, body := f.get("/api/sessions", map[string]string{"Host": "rc.example.com"}); status != 403 {
 		t.Fatalf("public host accepted on plain HTTP: %d %s", status, body)
@@ -1315,26 +1318,29 @@ func TestDedupeErrorStatuses(t *testing.T) {
 	}
 }
 
-func TestReverseProxyMode(t *testing.T) {
+func TestPlainListenerHostPolicy(t *testing.T) {
+	// There is no reverse-proxy mode: the plain HTTP listener (local-only
+	// mode) accepts loopback Host values only, and forwarded headers are
+	// never trusted to legitimize a public Host or Origin.
 	e := newTmuxTestEnv(t)
-	f := newWebFixture(t, e, nil, func(c *Config) {
-		c.ReverseProxy = true
-		c.PublicURL = "https://rc.example.com"
-	})
-	pub := map[string]string{"Host": "rc.example.com"}
+	f := newWebFixture(t, e, nil, nil)
+	loopbackHost := strings.TrimPrefix(f.baseURL, "http://")
 
 	pairCap, _, _, err := f.store.CreateEnrollment()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status, _, body := f.get("/pair/"+pairCap, pub); status != http.StatusOK {
-		t.Fatalf("pair via public host = %d %s", status, body)
+	if status, _, body := f.get("/pair/"+pairCap, map[string]string{"Host": loopbackHost}); status != http.StatusOK {
+		t.Fatalf("pair via loopback host = %d %s", status, body)
 	}
-	if status, _, _ := f.get("/api/sessions", map[string]string{"Host": "rc.example.com", "NoCookie": "1"}); status != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated api via public host = %d, want 401", status)
-	}
-	if status, _, _ := f.get("/pair/"+pairCap, map[string]string{"Host": "evil.example.com"}); status != http.StatusForbidden {
-		t.Fatalf("unknown host = %d, want 403", status)
+	for _, headers := range []map[string]string{
+		{"Host": "rc.example.com"},
+		{"Host": "rc.example.com", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "rc.example.com"},
+		{"Host": "evil.example.com"},
+	} {
+		if status, _, _ := f.get("/pair/"+pairCap, headers); status != http.StatusForbidden {
+			t.Fatalf("pair via non-loopback host %v = %d, want 403", headers, status)
+		}
 	}
 
 	enroll := func(headers map[string]string) (int, http.Header) {
@@ -1350,37 +1356,19 @@ func TestReverseProxyMode(t *testing.T) {
 		status, hdr, _ := f.post("/enroll/"+capability, string(raw), headers)
 		return status, hdr
 	}
-	status, hdr := enroll(map[string]string{
+	// Spoofed forwarded headers must not legitimize a public Host/Origin.
+	if status, _ := enroll(map[string]string{
 		"Host": "rc.example.com", "Origin": "https://rc.example.com",
 		"X-Forwarded-Proto": "https", "NoCookie": "1",
-	})
-	cookie := hdr.Get("Set-Cookie")
-	if status != http.StatusOK || !strings.Contains(cookie, "; Secure") || !strings.Contains(cookie, "; HttpOnly") {
-		t.Fatalf("public enroll = %d cookie %q, want 200 with Secure+HttpOnly", status, cookie)
-	}
-	if hdr.Get("Strict-Transport-Security") == "" {
-		t.Fatal("public-host proxy response missing Strict-Transport-Security")
-	}
-	// A spoofed forwarded-proto header must not legitimize an http Origin.
-	if status, _ := enroll(map[string]string{
-		"Host": "rc.example.com", "Origin": "http://rc.example.com",
-		"X-Forwarded-Proto": "https", "NoCookie": "1",
 	}); status != http.StatusForbidden {
-		t.Fatalf("spoofed origin enroll = %d, want 403", status)
+		t.Fatalf("public-host enroll = %d, want 403", status)
 	}
-	loopbackHost := strings.TrimPrefix(f.baseURL, "http://")
-	status, hdr = enroll(map[string]string{"Host": loopbackHost, "Origin": f.baseURL, "NoCookie": "1"})
-	if status != http.StatusOK || strings.Contains(hdr.Get("Set-Cookie"), "; Secure") {
-		t.Fatalf("loopback enroll = %d cookie %q, want 200 without Secure", status, hdr.Get("Set-Cookie"))
+	status, hdr := enroll(map[string]string{"Host": loopbackHost, "Origin": f.baseURL, "NoCookie": "1"})
+	if status != http.StatusOK || !strings.Contains(hdr.Get("Set-Cookie"), "; HttpOnly") || strings.Contains(hdr.Get("Set-Cookie"), "; Secure") {
+		t.Fatalf("loopback enroll = %d cookie %q, want 200 with HttpOnly and without Secure on plain HTTP", status, hdr.Get("Set-Cookie"))
 	}
 	if hdr.Get("Strict-Transport-Security") != "" {
-		t.Fatal("loopback response must not carry Strict-Transport-Security")
-	}
-
-	// Without reverse_proxy, the plain listener still rejects public hosts.
-	f2 := newWebFixture(t, e, nil, nil)
-	if status, _, _ := f2.get("/pair", pub); status != http.StatusForbidden {
-		t.Fatalf("proxy off public host = %d, want 403", status)
+		t.Fatal("plain HTTP response must not carry Strict-Transport-Security")
 	}
 }
 

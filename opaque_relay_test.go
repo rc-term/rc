@@ -144,7 +144,14 @@ func (p *recordingProxy) bytes() []byte {
 func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	sid := e.startSession(t, "relaycanary", 80, 12, "/bin/cat")
-	f := newWebFixture(t, e, []string{"relaycanary"}, func(c *Config) { c.RequirePoP = true })
+	f := newWebFixture(t, e, []string{"relaycanary"}, func(c *Config) {
+		c.RequirePoP = true
+		c.PublicURL = "https://rc.test"
+		c.PublicHosts = []string{"rc.test"}
+		c.TLSListen = "127.0.0.1:8788"
+		c.TLSCert = "/tmp/rc-test-cert.pem"
+		c.TLSKey = "/tmp/rc-test-key.pem"
+	})
 
 	srv := httptest.NewUnstartedServer(f.web)
 	srv.StartTLS()
@@ -152,6 +159,10 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	target := strings.TrimPrefix(srv.URL, "https://")
 	proxy := startRecordingProxy(t, target, -1)
 	base := "https://" + proxy.addr()
+	// TLS listeners accept only public Host values (loopback excluded);
+	// dial stays on 127.0.0.1 but Host/Origin carry the public name.
+	_, proxyPort, _ := net.SplitHostPort(proxy.addr())
+	hostHeader := "rc.test:" + proxyPort
 	client := srv.Client()
 	client.Timeout = 10 * time.Second
 
@@ -162,9 +173,10 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	}
 	enrollBody, _ := json.Marshal(map[string]string{"code": secret, "name": "RelayCanaryDevice", "pubkey": pubkey})
 	req, _ := http.NewRequest(http.MethodPost, base+"/enroll/"+capability, bytes.NewReader(enrollBody))
+	req.Host = hostHeader
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-RC-CSRF", "1")
-	req.Header.Set("Origin", base)
+	req.Header.Set("Origin", "https://"+hostHeader)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("enroll via relay: %v", err)
@@ -189,6 +201,7 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 	// the percent-encoded path (as the browser does for "$"-prefixed IDs).
 	signedReq := func(baseURL, method, decodedPath string, body []byte) (*http.Response, error) {
 		creq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/challenge", nil)
+		creq.Host = hostHeader
 		creq.Header.Set("Cookie", cookieHdr)
 		cresp, err := client.Do(creq)
 		if err != nil {
@@ -227,6 +240,7 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 			rdr = bytes.NewReader(body)
 		}
 		out, _ := http.NewRequest(method, baseURL+encPath, rdr)
+		out.Host = hostHeader
 		out.Header.Set("Cookie", cookieHdr)
 		out.Header.Set(popNonceHeader, chal.Nonce)
 		out.Header.Set(popBootHeader, chal.Boot)
@@ -235,7 +249,7 @@ func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
 			out.Header.Set("Content-Type", "application/json")
 			out.Header.Set("X-RC-CSRF", "1")
 			out.Header.Set("X-RC-Request-Id", "relay-test-1")
-			out.Header.Set("Origin", baseURL)
+			out.Header.Set("Origin", "https://"+hostHeader)
 		}
 		return client.Do(out)
 	}

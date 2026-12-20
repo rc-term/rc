@@ -351,22 +351,16 @@ func TestCmdCARequiresHostnameConstraintByDefault(t *testing.T) {
 	if !strings.Contains(string(prof), "single hostname") || strings.Contains(string(prof), "UNCONSTRAINED") {
 		t.Fatalf("constrained profile description wrong:\n%s", prof)
 	}
-	// Explicit opt-in path warns loudly and labels the profile.
+	// The unconstrained opt-in was removed: init always requires a
+	// hostname so the installed root is name-constrained.
 	paths2 := mkPaths()
 	outBuf.Reset()
 	errBuf.Reset()
-	if code := cmdCA(paths2, []string{"init", "--unconstrained"}, &outBuf, &errBuf); code != 0 {
-		t.Fatalf("unconstrained init code=%d err=%q", code, errBuf.String())
+	if code := cmdCA(paths2, []string{"init", "--unconstrained"}, &outBuf, &errBuf); code != 2 {
+		t.Fatalf("unconstrained init code=%d err=%q, want 2", code, errBuf.String())
 	}
-	if !strings.Contains(errBuf.String(), "UNCONSTRAINED") {
-		t.Fatalf("unconstrained init missing warning: %q", errBuf.String())
-	}
-	prof2, err := os.ReadFile(filepath.Join(paths2.DataDir, "rc-ca.mobileconfig"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(prof2), "WARNING: trusts an UNCONSTRAINED") {
-		t.Fatalf("unconstrained profile description wrong:\n%s", prof2)
+	if _, err := os.Stat(filepath.Join(paths2.DataDir, "rc-ca.mobileconfig")); !os.IsNotExist(err) {
+		t.Fatalf("unconstrained init created a profile (stat err=%v)", err)
 	}
 	// Hostname and --unconstrained together are contradictory.
 	paths3 := mkPaths()
