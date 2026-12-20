@@ -24,8 +24,14 @@
   `rc expose off` including the accept/register race, multi-device
   `--replace`). A fresh Ember delta review then returned CONDITIONAL PASS
   with two HIGHs (expose-off race, relay half-close through the buffered
-  wrapper), both fixed with discriminating tests; Neon delta closure
-  review follows the same pattern as the P0 branch. WebAuthn unlock is
+  wrapper), both fixed with discriminating tests. The Neon delta closure
+  review (CONDITIONAL PASS) independently confirmed the same two HIGHs —
+  already fixed by then — plus smaller items (raw tcp4 IPv6-only bind
+  check, connector-lifetime stream budget, deSEC zone normalization and
+  bulk-endpoint fallback, macOS fail-closed address classification,
+  README wording), all applied. No confirmed security blockers remain on
+  the branch; home-network and iPhone acceptance are the remaining gates.
+  WebAuthn unlock is
   designed in PLAN.md (Phase C2), not implemented. Home-network acceptance
   pending (see final report checklist).
 - **P0 relay-confidentiality implementation on local branch
