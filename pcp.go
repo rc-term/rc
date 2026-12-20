@@ -217,10 +217,23 @@ func pcpExchange(ctx context.Context, localIP net.IP, gateway *net.UDPAddr, pack
 		}
 		deadline := time.Now().Add(wait)
 		for {
-			_ = conn.SetReadDeadline(deadline)
+			// Read in short slices so context cancellation (exposure
+			// off / shutdown) is honored promptly even while the
+			// gateway is silent.
+			slice := deadline
+			if d := time.Now().Add(200 * time.Millisecond); d.Before(slice) {
+				slice = d
+			}
+			_ = conn.SetReadDeadline(slice)
 			n, src, rerr := conn.ReadFromUDP(buf)
 			if rerr != nil {
-				break // timeout -> next attempt
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if time.Now().After(deadline) {
+					break // timeout -> next attempt
+				}
+				continue
 			}
 			if src.Port != pcpServerPort || !src.IP.Equal(gateway.IP) {
 				continue
@@ -238,10 +251,11 @@ func pcpExchange(ctx context.Context, localIP net.IP, gateway *net.UDPAddr, pack
 				}
 				continue
 			}
-			if resp.resultCode == 0 {
-				if len(buf[:n]) < 60 || resp.nonce != nonce || resp.protocol != pcpProtoTCP || resp.internalPort != internalPort {
-					continue
-				}
+			// Binding checks apply to error responses too: an
+			// unauthenticated LAN packet must not be able to kill
+			// or steer the mapping with a forged result code.
+			if len(buf[:n]) < 60 || resp.nonce != nonce || resp.protocol != pcpProtoTCP || resp.internalPort != internalPort {
+				continue
 			}
 			return resp, nil
 		}
@@ -384,14 +398,22 @@ type pcpManager struct {
 	gatewayFor func(family int) (*net.UDPAddr, error)
 	enabled    func() bool
 	logf       func(format string, args ...any)
+	// renewWait overrides the renewal delay when set (tests only).
+	renewWait func(granted uint32) time.Duration
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc
+	gen      uint64
 	deadline atomic.Int64 // unix nano exposure deadline, 0 = none
 	wg       sync.WaitGroup
 
 	statusMu sync.Mutex
-	status   map[int]*pcpMapping
+	status   map[int]pcpStatusEntry
+}
+
+type pcpStatusEntry struct {
+	gen uint64
+	mp  *pcpMapping
 }
 
 func (m *pcpManager) deadlineTime() time.Time {
@@ -415,18 +437,23 @@ func (m *pcpManager) Start(deadline time.Time) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
+	m.gen++
+	gen := m.gen
+	// One loop per family for the whole window, even if no spec
+	// exists yet: loops sleep while their family has no desired
+	// mapping and pick it up when an address appears.
+	for _, fam := range []int{4, 6} {
+		m.wg.Add(1)
+		go func(fam int) {
+			defer m.wg.Done()
+			m.mappingLoop(ctx, fam, gen)
+		}(fam)
+	}
 	m.mu.Unlock()
 	if deadline.IsZero() {
 		m.deadline.Store(0)
 	} else {
 		m.deadline.Store(deadline.UnixNano())
-	}
-	for _, spec := range m.specs() {
-		m.wg.Add(1)
-		go func(fam int) {
-			defer m.wg.Done()
-			m.mappingLoop(ctx, fam)
-		}(spec.family)
 	}
 }
 
@@ -451,18 +478,20 @@ func (m *pcpManager) Wait(timeout time.Duration) {
 	}
 }
 
-func (m *pcpManager) setStatus(family int, mp *pcpMapping) {
+func (m *pcpManager) setStatus(family int, gen uint64, mp *pcpMapping) {
 	m.statusMu.Lock()
 	defer m.statusMu.Unlock()
 	if m.status == nil {
-		m.status = map[int]*pcpMapping{}
+		m.status = map[int]pcpStatusEntry{}
 	}
 	if mp == nil {
-		delete(m.status, family)
+		if e, ok := m.status[family]; ok && e.gen == gen {
+			delete(m.status, family)
+		}
 		return
 	}
 	cp := *mp
-	m.status[family] = &cp
+	m.status[family] = pcpStatusEntry{gen: gen, mp: &cp}
 }
 
 func (m *pcpManager) Status() string {
@@ -478,7 +507,7 @@ func (m *pcpManager) Status() string {
 	sort.Ints(families)
 	parts := []string{}
 	for _, fam := range families {
-		mp := m.status[fam]
+		mp := m.status[fam].mp
 		left := int64(pcpClampGranted(mp.grantedLifetime)/time.Second) -
 			int64(time.Since(mp.grantedAt)/time.Second)
 		if left < 0 {
@@ -514,7 +543,7 @@ func pcpFatalCode(code byte) bool {
 	}
 }
 
-func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
+func (m *pcpManager) mappingLoop(ctx context.Context, family int, gen uint64) {
 	var cur *pcpMapping
 	var suggIP net.IP
 	var suggPort uint16
@@ -531,7 +560,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 	defer func() {
 		if cur != nil {
 			m.deleteMapping(cur)
-			m.setStatus(family, nil)
+			m.setStatus(family, gen, nil)
 		}
 	}()
 	for {
@@ -553,7 +582,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 			if cur != nil {
 				m.deleteMapping(cur)
 				cur = nil
-				m.setStatus(family, nil)
+				m.setStatus(family, gen, nil)
 			}
 			if !sleep(30 * time.Second) {
 				return
@@ -564,13 +593,16 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 			m.deleteMapping(cur)
 			cur = nil
 			haveSugg = false
-			m.setStatus(family, nil)
+			m.setStatus(family, gen, nil)
 		}
 		gw, gerr := m.gatewayFor(family)
 		if gerr != nil {
 			m.logf2("pcp v%d: %v", family, gerr)
 			if !sleep(backoff) {
 				return
+			}
+			if backoff < 5*time.Minute {
+				backoff *= 2
 			}
 			continue
 		}
@@ -584,7 +616,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 			resp, err := pcpExchange(ctx, spec.internalIP, gw, pkt, nonce, spec.internalPort)
 			if errors.Is(err, errPCPUnsupportedVersion) {
 				m.logf2("pcp v%d: gateway does not speak PCP v2 (NAT-PMP-only?); automatic mapping unavailable, use a manual router forward", family)
-				m.setStatus(family, nil)
+				m.setStatus(family, gen, nil)
 				return
 			}
 			if err != nil {
@@ -603,7 +635,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 			if resp.resultCode != 0 {
 				if pcpFatalCode(resp.resultCode) {
 					m.logf2("pcp v%d: mapping refused (result %d); automatic mapping stopped", family, resp.resultCode)
-					m.setStatus(family, nil)
+					m.setStatus(family, gen, nil)
 					return
 				}
 				wait := time.Duration(resp.lifetime) * time.Second
@@ -643,13 +675,25 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 				grantedLifetime: resp.lifetime, grantedAt: time.Now(),
 				lastEpoch: resp.epoch, lastClientTime: time.Now(),
 			}
-			m.setStatus(family, cur)
+			m.setStatus(family, gen, cur)
 			backoff = 30 * time.Second
 			continue
 		}
 		// Renewal window: wait 5/8 of the clamped granted lifetime.
 		wait := time.Duration(float64(pcpClampGranted(cur.grantedLifetime)) * 5.0 / 8.0)
+		if m.renewWait != nil {
+			wait = m.renewWait(cur.grantedLifetime)
+		}
 		if !sleep(wait) {
+			return
+		}
+		// Re-check liveness after the sleep (the gate may have
+		// been disabled wall-clock-wise while we waited): never
+		// send a renewal for a dead exposure window.
+		if ctx.Err() != nil {
+			return
+		}
+		if m.enabled != nil && !m.enabled() {
 			return
 		}
 		// Re-read the spec: the internal address may have rotated.
@@ -670,14 +714,15 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 		if errors.Is(err, errPCPUnsupportedVersion) {
 			m.logf2("pcp v%d: gateway stopped speaking PCP v2; mapping dropped", family)
 			cur = nil
-			m.setStatus(family, nil)
+			m.setStatus(family, gen, nil)
 			return
 		}
 		if err != nil || (resp != nil && resp.resultCode != 0) {
 			if resp != nil && pcpFatalCode(resp.resultCode) {
 				m.logf2("pcp v%d: renewal refused (result %d); mapping dropped", family, resp.resultCode)
+				m.deleteMapping(cur)
 				cur = nil
-				m.setStatus(family, nil)
+				m.setStatus(family, gen, nil)
 				return
 			}
 			if ctx.Err() != nil {
@@ -686,7 +731,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 			m.logf2("pcp v%d: renewal failed (%v); recreating mapping", family, err)
 			cur = nil
 			suggIP, suggPort, haveSugg = prevAssignedIP, prevAssignedPort, true
-			m.setStatus(family, nil)
+			m.setStatus(family, gen, nil)
 			continue
 		}
 		now := time.Now()
@@ -694,7 +739,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 			m.logf2("pcp v%d: gateway epoch diverged (state lost); recreating mapping", family)
 			cur = nil
 			suggIP, suggPort, haveSugg = prevAssignedIP, prevAssignedPort, true
-			m.setStatus(family, nil)
+			m.setStatus(family, gen, nil)
 			continue
 		}
 		if verr := validatePCPAssigned(*spec, resp); verr != nil {
@@ -707,7 +752,7 @@ func (m *pcpManager) mappingLoop(ctx context.Context, family int) {
 		cur.grantedAt = now
 		cur.lastEpoch = resp.epoch
 		cur.lastClientTime = now
-		m.setStatus(family, cur)
+		m.setStatus(family, gen, cur)
 	}
 }
 

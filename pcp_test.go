@@ -26,7 +26,8 @@ type fakePCPServer struct {
 	assignedIP   net.IP
 	assignedPort uint16 // 0 = echo suggested
 	version0     atomic.Bool
-	resultCode   byte
+	wrongNonce   atomic.Bool // reply with a corrupted nonce
+	resultCode   atomic.Uint32
 
 	mu       sync.Mutex
 	epoch    uint32
@@ -89,7 +90,7 @@ func (s *fakePCPServer) serve() {
 			resp[0] = pcpVersion
 		}
 		resp[1] = 0x80 | pcpOpcodeMap
-		resp[3] = s.resultCode
+		resp[3] = byte(s.resultCode.Load())
 		granted := req.lifetime
 		if granted == 0 {
 			granted = 0
@@ -97,6 +98,11 @@ func (s *fakePCPServer) serve() {
 		binary.BigEndian.PutUint32(resp[4:8], granted)
 		binary.BigEndian.PutUint32(resp[8:12], epoch)
 		copy(resp[24:36], req.nonce[:])
+		if s.wrongNonce.Load() {
+			for i := 24; i < 36; i++ {
+				resp[i] ^= 0xff
+			}
+		}
 		resp[36] = pcpProtoTCP
 		binary.BigEndian.PutUint16(resp[40:42], req.internalPort)
 		ap := s.assignedPort
@@ -108,6 +114,18 @@ func (s *fakePCPServer) serve() {
 		copy(resp[44:60], ip16[:])
 		_, _ = s.conn.WriteToUDP(resp, src)
 	}
+}
+
+func (s *fakePCPServer) mapRequestCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.requests {
+		if r.lifetime > 0 { // creates+renewals; exclude exit deletes
+			n++
+		}
+	}
+	return n
 }
 
 func (s *fakePCPServer) seenLifetime0() bool {
@@ -335,4 +353,56 @@ func FuzzParsePCPResponse(f *testing.F) {
 			t.Fatal("success response with nil assigned IP")
 		}
 	})
+}
+
+// An error-code response with a mismatched nonce must not satisfy
+// the exchange (binding checks apply to every result code, so a
+// spoofed NOT_AUTHORIZED cannot kill a healthy mapping).
+func TestPCPExchangeRejectsWrongNonceError(t *testing.T) {
+	srv := startFakePCP(t)
+	srv.wrongNonce.Store(true)
+	srv.resultCode.Store(9) // NOT_AUTHORIZED
+	var nonce [12]byte
+	copy(nonce[:], "nonceNonce12")
+	spec := pcpMappingSpec{family: 4, internalIP: net.ParseIP("127.0.0.1"), internalPort: 18888, suggestedExternalPort: 18888}
+	pkt := buildPCPMapRequest(nonce, 120, spec.internalIP, spec.internalPort, spec.suggestedExternalPort, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	resp, err := pcpExchange(ctx, spec.internalIP, srv.addr, pkt, nonce, spec.internalPort)
+	if resp != nil {
+		t.Fatalf("wrong-nonce error response accepted: %+v", resp)
+	}
+	if err == nil {
+		t.Fatal("expected timeout error for wrong-nonce response")
+	}
+}
+
+// Renewals follow the granted lifetime, and once the exposure
+// gate reports disabled the manager sends no further renewal.
+func TestPCPManagerRenewalStopsWhenDisabled(t *testing.T) {
+	srv := startFakePCP(t)
+	var nonce [12]byte
+	copy(nonce[:], "managerNonce")
+	var enabled atomic.Bool
+	enabled.Store(true)
+	m := &pcpManager{
+		nonces: map[int][12]byte{4: nonce},
+		specs: func() []pcpMappingSpec {
+			return []pcpMappingSpec{{family: 4, internalIP: net.ParseIP("127.0.0.1"), internalPort: 18888, suggestedExternalPort: 18888}}
+		},
+		gatewayFor: func(int) (*net.UDPAddr, error) { return srv.addr, nil },
+		enabled:    func() bool { return enabled.Load() },
+		renewWait:  func(uint32) time.Duration { return 40 * time.Millisecond },
+	}
+	m.Start(time.Time{})
+	defer m.Stop()
+	waitPCP(t, "create+renewals", func() bool { return srv.mapRequestCount() >= 3 })
+	enabled.Store(false)
+	// Let any in-flight renewal settle, then verify silence.
+	time.Sleep(150 * time.Millisecond)
+	settled := srv.mapRequestCount()
+	time.Sleep(250 * time.Millisecond)
+	if n := srv.mapRequestCount(); n != settled {
+		t.Fatalf("renewals continued after disable: %d -> %d requests", settled, n)
+	}
 }

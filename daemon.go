@@ -194,6 +194,15 @@ type gateState struct {
 	// after wake.
 	wallDeadline atomic.Int64
 
+	// gen mirrors the daemon exposure generation, set on every
+	// setExposure transition. onWallDisable, when set, runs
+	// (without the gate mutex held) after an Accept-time
+	// wall-deadline disable with the captured generation, so the
+	// daemon can run the full exposure teardown (TTL/timer/PCP)
+	// only if that generation is still current.
+	gen           atomic.Uint64
+	onWallDisable func(gen uint64)
+
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 }
@@ -275,11 +284,16 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			if dl := st.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
 				// TTL wall deadline passed (e.g. the Mac slept
 				// through the monotonic timer): disable now and
-				// close every tracked connection.
+				// close every tracked connection, then run the
+				// daemon teardown hook (timer/PCP) outside the lock.
+				gen := st.gen.Load()
 				st.enabled.Store(false)
 				st.wallDeadline.Store(0)
 				live := st.snapshotLocked()
 				st.mu.Unlock()
+				if st.onWallDisable != nil {
+					st.onWallDisable(gen)
+				}
 				for _, c := range live {
 					_ = c.Close()
 				}
@@ -337,6 +351,30 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.setExposureLocked(enabled, ttl)
+	return nil
+}
+
+// disableIfGen disables exposure only if gen is still the current
+// exposure generation, atomically under d.mu: a stale TTL timer or
+// watchdog can never disable a newer manual enable (no TOCTOU gap
+// between the check and the disable).
+func (d *Daemon) disableIfGen(gen uint64) {
+	if d.exposeGate == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.exposeGen != gen {
+		return
+	}
+	d.setExposureLocked(false, 0)
+	d.logger.Printf("direct exposure auto-disabled (ttl expired)")
+}
+
+// setExposureLocked performs the exposure transition; caller holds
+// d.mu and has validated ttl bounds.
+func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration) {
 	d.exposeGen++
 	gen := d.exposeGen
 	if d.exposeTimer != nil {
@@ -346,22 +384,34 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
 	d.exposeUntil = time.Time{}
 	d.exposeGate.setWallDeadline(time.Time{})
 	if enabled && ttl > 0 {
-		d.exposeGate.setWallDeadline(time.Now().Add(ttl))
-		d.exposeUntil = time.Now().Add(ttl)
-		d.exposeTimer = time.AfterFunc(ttl, func() {
-			d.mu.Lock()
-			if d.exposeGen != gen {
+		until := time.Now().Add(ttl)
+		d.exposeGate.setWallDeadline(until)
+		d.exposeUntil = until
+		d.exposeTimer = time.AfterFunc(ttl, func() { d.disableIfGen(gen) })
+		// Wall-clock watchdog: monotonic timers may not fire
+		// promptly when the Mac sleeps through the deadline, so
+		// poll the generation + wall deadline proactively. The
+		// Accept-time wall check in the gate remains as the
+		// admission backstop.
+		go func(gen uint64, until time.Time) {
+			t := time.NewTicker(5 * time.Second)
+			defer t.Stop()
+			for range t.C {
+				d.mu.Lock()
+				cur := d.exposeGen
 				d.mu.Unlock()
-				return
+				if cur != gen {
+					return
+				}
+				if time.Now().After(until) {
+					d.disableIfGen(gen)
+					return
+				}
 			}
-			d.exposeTimer = nil
-			d.exposeUntil = time.Time{}
-			d.mu.Unlock()
-			_ = d.setExposure(false, 0)
-			d.logger.Printf("direct exposure auto-disabled (ttl expired)")
-		})
+		}(gen, until)
 	}
 	d.exposeGate.SetEnabled(enabled)
+	d.exposeGate.state().gen.Store(gen)
 	if d.pcp != nil {
 		if enabled {
 			d.pcp.Start(d.exposeUntil)
@@ -369,7 +419,6 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
 			d.pcp.Stop()
 		}
 	}
-	return nil
 }
 
 // exposedUntil returns the scheduled auto-off instant, or the zero
@@ -568,7 +617,7 @@ func (d *Daemon) Start() error {
 		// enables it explicitly with `rc expose on` (admin socket).
 		// Both listeners share one gate state and one public
 		// connection budget; toggling exposure affects both.
-		gate := &gateState{}
+		gate := &gateState{onWallDisable: func(gen uint64) { d.disableIfGen(gen) }}
 		type tlsBind struct{ addr, network string }
 		binds := []tlsBind{}
 		if d.cfg.DirectListen != "" {

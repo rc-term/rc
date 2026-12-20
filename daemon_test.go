@@ -1203,3 +1203,25 @@ func TestDaemonDirectListenExposeGate(t *testing.T) {
 		t.Fatal("keep-alive connection survived rc expose off")
 	}
 }
+
+// disableIfGen must be a no-op for a stale generation and must
+// disable exposure atomically for the current one.
+func TestDisableIfGenGenerationGuard(t *testing.T) {
+	d := &Daemon{
+		exposeGate: &gatedListener{gate: &gateState{}},
+		logger:     log.New(io.Discard, "", 0),
+	}
+	d.exposeGate.gate.enabled.Store(true)
+	d.exposeGen = 7
+	d.disableIfGen(6)
+	if !d.exposeGate.Enabled() {
+		t.Fatal("stale generation disabled exposure")
+	}
+	d.disableIfGen(7)
+	if d.exposeGate.Enabled() {
+		t.Fatal("current generation did not disable exposure")
+	}
+	if d.exposeGen != 8 {
+		t.Fatalf("exposeGen=%d want 8 after disable", d.exposeGen)
+	}
+}
