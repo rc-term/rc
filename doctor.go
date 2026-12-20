@@ -83,10 +83,12 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if cfgValid && (cfg.TLSListen != "" || cfg.DirectListen != "") {
+	if cfgValid && (cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "") {
 		tlsListenAddr := cfg.TLSListen
 		if cfg.DirectListen != "" {
 			tlsListenAddr = cfg.DirectListen
+		} else if cfg.DirectListenV4 != "" {
+			tlsListenAddr = cfg.DirectListenV4
 		}
 		if _, err := LoadTLS(cfg); err != nil {
 			r.line("FAIL", "tls", err.Error())
@@ -98,6 +100,9 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 		if cfg.DirectListen != "" {
 			r.line("WARN", "direct", fmt.Sprintf("direct_listen %s configured; exposure starts disabled at every daemon start — enable explicitly with rc expose on, disable with rc expose off", cfg.DirectListen))
+		}
+		if cfg.DirectListenV4 != "" {
+			r.line("WARN", "direct", fmt.Sprintf("direct_listen_v4 %s configured (shares the exposure gate); exposure starts disabled at every daemon start", cfg.DirectListenV4))
 		}
 	}
 
@@ -180,7 +185,10 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			if cfgValid && st.DirectListen != cfg.DirectListen {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon direct_listen=%q but config direct_listen=%q; run rc restart to apply", st.DirectListen, cfg.DirectListen))
 			}
-			if st.DirectListen != "" {
+			if cfgValid && st.DirectListenV4 != cfg.DirectListenV4 {
+				r.line("WARN", "config drift", fmt.Sprintf("running daemon direct_listen_v4=%q but config direct_listen_v4=%q; run rc restart to apply", st.DirectListenV4, cfg.DirectListenV4))
+			}
+			if st.DirectListen != "" || st.DirectListenV4 != "" {
 				lvl := "OK"
 				state := "disabled"
 				if st.Exposed {

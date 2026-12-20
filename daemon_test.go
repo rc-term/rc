@@ -860,7 +860,7 @@ func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &gatedListener{ln: ln}
+	g := newGatedListener(ln, nil)
 	defer g.Close()
 	accepted := make(chan net.Conn, 64)
 	go func() {
@@ -990,7 +990,7 @@ func TestGatedListenerWallDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &gatedListener{ln: ln}
+	g := newGatedListener(ln, nil)
 	defer g.Close()
 	go func() {
 		for {
@@ -1021,6 +1021,67 @@ func TestGatedListenerWallDeadline(t *testing.T) {
 	}
 	if g.Enabled() {
 		t.Fatal("gate still enabled after wall deadline passed")
+	}
+}
+
+func TestGatedListenersSharedGate(t *testing.T) {
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln1.Close()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	gate := &gateState{}
+	g1 := newGatedListener(ln1, gate)
+	g2 := newGatedListener(ln2, gate)
+	accepted := make(chan net.Conn, 4)
+	for _, g := range []*gatedListener{g1, g2} {
+		go func(g *gatedListener) {
+			for {
+				c, err := g.Accept()
+				if err != nil {
+					return
+				}
+				accepted <- c
+			}
+		}(g)
+	}
+	// One enable through the first listener opens both.
+	g1.SetEnabled(true)
+	if !g2.Enabled() {
+		t.Fatal("second listener gate not enabled via shared state")
+	}
+	c1, err := net.Dial("tcp", ln1.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := net.Dial("tcp", ln2.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("connection not accepted through shared gate")
+		}
+	}
+	// Disabling through the second listener kills connections
+	// accepted through the first one too.
+	g2.SetEnabled(false)
+	for _, cl := range []net.Conn{c1, c2} {
+		_ = cl.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := cl.Read(make([]byte, 1)); err == nil {
+			t.Fatal("connection survived shared-gate disable")
+		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatal("connection still open after shared-gate disable (read timed out)")
+		}
 	}
 }
 

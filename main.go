@@ -316,6 +316,12 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	if st.DirectListen != "" {
 		fmt.Fprintf(stdout, "direct:   %s exposed=%v (toggle: rc expose on|off)\n", st.DirectListen, st.Exposed)
 	}
+	if st.DirectListenV4 != "" {
+		fmt.Fprintf(stdout, "direct4:  %s exposed=%v (same gate as direct)\n", st.DirectListenV4, st.Exposed)
+	}
+	if st.ExposedUntil != "" {
+		fmt.Fprintf(stdout, "exposed until: %s (auto-off)\n", st.ExposedUntil)
+	}
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)

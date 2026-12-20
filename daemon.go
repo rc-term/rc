@@ -36,15 +36,18 @@ type Daemon struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu         sync.Mutex
-	startedAt  time.Time
-	adminSrv   *http.Server
-	httpSrv    *http.Server
-	tlsSrv     *http.Server
-	adminLn    net.Listener
-	httpLn     net.Listener
-	tlsLn      net.Listener
-	exposeGate *gatedListener // non-nil only in direct_listen mode; disabled at start
+	mu           sync.Mutex
+	startedAt    time.Time
+	adminSrv     *http.Server
+	httpSrv      *http.Server
+	tlsSrv       *http.Server
+	tlsSrvV4     *http.Server
+	adminLn      net.Listener
+	httpLn       net.Listener
+	tlsLn        net.Listener
+	tlsLnV4      net.Listener
+	exposeGate   *gatedListener // primary direct listener; disabled at start
+	exposeGateV4 *gatedListener // optional IPv4 companion, shares the primary gate state
 	// Exposure TTL state (guarded by mu): a generation counter makes
 	// manual on/off supersede any pending expiry timer.
 	exposeTimer *time.Timer
@@ -115,7 +118,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		return nil, err
 	}
 	var tlsCfg *tls.Config
-	if cfg.TLSListen != "" || cfg.DirectListen != "" {
+	if cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
 		tlsCfg, err = loadTLS(cfg, logger.Printf)
 		if err != nil {
 			web.Close()
@@ -165,8 +168,10 @@ func prepareSocket(path string) error {
 // while exposure is off, so a configured direct listener is never
 // reachable until the owner explicitly enables it with `rc expose on` —
 // including after daemon restarts and machine reboots (gate starts off).
-type gatedListener struct {
-	ln      net.Listener
+// gateState is the shared enable/TTL/tracked-connection state
+// behind one or two gated listeners (dual-stack direct). Toggling
+// it terminates connections accepted through either listener.
+type gateState struct {
 	enabled atomic.Bool
 	// wallDeadline is the TTL wall-clock expiry (unix nano, 0 = none).
 	// Monotonic timers freeze while macOS sleeps, so Accept also
@@ -178,18 +183,33 @@ type gatedListener struct {
 	conns map[net.Conn]struct{}
 }
 
-func (g *gatedListener) setWallDeadline(t time.Time) {
-	if t.IsZero() {
-		g.wallDeadline.Store(0)
-		return
-	}
-	g.wallDeadline.Store(t.UnixNano())
+type gatedListener struct {
+	ln   net.Listener
+	gate *gateState
 }
 
-// snapshotLocked returns tracked conns; caller holds g.mu.
-func (g *gatedListener) snapshotLocked() []net.Conn {
-	live := make([]net.Conn, 0, len(g.conns))
-	for c := range g.conns {
+func newGatedListener(ln net.Listener, gate *gateState) *gatedListener {
+	if gate == nil {
+		gate = &gateState{}
+	}
+	return &gatedListener{ln: ln, gate: gate}
+}
+
+func (g *gatedListener) state() *gateState { return g.gate }
+
+func (g *gatedListener) setWallDeadline(t time.Time) {
+	s := g.state()
+	if t.IsZero() {
+		s.wallDeadline.Store(0)
+		return
+	}
+	s.wallDeadline.Store(t.UnixNano())
+}
+
+// snapshotLocked returns tracked conns; caller holds s.mu.
+func (s *gateState) snapshotLocked() []net.Conn {
+	live := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
 		live = append(live, c)
 	}
 	return live
@@ -200,31 +220,32 @@ func (g *gatedListener) snapshotLocked() []net.Conn {
 // HTTP connections and open SSE streams.
 type trackedConn struct {
 	net.Conn
-	g    *gatedListener
+	gate *gateState
 	once sync.Once
 }
 
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(func() { c.g.unregister(c) })
+	c.once.Do(func() { c.gate.unregister(c) })
 	return err
 }
 
-// registerLocked adds c to the tracked set; caller must hold g.mu.
-func (g *gatedListener) registerLocked(c net.Conn) {
-	if g.conns == nil {
-		g.conns = map[net.Conn]struct{}{}
+// registerLocked adds c to the tracked set; caller must hold s.mu.
+func (s *gateState) registerLocked(c net.Conn) {
+	if s.conns == nil {
+		s.conns = map[net.Conn]struct{}{}
 	}
-	g.conns[c] = struct{}{}
+	s.conns[c] = struct{}{}
 }
 
-func (g *gatedListener) unregister(c net.Conn) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	delete(g.conns, c)
+func (s *gateState) unregister(c net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.conns, c)
 }
 
 func (g *gatedListener) Accept() (net.Conn, error) {
+	st := g.state()
 	for {
 		c, err := g.ln.Accept()
 		if err != nil {
@@ -234,16 +255,16 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 		// SetEnabled(false)'s store-and-snapshot (same mutex): a
 		// connection must never slip between the enabled check and
 		// the kill snapshot.
-		g.mu.Lock()
-		if g.enabled.Load() {
-			if dl := g.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+		st.mu.Lock()
+		if st.enabled.Load() {
+			if dl := st.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
 				// TTL wall deadline passed (e.g. the Mac slept
 				// through the monotonic timer): disable now and
 				// close every tracked connection.
-				g.enabled.Store(false)
-				g.wallDeadline.Store(0)
-				live := g.snapshotLocked()
-				g.mu.Unlock()
+				st.enabled.Store(false)
+				st.wallDeadline.Store(0)
+				live := st.snapshotLocked()
+				st.mu.Unlock()
 				for _, c := range live {
 					_ = c.Close()
 				}
@@ -251,37 +272,39 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 				continue
 			}
 		}
-		if g.enabled.Load() {
-			tc := &trackedConn{Conn: c, g: g}
-			g.registerLocked(tc)
-			g.mu.Unlock()
+		if st.enabled.Load() {
+			tc := &trackedConn{Conn: c, gate: st}
+			st.registerLocked(tc)
+			st.mu.Unlock()
 			return tc, nil
 		}
-		g.mu.Unlock()
+		st.mu.Unlock()
 		_ = c.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-func (g *gatedListener) Close() error   { return g.ln.Close() }
-func (g *gatedListener) Addr() net.Addr { return g.ln.Addr() }
-func (g *gatedListener) SetEnabled(on bool) {
-	g.mu.Lock()
-	g.enabled.Store(on)
+func (g *gatedListener) Close() error       { return g.ln.Close() }
+func (g *gatedListener) Addr() net.Addr     { return g.ln.Addr() }
+func (g *gatedListener) SetEnabled(on bool) { g.state().setEnabled(on) }
+func (g *gatedListener) Enabled() bool      { return g.state().enabled.Load() }
+
+func (s *gateState) setEnabled(on bool) {
+	s.mu.Lock()
+	s.enabled.Store(on)
 	var live []net.Conn
 	if !on {
 		// Exposure off is immediate: snapshot every tracked connection
 		// (keep-alive requests, SSE streams) under the same lock
 		// Accept uses, then close them outside it.
-		g.wallDeadline.Store(0)
-		live = g.snapshotLocked()
+		s.wallDeadline.Store(0)
+		live = s.snapshotLocked()
 	}
-	g.mu.Unlock()
+	s.mu.Unlock()
 	for _, c := range live {
 		_ = c.Close()
 	}
 }
-func (g *gatedListener) Enabled() bool { return g.enabled.Load() }
 
 const maxExposeTTL = 720 * time.Hour
 
@@ -412,6 +435,10 @@ func (d *Daemon) Start() error {
 			_ = d.tlsLn.Close()
 			d.tlsLn = nil
 		}
+		if d.tlsLnV4 != nil {
+			_ = d.tlsLnV4.Close()
+			d.tlsLnV4 = nil
+		}
 	}
 
 	adminLn, err := net.Listen("unix", d.paths.Socket)
@@ -448,7 +475,10 @@ func (d *Daemon) Start() error {
 	}
 	d.httpLn = tcpLn
 	d.httpAddr = tcpLn.Addr().String()
-	sharedSem := make(chan struct{}, d.cfg.MaxConnections)
+	// Separate connection budgets: a flood against the public
+	// listener must never starve local loopback access.
+	loopbackSem := make(chan struct{}, d.cfg.MaxConnections)
+	publicSem := make(chan struct{}, d.cfg.MaxConnections)
 	httpSrv := &http.Server{
 		Handler:           d.web,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -460,58 +490,16 @@ func (d *Daemon) Start() error {
 	}
 	d.httpSrv = httpSrv
 
-	var tlsSrv *http.Server
-	var tlsServeLn net.Listener
-	tlsListenAddr := d.cfg.TLSListen
-	directMode := d.cfg.DirectListen != ""
-	if directMode {
-		tlsListenAddr = d.cfg.DirectListen
+	type tlsEntry struct {
+		srv *http.Server
+		ln  net.Listener
+		sem chan struct{}
 	}
-	if tlsListenAddr != "" {
-		lc := net.ListenConfig{}
-		if directMode {
-			if host, _, herr := net.SplitHostPort(tlsListenAddr); herr == nil && host == "::" {
-				// [::] must be IPv6-only, not Go's dual-stack default.
-				lc.Control = func(network, address string, c syscall.RawConn) error {
-					var serr error
-					cerr := c.Control(func(fd uintptr) {
-						serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1)
-					})
-					if serr != nil {
-						return serr
-					}
-					return cerr
-				}
-			}
-		}
-		tlsRawLn, err := lc.Listen(context.Background(), "tcp", tlsListenAddr)
-		if err != nil {
-			cleanup()
-			return fmt.Errorf("listen TLS %s: %w", tlsListenAddr, err)
-		}
-		if directMode {
-			if err := verifyDirectListener(tlsRawLn); err != nil {
-				tlsRawLn.Close()
-				cleanup()
-				return err
-			}
-		} else if err := verifyLoopbackListener(tlsRawLn); err != nil {
-			tlsRawLn.Close()
-			cleanup()
-			return err
-		}
-		d.tlsLn = tlsRawLn
-		d.tlsAddr = tlsRawLn.Addr().String()
-		tlsServeLn = tlsRawLn
-		if directMode {
-			// Exposure starts disabled at every daemon start; the owner
-			// enables it explicitly with `rc expose on` (admin socket).
-			d.exposeGate = &gatedListener{ln: tlsRawLn}
-			tlsServeLn = d.exposeGate
-		}
+	var tlsEntries []tlsEntry
+	makeTLSSrv := func() *http.Server {
 		cfg := d.tlsCfg.Clone()
 		cfg.NextProtos = []string{"http/1.1"}
-		tlsSrv = &http.Server{
+		return &http.Server{
 			Handler:           d.web,
 			TLSConfig:         cfg,
 			ReadHeaderTimeout: 5 * time.Second,
@@ -521,7 +509,89 @@ func (d *Daemon) Start() error {
 			ErrorLog:          d.logger,
 			BaseContext:       func(net.Listener) context.Context { return d.ctx },
 		}
-		d.tlsSrv = tlsSrv
+	}
+	bindTLS := func(addr, network string, direct bool) (net.Listener, error) {
+		lc := net.ListenConfig{}
+		if host, _, herr := net.SplitHostPort(addr); herr == nil && host == "::" {
+			// [::] must be IPv6-only, not Go's dual-stack default.
+			lc.Control = func(network, address string, c syscall.RawConn) error {
+				var serr error
+				cerr := c.Control(func(fd uintptr) {
+					serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1)
+				})
+				if serr != nil {
+					return serr
+				}
+				return cerr
+			}
+		}
+		raw, err := lc.Listen(context.Background(), network, addr)
+		if err != nil {
+			return nil, fmt.Errorf("listen TLS %s: %w", addr, err)
+		}
+		if direct {
+			if err := verifyDirectListener(raw); err != nil {
+				raw.Close()
+				return nil, err
+			}
+		} else if err := verifyLoopbackListener(raw); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		return raw, nil
+	}
+	directMode := d.cfg.DirectListen != "" || d.cfg.DirectListenV4 != ""
+	if directMode {
+		// Exposure starts disabled at every daemon start; the owner
+		// enables it explicitly with `rc expose on` (admin socket).
+		// Both listeners share one gate state and one public
+		// connection budget; toggling exposure affects both.
+		gate := &gateState{}
+		type tlsBind struct{ addr, network string }
+		binds := []tlsBind{}
+		if d.cfg.DirectListen != "" {
+			binds = append(binds, tlsBind{d.cfg.DirectListen, "tcp"})
+		}
+		if d.cfg.DirectListenV4 != "" {
+			binds = append(binds, tlsBind{d.cfg.DirectListenV4, "tcp4"})
+		}
+		for _, b := range binds {
+			raw, err := bindTLS(b.addr, b.network, true)
+			if err != nil {
+				if d.tlsLn != nil {
+					d.tlsLn.Close()
+				}
+				if d.tlsLnV4 != nil {
+					d.tlsLnV4.Close()
+				}
+				cleanup()
+				return err
+			}
+			gated := newGatedListener(raw, gate)
+			srv := makeTLSSrv()
+			if d.exposeGate == nil {
+				d.exposeGate = gated
+				d.tlsLn = raw
+				d.tlsAddr = raw.Addr().String()
+				d.tlsSrv = srv
+			} else {
+				d.exposeGateV4 = gated
+				d.tlsLnV4 = raw
+				d.tlsSrvV4 = srv
+			}
+			tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: gated, sem: publicSem})
+		}
+	} else if d.cfg.TLSListen != "" {
+		raw, err := bindTLS(d.cfg.TLSListen, "tcp", false)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		d.tlsLn = raw
+		d.tlsAddr = raw.Addr().String()
+		srv := makeTLSSrv()
+		d.tlsSrv = srv
+		tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: raw, sem: loopbackSem})
 	}
 
 	d.startedAt = time.Now()
@@ -536,7 +606,7 @@ func (d *Daemon) Start() error {
 		}
 	}()
 
-	httpLimited := newLimitListener(d.httpLn, sharedSem)
+	httpLimited := newLimitListener(d.httpLn, loopbackSem)
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
@@ -546,17 +616,16 @@ func (d *Daemon) Start() error {
 		}
 	}()
 
-	if tlsSrv != nil {
-		tlsLimited := newLimitListener(tlsServeLn, sharedSem)
-		tlsListener := tls.NewListener(tlsLimited, tlsSrv.TLSConfig)
+	for _, e := range tlsEntries {
+		limited := newLimitListener(e.ln, e.sem)
+		tlsListener := tls.NewListener(limited, e.srv.TLSConfig)
 		d.wg.Add(1)
-		go func() {
+		go func(srv *http.Server, ln net.Listener) {
 			defer d.wg.Done()
-			err := tlsSrv.Serve(tlsListener)
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				d.reportFatal(fmt.Errorf("https server: %w", err))
 			}
-		}()
+		}(e.srv, tlsListener)
 	}
 
 	return nil
@@ -609,6 +678,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		}
 		if d.tlsSrv != nil {
 			servers = append(servers, d.tlsSrv)
+		}
+		if d.tlsSrvV4 != nil {
+			servers = append(servers, d.tlsSrvV4)
 		}
 		socket := d.paths.Socket
 		d.mu.Unlock()

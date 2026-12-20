@@ -23,6 +23,7 @@ type AdminStatus struct {
 	ReverseProxy   bool      `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool      `json:"require_pop,omitempty"`
 	DirectListen   string    `json:"direct_listen,omitempty"`
+	DirectListenV4 string    `json:"direct_listen_v4,omitempty"`
 	Exposed        bool      `json:"exposed"`
 	ExposedUntil   string    `json:"exposed_until,omitempty"`
 	PublicURL      string    `json:"public_url"`
@@ -85,6 +86,7 @@ func (d *Daemon) status() AdminStatus {
 		ReverseProxy:   d.cfg.ReverseProxy,
 		RequirePoP:     d.cfg.RequirePoP,
 		DirectListen:   d.cfg.DirectListen,
+		DirectListenV4: d.cfg.DirectListenV4,
 		Exposed:        exposed,
 		ExposedUntil:   until,
 		PublicURL:      d.cfg.PublicURL,

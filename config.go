@@ -193,6 +193,7 @@ type Config struct {
 	RequirePoP     bool        `json:"require_pop,omitempty"`
 	MaxDevices     int         `json:"max_devices,omitempty"`
 	DirectListen   string      `json:"direct_listen,omitempty"`
+	DirectListenV4 string      `json:"direct_listen_v4,omitempty"` // optional IPv4 companion listener (same port, same expose gate)
 	DDNS           *DDNSConfig `json:"ddns,omitempty"`
 	PollInterval   string      `json:"poll_interval,omitempty"`
 	MaxLines       int         `json:"max_lines,omitempty"`
@@ -401,6 +402,28 @@ func validateDirectListen(addr string) error {
 	return nil
 }
 
+// validateDirectListenV4 accepts an explicit IPv4 literal bind for
+// the dual-stack companion listener: LAN address (MAP-E forward
+// target) or global literal, never loopback/link-local/unspecified.
+func validateDirectListenV4(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid direct_listen_v4 %q: %w", addr, err)
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("invalid port in direct_listen_v4 %q", addr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() == nil {
+		return fmt.Errorf("direct_listen_v4 host %q must be an IPv4 literal", host)
+	}
+	if ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return fmt.Errorf("direct_listen_v4 host %q is not a bindable IPv4 (loopback/link-local rejected; use the LAN address)", host)
+	}
+	return nil
+}
+
 // isGlobalIPv6 reports a globally routable unicast IPv6 address: not
 // loopback, multicast, link-local, ULA/private, or unspecified. (Go's
 // IsGlobalUnicast alone still returns true for ULA, hence IsPrivate.)
@@ -484,34 +507,55 @@ func ValidateConfig(cfg Config) error {
 	if err := validateLoopbackListen(cfg.Listen, "listen"); err != nil {
 		return err
 	}
-	if cfg.DirectListen != "" {
+	if cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
 		if cfg.TLSListen != "" {
-			return errors.New("direct_listen and tls_listen are mutually exclusive (direct_listen replaces tls_listen)")
+			return errors.New("direct_listen/direct_listen_v4 and tls_listen are mutually exclusive (direct_listen replaces tls_listen)")
 		}
 		if cfg.ReverseProxy {
-			return errors.New("direct_listen must not be combined with reverse_proxy")
+			return errors.New("direct_listen/direct_listen_v4 must not be combined with reverse_proxy")
 		}
-		if err := validateDirectListen(cfg.DirectListen); err != nil {
-			return err
+		if cfg.DirectListen != "" {
+			if err := validateDirectListen(cfg.DirectListen); err != nil {
+				return err
+			}
+		}
+		if cfg.DirectListenV4 != "" {
+			if err := validateDirectListenV4(cfg.DirectListenV4); err != nil {
+				return err
+			}
+		}
+		if cfg.DirectListen != "" && cfg.DirectListenV4 != "" {
+			// Dual-stack shape: the primary listener must be the
+			// IPv6 form and both must share one port, because
+			// public_url carries a single port for both families
+			// (Happy Eyeballs picks whichever family answers).
+			host6, port6, _ := net.SplitHostPort(cfg.DirectListen)
+			_, port4, _ := net.SplitHostPort(cfg.DirectListenV4)
+			if host6 != "::" && (net.ParseIP(host6) == nil || net.ParseIP(host6).To4() != nil) {
+				return errors.New("when direct_listen_v4 is set, direct_listen must be [::] or a global IPv6 literal")
+			}
+			if port6 != port4 {
+				return errors.New("direct_listen and direct_listen_v4 must use the same port (public_url carries one port)")
+			}
 		}
 		if !cfg.RequirePoP {
-			return errors.New("direct_listen requires require_pop=true (a public listener must use device-bound proof of possession)")
+			return errors.New("direct_listen/direct_listen_v4 requires require_pop=true (a public listener must use device-bound proof of possession)")
 		}
 	}
-	if cfg.TLSListen != "" || cfg.DirectListen != "" {
+	if cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
 		if cfg.TLSListen != "" {
 			if err := validateLoopbackListen(cfg.TLSListen, "tls_listen"); err != nil {
 				return err
 			}
 		}
 		if cfg.TLSCert == "" || cfg.TLSKey == "" {
-			return errors.New("tls_listen/direct_listen requires tls_cert and tls_key")
+			return errors.New("tls_listen/direct_listen/direct_listen_v4 requires tls_cert and tls_key")
 		}
 		if !filepath.IsAbs(cfg.TLSCert) || !filepath.IsAbs(cfg.TLSKey) {
 			return errors.New("tls_cert and tls_key must be absolute paths")
 		}
 	} else if cfg.TLSCert != "" || cfg.TLSKey != "" {
-		return errors.New("tls_cert/tls_key set without tls_listen or direct_listen")
+		return errors.New("tls_cert/tls_key set without tls_listen, direct_listen or direct_listen_v4")
 	}
 	u, err := parsePublicURL(cfg.PublicURL)
 	if err != nil {
@@ -526,7 +570,7 @@ func ValidateConfig(cfg Config) error {
 		}
 	}
 	if u.Scheme == "https" && !cfg.ReverseProxy {
-		if (cfg.TLSListen == "" && cfg.DirectListen == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
+		if (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
 			return errors.New("https public_url requires tls_listen/direct_listen, tls_cert and tls_key")
 		}
 	}
@@ -542,7 +586,7 @@ func ValidateConfig(cfg Config) error {
 		if strings.ContainsAny(norm, ":") && net.ParseIP(norm) == nil {
 			return fmt.Errorf("invalid public_hosts entry %q", h)
 		}
-		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && cfg.DirectListen == "" && !cfg.ReverseProxy)) {
+		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "" && !cfg.ReverseProxy)) {
 			return errors.New("non-loopback public_hosts require an https public_url with local TLS")
 		}
 		hosts[norm] = struct{}{}
@@ -553,7 +597,7 @@ func ValidateConfig(cfg Config) error {
 			return err
 		}
 	}
-	if cfg.DirectListen != "" && (u.Scheme != "https" || isLoopbackHostname(pubHost)) {
+	if (cfg.DirectListen != "" || cfg.DirectListenV4 != "") && (u.Scheme != "https" || isLoopbackHostname(pubHost)) {
 		return errors.New("direct_listen requires an https public_url with a non-loopback host")
 	}
 	if cfg.DDNS != nil {
@@ -714,7 +758,7 @@ func LoadTLS(cfg Config) (*tls.Config, error) {
 }
 
 func loadTLS(cfg Config, logf func(format string, args ...any)) (*tls.Config, error) {
-	if (cfg.TLSListen == "" && cfg.DirectListen == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
+	if (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
 		return nil, errors.New("tls is not configured")
 	}
 	needed := []string{}

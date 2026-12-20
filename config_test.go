@@ -229,6 +229,13 @@ func TestValidateConfigDirectListen(t *testing.T) {
 			c.PublicURL = "https://127.0.0.1:8443"
 			c.PublicHosts = []string{"127.0.0.1"}
 		}},
+		{"dual differing ports", func(c *Config) { c.DirectListenV4 = "192.168.1.50:9999" }},
+		{"dual ipv4 primary", func(c *Config) {
+			c.DirectListen = "192.168.1.50:8443"
+			c.DirectListenV4 = "192.168.1.51:8443"
+		}},
+		{"v4 ipv6 literal", func(c *Config) { c.DirectListenV4 = "[2606:4700:4700::1111]:8443" }},
+		{"v4 loopback", func(c *Config) { c.DirectListenV4 = "127.0.0.1:8443" }},
 	}
 	for _, tc := range bad {
 		c := mk()
@@ -254,6 +261,19 @@ func TestValidateConfigDirectListen(t *testing.T) {
 	c.DirectListen = "169.254.10.20:8443"
 	if err := ValidateConfig(c); err == nil {
 		t.Errorf("link-local IPv4 accepted, want error")
+	}
+	// Dual-stack: [::] primary + LAN IPv4 companion on the same port.
+	c = mk()
+	c.DirectListenV4 = "192.168.1.50:8443"
+	if err := ValidateConfig(c); err != nil {
+		t.Errorf("dual-stack valid rejected: %v", err)
+	}
+	// IPv4-only direct listener is accepted.
+	c = mk()
+	c.DirectListen = ""
+	c.DirectListenV4 = "192.168.1.50:8443"
+	if err := ValidateConfig(c); err != nil {
+		t.Errorf("v4-only direct rejected: %v", err)
 	}
 }
 
