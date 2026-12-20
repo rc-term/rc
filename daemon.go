@@ -139,6 +139,9 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		cancel:  cancel,
 		fatalCh: make(chan error, 4),
 	}
+	d.web.readOnlyHook = func() bool {
+		return d.exposeGate != nil && d.exposeGate.state().readOnly.Load()
+	}
 	if cfg.PCPEnabled {
 		if nonces, nerr := loadOrCreatePCPNonces(paths.DataDir); nerr != nil {
 			logger.Printf("rc: pcp disabled: %v", nerr)
@@ -179,15 +182,22 @@ func prepareSocket(path string) error {
 	return os.Remove(path)
 }
 
-// gatedListener refuses (accepts and immediately closes) connections
-// while exposure is off, so a configured direct listener is never
-// reachable until the owner explicitly enables it with `rc expose on` —
-// including after daemon restarts and machine reboots (gate starts off).
-// gateState is the shared enable/TTL/tracked-connection state
-// behind one or two gated listeners (dual-stack direct). Toggling
-// it terminates connections accepted through either listener.
+// gatedListener owns the underlying socket of a remote listener: while
+// exposure is off the socket is closed (not merely refusing accepts),
+// so a configured listener is unreachable — no SYN-ACK, no TLS bytes —
+// until the owner explicitly enables it with `rc expose on`, including
+// after daemon restarts and machine reboots (gate starts off). The
+// underlying listener is (re)bound lazily by Accept while enabled.
+// gateState is the shared enable/TTL/read-only/tracked-connection
+// state behind one or two gated listeners (dual-stack direct, or the
+// single tls_listen behind a relay). Toggling it terminates
+// connections accepted through any listener and closes every
+// underlying socket.
 type gateState struct {
 	enabled atomic.Bool
+	// readOnly, when true, server-enforces monitoring-only exposure:
+	// paste/keys are refused under the auth gate.
+	readOnly atomic.Bool
 	// wallDeadline is the TTL wall-clock expiry (unix nano, 0 = none).
 	// Monotonic timers freeze while macOS sleeps, so Accept also
 	// checks the wall deadline: no connection is admitted past it
@@ -203,20 +213,53 @@ type gateState struct {
 	gen           atomic.Uint64
 	onWallDisable func(gen uint64)
 
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+	listeners map[*gatedListener]struct{}
+	// changed is closed and recreated on every enable toggle to wake
+	// Accept loops waiting for exposure to turn on.
+	changed chan struct{}
+}
+
+// changedChanLocked returns the current wakeup channel; caller holds mu.
+func (s *gateState) changedChanLocked() chan struct{} {
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
+// broadcastLocked wakes every Accept waiter; caller holds mu.
+func (s *gateState) broadcastLocked() {
+	ch := s.changedChanLocked()
+	close(ch)
+	s.changed = make(chan struct{})
 }
 
 type gatedListener struct {
-	ln   net.Listener
 	gate *gateState
+	bind func() (net.Listener, error)
+	stop <-chan struct{}
+	done chan struct{}
+
+	mu     sync.Mutex
+	ln     net.Listener // nil while disabled or closed
+	addr   net.Addr     // last bound address (startup-verified)
+	closed bool
 }
 
-func newGatedListener(ln net.Listener, gate *gateState) *gatedListener {
+func newGatedListener(bind func() (net.Listener, error), gate *gateState, stop <-chan struct{}) *gatedListener {
 	if gate == nil {
 		gate = &gateState{}
 	}
-	return &gatedListener{ln: ln, gate: gate}
+	g := &gatedListener{gate: gate, bind: bind, stop: stop, done: make(chan struct{})}
+	gate.mu.Lock()
+	if gate.listeners == nil {
+		gate.listeners = map[*gatedListener]struct{}{}
+	}
+	gate.listeners[g] = struct{}{}
+	gate.mu.Unlock()
+	return g
 }
 
 func (g *gatedListener) state() *gateState { return g.gate }
@@ -237,6 +280,30 @@ func (s *gateState) snapshotLocked() []net.Conn {
 		live = append(live, c)
 	}
 	return live
+}
+
+// closeUnderlyings closes the underlying socket of every listener
+// sharing this gate (called outside s.mu after a disable).
+func (s *gateState) closeUnderlyings() {
+	s.mu.Lock()
+	ls := make([]*gatedListener, 0, len(s.listeners))
+	for l := range s.listeners {
+		ls = append(ls, l)
+	}
+	s.mu.Unlock()
+	for _, l := range ls {
+		l.closeUnderlying()
+	}
+}
+
+func (g *gatedListener) closeUnderlying() {
+	g.mu.Lock()
+	ln := g.ln
+	g.ln = nil
+	g.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
 }
 
 // trackedConn unregisters itself from the gate on close so SetEnabled
@@ -271,8 +338,74 @@ func (s *gateState) unregister(c net.Conn) {
 func (g *gatedListener) Accept() (net.Conn, error) {
 	st := g.state()
 	for {
-		c, err := g.ln.Accept()
+		// Ensure an underlying listener exists while enabled; while
+		// disabled its socket stays closed and we wait for the next
+		// enable broadcast (or shutdown).
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			return nil, http.ErrServerClosed
+		}
+		if !st.enabled.Load() {
+			ln := g.ln
+			g.ln = nil
+			g.mu.Unlock()
+			if ln != nil {
+				_ = ln.Close()
+			}
+			st.mu.Lock()
+			ch := st.changedChanLocked()
+			st.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-g.done:
+				return nil, http.ErrServerClosed
+			case <-g.stop:
+				return nil, http.ErrServerClosed
+			}
+		}
+		if g.ln == nil {
+			ln, err := g.bind()
+			if err != nil {
+				g.mu.Unlock()
+				// Transient bind failure (port still settling on
+				// re-enable): wait briefly or for the next toggle,
+				// then retry instead of failing the HTTP server.
+				st.mu.Lock()
+				ch := st.changedChanLocked()
+				st.mu.Unlock()
+				select {
+				case <-time.After(250 * time.Millisecond):
+					continue
+				case <-ch:
+					continue
+				case <-g.done:
+					return nil, http.ErrServerClosed
+				case <-g.stop:
+					return nil, http.ErrServerClosed
+				}
+			}
+			g.ln = ln
+			g.addr = ln.Addr()
+		}
+		ln := g.ln
+		g.mu.Unlock()
+
+		c, err := ln.Accept()
 		if err != nil {
+			g.mu.Lock()
+			if g.ln == ln {
+				g.ln = nil
+			}
+			closed := g.closed
+			g.mu.Unlock()
+			if closed {
+				return nil, http.ErrServerClosed
+			}
+			if !st.enabled.Load() {
+				continue
+			}
 			return nil, err
 		}
 		// Check-and-register atomically with respect to
@@ -289,15 +422,17 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 				gen := st.gen.Load()
 				st.enabled.Store(false)
 				st.wallDeadline.Store(0)
+				st.broadcastLocked()
 				live := st.snapshotLocked()
 				st.mu.Unlock()
 				if st.onWallDisable != nil {
 					st.onWallDisable(gen)
 				}
-				for _, c := range live {
-					_ = c.Close()
+				for _, cc := range live {
+					_ = cc.Close()
 				}
 				_ = c.Close()
+				st.closeUnderlyings()
 				continue
 			}
 		}
@@ -309,18 +444,45 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 		}
 		st.mu.Unlock()
 		_ = c.Close()
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-func (g *gatedListener) Close() error       { return g.ln.Close() }
-func (g *gatedListener) Addr() net.Addr     { return g.ln.Addr() }
+func (g *gatedListener) Close() error {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return nil
+	}
+	g.closed = true
+	ln := g.ln
+	g.ln = nil
+	g.mu.Unlock()
+	close(g.done)
+	g.gate.mu.Lock()
+	delete(g.gate.listeners, g)
+	g.gate.mu.Unlock()
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
+}
+
+func (g *gatedListener) Addr() net.Addr {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.addr != nil {
+		return g.addr
+	}
+	return &net.TCPAddr{}
+}
+
 func (g *gatedListener) SetEnabled(on bool) { g.state().setEnabled(on) }
 func (g *gatedListener) Enabled() bool      { return g.state().enabled.Load() }
 
 func (s *gateState) setEnabled(on bool) {
 	s.mu.Lock()
 	s.enabled.Store(on)
+	s.broadcastLocked()
 	var live []net.Conn
 	if !on {
 		// Exposure off is immediate: snapshot every tracked connection
@@ -333,28 +495,42 @@ func (s *gateState) setEnabled(on bool) {
 	for _, c := range live {
 		_ = c.Close()
 	}
+	if !on {
+		s.closeUnderlyings()
+	}
 }
 
-const maxExposeTTL = 720 * time.Hour
+// Exposure windows are finite by default: `rc expose on` without an
+// explicit --ttl lasts defaultExposeTTL, and no window may exceed
+// maxExposeTTL. There is no indefinite-exposure path.
+const (
+	defaultExposeTTL = 4 * time.Hour
+	maxExposeTTL     = 24 * time.Hour
+)
 
-// setExposure toggles the direct-listener gate with an optional
-// server-enforced TTL. The expiry timer is generation-guarded: any
-// later manual toggle or new TTL supersedes it, so a stale timer can
-// never disable a newer exposure window. Expiry closes live
-// connections immediately (trackedConn termination in SetEnabled).
-func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
+// setExposure toggles the shared remote-listener gate (direct IPv4/
+// IPv6 and tls_listen behind a relay share this one lifecycle) with a
+// mandatory finite TTL: zero means defaultExposeTTL. The expiry timer
+// is generation-guarded: any later manual toggle or new TTL
+// supersedes it, so a stale timer can never disable a newer exposure
+// window. Expiry closes live connections and underlying sockets
+// immediately (trackedConn termination in SetEnabled).
+func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) error {
 	if d.exposeGate == nil {
-		return errors.New("direct_listen is not configured")
+		return errors.New("no remote listener is configured (tls_listen/direct_listen/direct_listen_v4)")
 	}
 	if ttl < 0 {
 		return fmt.Errorf("expose ttl %s must not be negative", ttl)
+	}
+	if enabled && ttl == 0 {
+		ttl = defaultExposeTTL
 	}
 	if enabled && ttl > maxExposeTTL {
 		return fmt.Errorf("expose ttl %s exceeds maximum %s", ttl, maxExposeTTL)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.setExposureLocked(enabled, ttl)
+	d.setExposureLocked(enabled, ttl, readOnly)
 	return nil
 }
 
@@ -371,13 +547,13 @@ func (d *Daemon) disableIfGen(gen uint64) {
 	if d.exposeGen != gen {
 		return
 	}
-	d.setExposureLocked(false, 0)
-	d.logger.Printf("direct exposure auto-disabled (ttl expired)")
+	d.setExposureLocked(false, 0, false)
+	d.logger.Printf("remote exposure auto-disabled (ttl expired)")
 }
 
 // setExposureLocked performs the exposure transition; caller holds
 // d.mu and has validated ttl bounds.
-func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration) {
+func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly bool) {
 	d.exposeGen++
 	gen := d.exposeGen
 	if d.exposeTimer != nil {
@@ -425,7 +601,14 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration) {
 	// Publish the generation before opening the gate, so an
 	// accept-time wall disable always carries the current gen.
 	d.exposeGate.state().gen.Store(gen)
+	d.exposeGate.state().readOnly.Store(enabled && readOnly)
 	d.exposeGate.SetEnabled(enabled)
+	if !enabled && d.web != nil {
+		// Outstanding PoP challenges belong to the window that just
+		// ended; queued writes re-check authorization under the gate
+		// and queued reads die with their connections.
+		d.web.clearPoPChallenges()
+	}
 	if d.pcp != nil {
 		if enabled {
 			d.pcp.Start(d.exposeUntil)
@@ -665,16 +848,21 @@ func (d *Daemon) Start() error {
 				cleanup()
 				return err
 			}
-			gated := newGatedListener(raw, gate)
+			// Startup bind above verified the address; the socket is
+			// closed again immediately and reopened lazily only while
+			// exposure is on (gate starts disabled at every boot).
+			gated := newGatedListener(func() (net.Listener, error) { return bindTLS(b.addr, b.network, true) }, gate, d.ctx.Done())
+			gated.addr = raw.Addr()
+			_ = raw.Close()
 			srv := makeTLSSrv()
 			if d.exposeGate == nil {
 				d.exposeGate = gated
-				d.tlsLn = raw
+				d.tlsLn = gated
 				d.tlsAddr = raw.Addr().String()
 				d.tlsSrv = srv
 			} else {
 				d.exposeGateV4 = gated
-				d.tlsLnV4 = raw
+				d.tlsLnV4 = gated
 				d.tlsSrvV4 = srv
 			}
 			tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: gated, sem: publicSem})
@@ -685,14 +873,24 @@ func (d *Daemon) Start() error {
 			cleanup()
 			return err
 		}
-		d.tlsLn = raw
+		// tls_listen (behind an opaque relay/SSH tunnel) shares the
+		// one authoritative exposure lifecycle with the direct
+		// listeners: same gate, same TTL, same read-only switch, and
+		// the socket stays closed while exposure is off. Starting
+		// the connector process alone therefore exposes nothing.
+		gate := &gateState{onWallDisable: func(gen uint64) { d.disableIfGen(gen) }}
+		gated := newGatedListener(func() (net.Listener, error) { return bindTLS(d.cfg.TLSListen, "tcp", false) }, gate, d.ctx.Done())
+		gated.addr = raw.Addr()
+		_ = raw.Close()
+		d.exposeGate = gated
+		d.tlsLn = gated
 		d.tlsAddr = raw.Addr().String()
 		srv := makeTLSSrv()
 		d.tlsSrv = srv
 		// tls_listen is the public-facing termination point behind
 		// the relay/SSH/tunnel: count it against the public budget
 		// so a remote flood there cannot starve local loopback HTTP.
-		tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: raw, sem: publicSem})
+		tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: gated, sem: publicSem})
 	}
 
 	d.startedAt = time.Now()

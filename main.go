@@ -331,7 +331,7 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 
 func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintf(stderr, "rc: usage: rc expose on [--ttl DURATION] | rc expose off\n")
+		fmt.Fprintf(stderr, "rc: usage: rc expose on [--ttl DURATION] [--read-only] | rc expose off\n")
 		return 2
 	}
 	if len(args) == 0 || (args[0] != "on" && args[0] != "off") {
@@ -339,8 +339,23 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	enabled := args[0] == "on"
 	var ttlSeconds int64
+	readOnly := false
 	rest := args[1:]
 	for i := 0; i < len(rest); i++ {
+		if rest[i] == "--read-only" || rest[i] == "--read-only=true" {
+			if !enabled {
+				return usage()
+			}
+			readOnly = true
+			continue
+		}
+		if rest[i] == "--read-only=false" {
+			if !enabled {
+				return usage()
+			}
+			readOnly = false
+			continue
+		}
 		var val string
 		switch {
 		case rest[i] == "--ttl":
@@ -372,22 +387,28 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 	var resp struct {
 		Exposed      bool   `json:"exposed"`
 		ExposedUntil string `json:"exposed_until,omitempty"`
+		ReadOnly     bool   `json:"read_only,omitempty"`
 	}
 	if err := client.do(http.MethodPost, "/admin/expose", struct {
 		Enabled    bool  `json:"enabled"`
 		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
-	}{Enabled: enabled, TTLSeconds: ttlSeconds}, &resp); err != nil {
+		ReadOnly   bool  `json:"read_only,omitempty"`
+	}{Enabled: enabled, TTLSeconds: ttlSeconds, ReadOnly: readOnly}, &resp); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
 	if resp.Exposed {
+		mode := "read-write"
+		if resp.ReadOnly {
+			mode = "read-only"
+		}
 		if resp.ExposedUntil != "" {
-			fmt.Fprintf(stdout, "direct exposure ENABLED until %s (auto-off)\n", resp.ExposedUntil)
+			fmt.Fprintf(stdout, "remote exposure ENABLED (%s) until %s (auto-off)\n", mode, resp.ExposedUntil)
 		} else {
-			fmt.Fprintf(stdout, "direct exposure ENABLED (direct listener accepting connections)\n")
+			fmt.Fprintf(stdout, "remote exposure ENABLED (%s)\n", mode)
 		}
 	} else {
-		fmt.Fprintf(stdout, "direct exposure disabled\n")
+		fmt.Fprintf(stdout, "remote exposure disabled\n")
 	}
 	return 0
 }

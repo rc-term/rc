@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1369,6 +1370,51 @@ func TestPlainListenerHostPolicy(t *testing.T) {
 	}
 	if hdr.Get("Strict-Transport-Security") != "" {
 		t.Fatal("plain HTTP response must not carry Strict-Transport-Security")
+	}
+}
+
+func TestReadOnlyModeRefusesWrites(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "cat", 80, 12, "/bin/sh", "-c", "exec cat")
+	f := newWebFixture(t, e, []string{"cat"}, nil)
+	var ro atomic.Bool
+	f.web.readOnlyHook = func() bool { return ro.Load() }
+
+	pastePath := "/api/sessions/" + url.PathEscape(sid) + "/paste"
+	keysPath := "/api/sessions/" + url.PathEscape(sid) + "/keys"
+
+	ro.Store(true)
+	if status, _, body := f.post(pastePath, `{"text":"nope"}`, nil); status != http.StatusForbidden || !strings.Contains(string(body), "read-only") {
+		t.Fatalf("paste in read-only = %d %s, want 403 read-only", status, body)
+	}
+	keysBody, _ := json.Marshal(map[string]string{"key": "enter"})
+	if status, _, _ := f.post(keysPath, string(keysBody), nil); status != http.StatusForbidden {
+		t.Fatalf("keys in read-only = %d, want 403", status)
+	}
+	// Reads still work in read-only mode.
+	snapPath := "/api/sessions/" + url.PathEscape(sid) + "/snapshot"
+	if status, _, _ := f.get(snapPath, nil); status != http.StatusOK {
+		t.Fatalf("snapshot in read-only = %d, want 200", status)
+	}
+
+	// A write queued behind the per-session input lock must observe
+	// the read-only transition before executing.
+	ro.Store(false)
+	unlock := f.web.inputLocks.lock(sid)
+	done := make(chan int, 1)
+	go func() {
+		status, _, _ := f.post(pastePath, `{"text":"QUEUED-WRITE-MARKER"}`, nil)
+		done <- status
+	}()
+	time.Sleep(150 * time.Millisecond) // let the goroutine queue on the lock
+	ro.Store(true)
+	unlock()
+	if status := <-done; status != http.StatusForbidden {
+		t.Fatalf("queued write after read-only flip = %d, want 403", status)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if out := e.capture(t, sid); strings.Contains(out, "QUEUED-WRITE-MARKER") {
+		t.Fatal("queued write executed despite read-only transition")
 	}
 }
 

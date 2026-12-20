@@ -60,6 +60,9 @@ type WebOptions struct {
 	Store       *Store
 	Logger      *log.Logger
 	MacIdentity ed25519.PrivateKey
+	// ReadOnly, when set, server-enforces read-only exposure windows
+	// (writes refused). Nil means writable (local-only mode).
+	ReadOnly func() bool
 }
 
 type WebServer struct {
@@ -92,6 +95,7 @@ type WebServer struct {
 	popBoot       []byte
 	popMu         sync.Mutex
 	popChallenges map[string]popChallengeEntry
+	readOnlyHook  func() bool
 	activityMu    sync.Mutex
 	activity      map[string]sessionActivity
 }
@@ -192,6 +196,7 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		macIdentity:   opt.MacIdentity,
 		popBoot:       popBoot,
 		popChallenges: make(map[string]popChallengeEntry),
+		readOnlyHook:  opt.ReadOnly,
 		activity:      make(map[string]sessionActivity),
 	}
 	s.hub = newHub(poll, opt.Tmux.Timeout, s.captureShared)
@@ -991,6 +996,14 @@ func (s *WebServer) writeDedupeError(w http.ResponseWriter, err error) {
 	}
 }
 
+// readOnly reports whether the current exposure window forbids writes.
+// Checked under authGate after re-authentication, so a write queued
+// behind the per-session input lock observes the newest window state
+// (revocation, expiry, or read-only transitions) before executing.
+func (s *WebServer) readOnly() bool {
+	return s.readOnlyHook != nil && s.readOnlyHook()
+}
+
 func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id string) {
 	var req struct {
 		Text string `json:"text"`
@@ -1049,6 +1062,10 @@ func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id strin
 	}
 	if _, err := s.store.Authenticate(ai.token); err != nil {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if s.readOnly() {
+		writeError(w, http.StatusForbidden, "read-only mode")
 		return
 	}
 	if strings.ContainsRune(text, '\n') && !meta.BracketedPaste {
@@ -1117,6 +1134,10 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 	}
 	if _, err := s.store.Authenticate(ai.token); err != nil {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if s.readOnly() {
+		writeError(w, http.StatusForbidden, "read-only mode")
 		return
 	}
 	if err := s.tmux.SendKey(ctx, meta.PaneID, req.Key); err != nil {

@@ -857,12 +857,91 @@ func TestDaemonPairReplaceExcessDevices(t *testing.T) {
 	_ = enroll(pairR.URL) // must succeed now that both slots were freed
 }
 
+// dialRetry retries a TCP dial until the gated listener has (re)bound
+// its underlying socket after an enable transition.
+func dialRetry(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+		if err == nil {
+			return c
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestTLSListenGatedByExposure(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	tlsPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.RequirePoP = true
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	d := startTestDaemon(t, e, paths, cfg)
+	addr := fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	// Exposure off (daemon start default): socket closed, dial refused.
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("tls_listen accepted a connection while exposure is off")
+	}
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	c := dialRetry(t, addr)
+	c.Close()
+	if err := d.setExposure(false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("tls_listen accepted a connection after exposure off")
+	}
+}
+
+func TestSetExposureDefaultAndMaxTTL(t *testing.T) {
+	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}}
+	if err := d.setExposure(true, 25*time.Hour, false); err == nil {
+		t.Fatal("ttl over 24h accepted")
+	}
+	if err := d.setExposure(true, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	until := d.exposedUntil()
+	if until.IsZero() {
+		t.Fatal("zero ttl did not produce the finite default window")
+	}
+	if until.Sub(time.Now()) < defaultExposeTTL-time.Minute || until.Sub(time.Now()) > defaultExposeTTL {
+		t.Fatalf("default window ends at %v, want ~%s from now", until, defaultExposeTTL)
+	}
+	if !d.exposeGate.state().readOnly.Load() {
+		t.Fatal("read-only window not recorded on gate")
+	}
+	if err := d.setExposure(false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if d.exposeGate.state().readOnly.Load() {
+		t.Fatal("read-only bit survived exposure off")
+	}
+}
+
 func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := newGatedListener(ln, nil)
+	addr := ln.Addr().String()
+	_ = ln.Close() // gated listener (re)binds lazily while enabled
+	g := newGatedListener(func() (net.Listener, error) { return net.Listen("tcp", addr) }, nil, nil)
 	defer g.Close()
 	accepted := make(chan net.Conn, 64)
 	go func() {
@@ -876,10 +955,7 @@ func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
 	}()
 	for i := 0; i < 20; i++ {
 		g.SetEnabled(true)
-		client, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
+		client := dialRetry(t, addr)
 		// Race the disable against Accept registering the connection:
 		// whichever side wins, the connection must end up closed.
 		g.SetEnabled(false)
@@ -948,8 +1024,22 @@ func TestDaemonExposeTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(1600 * time.Millisecond)
-	if st := status(); !st.Exposed {
+	st = status()
+	if !st.Exposed {
 		t.Fatal("stale ttl timer disabled a newer manual enable")
+	}
+	if st.ExposedUntil == "" {
+		t.Fatal("enable without ttl must carry the finite default TTL")
+	}
+	// Read-only window is reported and ends with the window.
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 3600, "read_only": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := status(); !st.Exposed || !st.ReadOnly {
+		t.Fatalf("read-only window status: exposed=%v readOnly=%v", st.Exposed, st.ReadOnly)
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 90000}, nil); err == nil {
+		t.Fatal("ttl over 24h accepted")
 	}
 	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": false}, nil); err != nil {
 		t.Fatal(err)
@@ -970,6 +1060,8 @@ func TestCmdExposeTTLParsing(t *testing.T) {
 		{"on", "--bogus"},
 		{"on", "--ttl", "0s"},
 		{"on", "--ttl", "9999h"},
+		{"on", "--ttl", "25h"},
+		{"off", "--read-only"},
 		{"bogus"},
 		{},
 	} {
@@ -992,7 +1084,9 @@ func TestGatedListenerWallDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := newGatedListener(ln, nil)
+	addr := ln.Addr().String()
+	_ = ln.Close() // gated listener (re)binds lazily while enabled
+	g := newGatedListener(func() (net.Listener, error) { return net.Listen("tcp", addr) }, nil, nil)
 	defer g.Close()
 	go func() {
 		for {
@@ -1010,10 +1104,7 @@ func TestGatedListenerWallDeadline(t *testing.T) {
 	// Re-arm the already-past deadline (SetEnabled(true) keeps it;
 	// set again to be independent of call order).
 	g.setWallDeadline(time.Now().Add(-time.Second))
-	client, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := dialRetry(t, addr)
 	defer client.Close()
 	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := client.Read(make([]byte, 1)); err == nil {
@@ -1038,8 +1129,13 @@ func TestGatedListenersSharedGate(t *testing.T) {
 	}
 	defer ln2.Close()
 	gate := &gateState{}
-	g1 := newGatedListener(ln1, gate)
-	g2 := newGatedListener(ln2, gate)
+	bindAddr := func(ln net.Listener) func() (net.Listener, error) {
+		a := ln.Addr().String()
+		_ = ln.Close() // gated listener (re)binds lazily while enabled
+		return func() (net.Listener, error) { return net.Listen("tcp", a) }
+	}
+	g1 := newGatedListener(bindAddr(ln1), gate, nil)
+	g2 := newGatedListener(bindAddr(ln2), gate, nil)
 	accepted := make(chan net.Conn, 4)
 	for _, g := range []*gatedListener{g1, g2} {
 		go func(g *gatedListener) {
@@ -1057,15 +1153,9 @@ func TestGatedListenersSharedGate(t *testing.T) {
 	if !g2.Enabled() {
 		t.Fatal("second listener gate not enabled via shared state")
 	}
-	c1, err := net.Dial("tcp", ln1.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c1 := dialRetry(t, ln1.Addr().String())
 	defer c1.Close()
-	c2, err := net.Dial("tcp", ln2.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c2 := dialRetry(t, ln2.Addr().String())
 	defer c2.Close()
 	for i := 0; i < 2; i++ {
 		select {
@@ -1230,7 +1320,7 @@ func TestDisableIfGenGenerationGuard(t *testing.T) {
 
 func TestSetExposureNegativeTTL(t *testing.T) {
 	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}}
-	if err := d.setExposure(true, -time.Second); err == nil {
+	if err := d.setExposure(true, -time.Second, false); err == nil {
 		t.Fatal("negative ttl accepted by setExposure")
 	}
 	if d.exposeGate.Enabled() {
@@ -1328,13 +1418,12 @@ func TestTLSListenFloodBounded(t *testing.T) {
 	cfg.TLSKey = cert.keyPath
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
-	_ = startTestDaemon(t, e, paths, cfg)
+	d := startTestDaemon(t, e, paths, cfg)
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 6; i++ {
-		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", tlsPort), 3*time.Second)
-		if err != nil {
-			t.Fatalf("dial tls_listen: %v", err)
-		}
-		defer c.Close()
+		defer dialRetry(t, fmt.Sprintf("127.0.0.1:%d", tlsPort)).Close()
 	}
 	time.Sleep(300 * time.Millisecond)
 	// Admin socket is a separate listener with its own small budget and

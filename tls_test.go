@@ -219,6 +219,9 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	if err := d.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatalf("setExposure: %v", err)
+	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -471,7 +474,17 @@ func TestDaemonTLSRepeatedShutdown(t *testing.T) {
 		if err := d.Start(); err != nil {
 			t.Fatalf("iteration %d Start: %v", i, err)
 		}
-		resp, err := client.Get(baseURL + "/pair")
+		if err := d.setExposure(true, time.Hour, false); err != nil {
+			t.Fatalf("iteration %d setExposure: %v", i, err)
+		}
+		var resp *http.Response
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+			resp, err = client.Get(baseURL + "/pair")
+			if err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		if err != nil {
 			_ = d.Stop(context.Background())
 			t.Fatalf("iteration %d GET: %v", i, err)

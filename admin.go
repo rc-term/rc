@@ -25,6 +25,7 @@ type AdminStatus struct {
 	DirectListenV4 string    `json:"direct_listen_v4,omitempty"`
 	Exposed        bool      `json:"exposed"`
 	ExposedUntil   string    `json:"exposed_until,omitempty"`
+	ReadOnly       bool      `json:"read_only,omitempty"`
 	PCPStatus      string    `json:"pcp_status,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
@@ -92,6 +93,7 @@ func (d *Daemon) status() AdminStatus {
 		DirectListenV4: d.cfg.DirectListenV4,
 		Exposed:        exposed,
 		ExposedUntil:   until,
+		ReadOnly:       exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
 		PCPStatus:      pcpStatus,
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
@@ -333,7 +335,7 @@ func (d *Daemon) adminHandler() http.Handler {
 			// drop the exposure gate (live direct connections and
 			// PCP mappings included), not just devices/shares.
 			if d.exposeGate != nil {
-				_ = d.setExposure(false, 0)
+				_ = d.setExposure(false, 0, false)
 			}
 			d.logger.Printf("remote access off: revoked %d devices, cleared %d shares, direct exposure disabled", devices, shares)
 			writeJSON(w, http.StatusOK, AdminOffResponse{Devices: devices, Shares: shares})
@@ -427,13 +429,14 @@ func (d *Daemon) adminHandler() http.Handler {
 			var req struct {
 				Enabled    bool  `json:"enabled"`
 				TTLSeconds int64 `json:"ttl_seconds,omitempty"`
+				ReadOnly   bool  `json:"read_only,omitempty"`
 			}
 			if err := decodeAdminBody(r, &req); err != nil {
 				writeAdminError(w, err)
 				return
 			}
 			if d.exposeGate == nil {
-				writeAdminError(w, &adminError{http.StatusConflict, "direct_listen is not configured"})
+				writeAdminError(w, &adminError{http.StatusConflict, "no remote listener is configured (tls_listen/direct_listen/direct_listen_v4)"})
 				return
 			}
 			if req.TTLSeconds < 0 || req.TTLSeconds > int64(maxExposeTTL/time.Second) {
@@ -441,7 +444,7 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			ttl := time.Duration(req.TTLSeconds) * time.Second
-			if err := d.setExposure(req.Enabled, ttl); err != nil {
+			if err := d.setExposure(req.Enabled, ttl, req.ReadOnly); err != nil {
 				writeAdminError(w, &adminError{http.StatusBadRequest, err.Error()})
 				return
 			}
@@ -453,7 +456,8 @@ func (d *Daemon) adminHandler() http.Handler {
 			resp := struct {
 				Exposed      bool   `json:"exposed"`
 				ExposedUntil string `json:"exposed_until,omitempty"`
-			}{Exposed: req.Enabled}
+				ReadOnly     bool   `json:"read_only,omitempty"`
+			}{Exposed: req.Enabled, ReadOnly: req.Enabled && req.ReadOnly}
 			if u := d.exposedUntil(); !u.IsZero() {
 				resp.ExposedUntil = u.Format(time.RFC3339)
 			}

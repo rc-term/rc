@@ -54,6 +54,15 @@ func (s *WebServer) issuePoPChallenge(deviceID string) (string, time.Time, error
 	return nonce, exp, nil
 }
 
+// clearPoPChallenges invalidates every outstanding challenge. Called
+// on exposure disable so a window boundary cannot carry authorization
+// into the next one.
+func (s *WebServer) clearPoPChallenges() {
+	s.popMu.Lock()
+	defer s.popMu.Unlock()
+	s.popChallenges = map[string]popChallengeEntry{}
+}
+
 func (s *WebServer) consumePoPChallenge(nonce, deviceID string) bool {
 	if nonce == "" {
 		return false
