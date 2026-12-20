@@ -1285,9 +1285,36 @@ func TestAdminOffDisablesDirectExposure(t *testing.T) {
 	}
 }
 
-// tls_listen backs the public side of relay/SSH/tunnel deployments:
-// flooding it must not starve the local loopback HTTP listener.
-func TestTLSListenFloodDoesNotStarveLoopbackHTTP(t *testing.T) {
+// With a remote TLS listener configured, the plain HTTP loopback
+// listener is not bound at all: no ungated parallel web server and
+// no non-Secure cookie path. Local administration stays on the
+// Unix socket (covered by the admin lifecycle tests).
+func TestPlainHTTPNotBoundWhenRemoteTLSConfigured(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	tlsPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.RequirePoP = true
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	d := startTestDaemon(t, e, paths, cfg)
+	if d.HTTPAddr() != "" {
+		t.Fatalf("HTTPAddr = %q, want empty (plain listener unbound)", d.HTTPAddr())
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+	if err == nil {
+		conn.Close()
+		t.Fatal("plain HTTP port accepted a connection while remote TLS is configured")
+	}
+}
+
+// The public connection budget still bounds a tls_listen flood.
+func TestTLSListenFloodBounded(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
@@ -1302,22 +1329,24 @@ func TestTLSListenFloodDoesNotStarveLoopbackHTTP(t *testing.T) {
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	_ = startTestDaemon(t, e, paths, cfg)
-	held := []net.Conn{}
 	for i := 0; i < 6; i++ {
 		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", tlsPort), 3*time.Second)
 		if err != nil {
 			t.Fatalf("dial tls_listen: %v", err)
 		}
 		defer c.Close()
-		held = append(held, c)
 	}
 	time.Sleep(300 * time.Millisecond)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+	// Admin socket is a separate listener with its own small budget and
+	// must stay responsive under a public flood.
+	admin, err := newAdminClient(paths)
 	if err != nil {
-		t.Fatalf("loopback HTTP starved by tls_listen flood: %v", err)
+		t.Fatal(err)
 	}
-	resp.Body.Close()
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		t.Fatalf("admin status under tls flood: %v", err)
+	}
 }
 
 // pair --replace must invalidate earlier pending enrollments so

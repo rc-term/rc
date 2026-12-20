@@ -554,32 +554,39 @@ func (d *Daemon) Start() error {
 		BaseContext:       func(net.Listener) context.Context { return d.ctx },
 	}
 
-	tcpLn, err := net.Listen("tcp", d.cfg.Listen)
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("listen %s: %w", d.cfg.Listen, err)
-	}
-	if err := verifyLoopbackListener(tcpLn); err != nil {
-		tcpLn.Close()
-		cleanup()
-		return err
-	}
-	d.httpLn = tcpLn
-	d.httpAddr = tcpLn.Addr().String()
-	// Separate connection budgets: a flood against the public
-	// listener must never starve local loopback access.
+	// The plain HTTP loopback listener is bound only in local-only
+	// mode. When a remote TLS listener is configured it is not bound
+	// at all: no ungated parallel web server, no non-Secure cookie
+	// path, and `rc expose off` leaves zero web endpoints reachable.
+	// Local administration remains available on the Unix socket.
+	remoteTLS := d.cfg.TLSListen != "" || d.cfg.DirectListen != "" || d.cfg.DirectListenV4 != ""
+	var httpSrv *http.Server
 	loopbackSem := make(chan struct{}, d.cfg.MaxConnections)
 	publicSem := make(chan struct{}, d.cfg.MaxConnections)
-	httpSrv := &http.Server{
-		Handler:           d.web,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
-		ErrorLog:          d.logger,
-		BaseContext:       func(net.Listener) context.Context { return d.ctx },
+	if !remoteTLS {
+		tcpLn, err := net.Listen("tcp", d.cfg.Listen)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("listen %s: %w", d.cfg.Listen, err)
+		}
+		if err := verifyLoopbackListener(tcpLn); err != nil {
+			tcpLn.Close()
+			cleanup()
+			return err
+		}
+		d.httpLn = tcpLn
+		d.httpAddr = tcpLn.Addr().String()
+		httpSrv = &http.Server{
+			Handler:           d.web,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+			ErrorLog:          d.logger,
+			BaseContext:       func(net.Listener) context.Context { return d.ctx },
+		}
+		d.httpSrv = httpSrv
 	}
-	d.httpSrv = httpSrv
 
 	type tlsEntry struct {
 		srv *http.Server
@@ -700,15 +707,17 @@ func (d *Daemon) Start() error {
 		}
 	}()
 
-	httpLimited := newLimitListener(d.httpLn, loopbackSem)
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		err := httpSrv.Serve(httpLimited)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.reportFatal(fmt.Errorf("http server: %w", err))
-		}
-	}()
+	if d.httpLn != nil {
+		httpLimited := newLimitListener(d.httpLn, loopbackSem)
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			err := httpSrv.Serve(httpLimited)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				d.reportFatal(fmt.Errorf("http server: %w", err))
+			}
+		}()
+	}
 
 	for _, e := range tlsEntries {
 		limited := newLimitListener(e.ln, e.sem)
