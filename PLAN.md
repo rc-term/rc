@@ -461,8 +461,14 @@ packages, Linux-only); Caddy-as-gateway documented as viable-but-third
 (access-log cookie/URI leakage trap, admin API must be disabled, custom
 xcaddy build needed for DNS providers, exposure-off becomes a second
 process to stop). NAT-PMP client deferred until `rc net --pcp` shows a
-NAT-PMP-only gateway on the home router. Feature freeze after this
-milestone until home-network + iPhone acceptance.
+NAT-PMP-only gateway on the home router. Dual adversarial review
+(Ember Max; Neon High via `agy` on an isolated copy) completed and
+reconciled at `7c49b9a` — confirmed findings fixed with regression
+tests (PCP wire encoding/nonce/lifecycle races, TTL enforcement,
+CA constraints and key checks, cert-reload and relay hardening,
+write deadlines); `make check` + `make browser-test` green.
+Feature freeze after this milestone until home-network + iPhone
+acceptance.
 
 ## Phase C2 — WebAuthn unlock lock (designed, not implemented)
 

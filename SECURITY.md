@@ -357,14 +357,20 @@ history. Machine-specific configuration and credentials live outside the repo.
     binding, globally routable assigned address, IPv6 assigned==internal).
     Assigned addresses are never auto-trusted into DNS. UPnP is not
     supported; NAT-PMP is deferred pending home-router probe evidence.
-14. Exposure TTL is server-enforced with both a monotonic timer and a
-    wall-clock backstop checked at accept time (macOS sleep freezes
-    monotonic timers); the gate starts disabled at every daemon start and
-    after reboot, with or without a TTL. Public and loopback connection
+14. Exposure TTL is server-enforced with a generation-guarded monotonic
+    timer plus a wall-clock watchdog (macOS sleep freezes monotonic
+    timers); expiry runs the full teardown atomically (gate, live
+    connections, PCP mappings) and PCP renewals re-check liveness before
+    sending. The gate starts disabled at every daemon start and after
+    reboot, with or without a TTL. Public and loopback connection
     budgets are separate semaphores so public floods cannot starve local
     access. The relay connector refuses non-loopback targets by default
-    and the relay caps pending entries per source IP, so neither side can
-    be turned into a LAN pivot or starved by one flooder.
+    and pins the resolved target IPs at startup (no DNS rebinding); the
+    relay caps pending (pre-promotion) entries per source IP. Once the
+    connector promotes a stream it counts against the global stream cap
+    and rc's own connection budgets rather than a per-IP cap — a flooder
+    reaching the relay port can occupy global slots while it lasts, but
+    cannot exceed them or pivot beyond the single pinned target.
 
 ## Security test matrix (automated)
 
@@ -382,7 +388,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 | Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPChallengeExemptFromGlobalAPILimiter`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
 | Single-owner cap (`max_devices`), Mac-authorized replacement pairing | `TestStoreMaxDevices`, `TestValidateConfigMaxDevices`, `TestDaemonPairMaxDevicesReplace` |
 | Exposure TTL (expiry, stale-timer generation guard, wall-clock sleep backstop), shared dual-stack gate, separate public/loopback budgets | `TestDaemonExposeTTL`, `TestCmdExposeTTLParsing`, `TestGatedListenerWallDeadline`, `TestGatedListenersSharedGate`, `TestDaemonDirectListenExposeGate`, `TestValidateConfigDirectListen` |
-| PCP client (fake-gateway exchange, assigned-address sanity, epoch divergence, nonce persistence, manager lifecycle/delete, unsupported-version handling) | `TestPCPExchangeFakeServer`, `TestPCPValidateAssigned`, `TestPCPEpochInvalid`, `TestPCPNoncesPersist`, `TestPCPManagerLifecycle`, `TestPCPManagerUnsupportedVersion`, `TestPCPSpecsFromConfig`, `FuzzParsePCPResponse` |
+| PCP client (fake-gateway exchange, assigned-address sanity, epoch divergence, nonce persistence, manager lifecycle/delete, unsupported-version handling, wire encoding, rapid-restart/delete ordering, zero-lifetime renewal, wrong-nonce error binding, renewal stops on disable) | `TestPCPExchangeFakeServer`, `TestPCPValidateAssigned`, `TestPCPEpochInvalid`, `TestPCPNoncesPersist`, `TestPCPManagerLifecycle`, `TestPCPManagerUnsupportedVersion`, `TestPCPSpecsFromConfig`, `TestPCPBuildMapRequestSuggestedIP`, `TestPCPManagerRapidRestartKeepsMapping`, `TestPCPManagerRenewalLifetimeZeroRecreates`, `TestPCPExchangeRejectsWrongNonceError`, `TestPCPManagerRenewalStopsWhenDisabled`, `FuzzParsePCPResponse` |
 | TLS hot reload (renewal pickup, corrupt replacement keeps previous, expired fails closed), local CA (chain verify, name constraints, key perms) | `TestCertReloaderReloadsAndFailsClosed`, `TestLoadTLSValidation`, `TestLocalCAInitIssueVerify`, `TestLocalCANameConstraints`, `TestCmdCA` |
 | Relay target restriction, per-IP pending cap, bounded relay lines | `TestValidateRelayTarget`, `TestRelayPendingPerIPCap`, `TestReadRelayLineBounded`, `FuzzReadRelayLine` |
 | DNS evidence classes (match/mismatch/absent/error, no reachability claims) | `TestDNSReachability` |

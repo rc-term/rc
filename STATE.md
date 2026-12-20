@@ -47,11 +47,20 @@
   hardening, non-SSE write deadlines, ctx-aware splice, DNS
   evidence-class reporting. Library candidates evaluated with measured
   footprints (CertMagic deferred, tailscale portmapper / go-nat-listener /
-  vitalvas/nat-pmp rejected — see PLAN.md). Independent Ember research +
-  Neon High research concurred on the shape; adversarial delta reviews on
-  this branch are the remaining gate before the feature freeze.
-  Home-network (Iliad Fibra) and iPhone acceptance still pending — the
-  maintainer probed from tethering only, which is not representative.
+  vitalvas/nat-pmp rejected — see PLAN.md). Dual adversarial review
+  complete and reconciled at `7c49b9a`: independent Ember review
+  (1 HIGH latency/TTL bypass + MEDIUMs) and independent Neon High review
+  via `agy` on an isolated copy (6 HIGH labels, several overlapping the
+  Ember fixes) were both verified against production code; confirmed
+  defects fixed with discriminating regression tests — PCP IPv4 wire
+  encoding (`::ffff:0.0.0.0` wildcard), nonce regeneration on corrupt
+  files, per-family loop serialization across windows, admin-shutdown
+  ordering, CA key validation/constraints, cert-reload rate limits,
+  relay target IP pinning, SSE/JSON write deadlines. `make check`
+  (vet+test+race) and `make browser-test` green at HEAD. **Feature
+  freeze in effect** until home-network (Iliad Fibra) and iPhone
+  acceptance — the maintainer probed from tethering only, which is not
+  representative; no merge/push/tag/publication without approval.
 - **P0 relay-confidentiality implementation on local branch
   `impl/relay-confidentiality` (V1 `main` baseline preserved; nothing
   merged, pushed, tagged or published):** device-bound proof of possession
