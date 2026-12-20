@@ -2,6 +2,28 @@
 
 ## Status
 
+- **Security consolidation on local branch `sec/consolidation`** (from
+  `audit/whole-system` @ 3597982; baseline preserved, nothing merged,
+  pushed, tagged or published): legacy `reverse_proxy` mode removed
+  (configs carrying the key fail closed at load); remote listeners
+  uniformly require `require_pop=true` + `max_devices=1` + https
+  non-loopback URL, `device_ttl_days` ≤ 30; plain HTTP listener unbound
+  whenever remote TLS is configured; one exposure gate for direct IPv4/
+  IPv6 + `tls_listen` with finite TTL by construction (default 4h, max
+  24h), sockets actually closed while off, PoP challenges cleared on
+  disable, server-enforced `--read-only` windows (queued writes observe
+  transitions); startup reconciliation clamps legacy expiries to 30d and
+  revokes all but the newest active device; `LastSeenAt` only after PoP
+  verification; persisted `proto_version`/`key_alg` fail-closed with the
+  algorithm bound into the enrollment signature and the browser Ed25519
+  fallback removed; relay tokens need 32 bytes of material with per-IP
+  control auth rate limiting and no non-loopback target override;
+  `CGO_ENABLED=0` reproducible build with a zero-module gate in
+  `make check`. Independent Ember Max review: no HIGH/CRITICAL; both
+  MEDIUMs (gate missed-wakeup race, legacy-state grandfathering) fixed
+  with discriminating tests. Gates at consolidation HEAD: `make check`
+  and `make browser-test` green (see PLAN.md consolidation section).
+  Physical Iliad Fibra + iPhone acceptance remains the release gate.
 - **Zero-cost networking on local branch `feat/direct-ipv6-relay`** (stacked on
   `impl/relay-confidentiality`; V1 `main` still preserved, nothing merged,
   pushed, tagged or published): gated `direct_listen` (starts disabled at

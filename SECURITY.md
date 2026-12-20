@@ -51,7 +51,7 @@ updates exist.
 | Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); inputs queue outside `authGate` (deduper → input lock → gate order) so revoke never waits behind queued input — queued requests re-authenticate under the gate and are rejected before executing, while an input already executing inside tmux may complete (≤ its tmux timeout); revoke then removes the device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
 | Input replay / duplicate execution | Reconnect, retry, browser/network ambiguity | No persisted queues or automatic replay; UI never auto-retries; composer preserved; explicit feedback distinguishes rejected vs uncertain; optional `X-RC-Request-Id` bounded TTL deduper waits on concurrent duplicate and records only success; per-session input mutex; tests duplicate concurrent same-id executes once | If client loses response after execution and manually retries with a new id, text can duplicate; UI warns to check terminal; local input is not atomic with remote input |
 | Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon never attaches/resizes/kills/renames tmux sessions; only short-lived read/paste/key commands; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; no built-in tunnel supervisor; tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve tmux sessions; hard crash mid-paste can leave one `rc-*` tmux paste buffer or one `~/.rc/run/env-*` 0600 snapshot until cleanup (>1h opportunistic) |
-| Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only; plain HTTP listener accepts loopback Host names only; public Host names require the loopback HTTPS TLS 1.3 listener (or explicit opt-in `reverse_proxy` mode: loopback listener, `https` public URL, exact allowlist, configuration-derived scheme/`Secure` cookies, no forwarded-header trust) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`; `X-Forwarded-*`/`Cf-*` headers are never trusted. **Cloudflare Tunnel (optional, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection. With `require_pop`, every API request (reads and streaming included) additionally requires a signature from the device's WebCrypto key, so a stolen cookie alone grants nothing; PoP does not encrypt payloads, so confidentiality against a terminating relay still requires the opaque-TLS (SSH/WireGuard) transports | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
+| Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only (plus configured direct listeners behind the exposure gate); the plain HTTP listener is bound only in local-only mode and accepts loopback Host names only; public Host names require a Mac-terminated HTTPS TLS 1.3 listener (`tls_listen` behind an opaque relay, or gated `direct_listen`) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`. TLS listener Host allowlists exclude loopback names. There is no reverse-proxy mode: no configuration derives scheme/`Secure` from forwarded headers, and `X-Forwarded-*`/`Cf-*` headers are never trusted. Remote listeners require `require_pop=true` and `max_devices=1`. **Cloudflare Tunnel (optional, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection. With `require_pop`, every API request (reads and streaming included) additionally requires a signature from the device's WebCrypto key, so a stolen cookie alone grants nothing; PoP does not encrypt payloads, so confidentiality against a terminating relay still requires the opaque-TLS (SSH/WireGuard) transports | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
 | Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; tmux command timeout 5s; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
 | Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug tmux logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
 | Lifecycle/install abuse | Local user / installer | Install no sudo/root; only `~/.local/bin/rc`, `~/Library/LaunchAgents/dev.rc.daemon.plist`, `~/.rc`; atomic binary copy; launchd runs user label with Umask 077; uninstall default preserves state; `--purge` preflights canonical path and refuses `/`, system roots, home/cwd ancestors, symlinks, unapproved names, and partial removal before validation; tmux config untouched; fake launchctl tests | User launching `rc install` trusts repo/binary and current PATH/Go toolchain; relay/DNS/cert setup external |
@@ -100,9 +100,8 @@ updates exist.
    streams). There is no web-side device management.
    New device gets `dev-<random>` ID and 32-byte session token; only SHA-256
    token hash persists; cookie `rc_session` Value=raw token, Path=/,
-   HttpOnly, SameSite=Strict, Secure iff request TLS (or explicit
-   reverse-proxy mode), Max-Age/Expires=device expiry (default 10 days,
-   configurable 1..3650 days).
+   HttpOnly, SameSite=Strict, Secure iff request TLS, Max-Age/Expires=
+   device expiry (default 10 days, configurable 1..30 days).
 3. **Authenticated-only surface**: the app shell (`/`), CSS, JS, manifest and
    icons are served only with a valid persistent device cookie. Every other
    unauthenticated request (root, old/pair paths without a live capability,
@@ -231,24 +230,45 @@ history. Machine-specific configuration and credentials live outside the repo.
   confidentiality"). Application-layer encryption inside relay-delivered
   JS would not fix an actively malicious relay and must not be described
   as end-to-end encryption against one.
-- **Loopback HTTP behind a same-machine proxy (opt-in `reverse_proxy`) vs HTTPS
-  origin.** Default remains verified HTTPS on the loopback origin: plain HTTP
-  public hosts fail closed and never issue `Secure` cookies/HSTS. Operators
-  who run the tunnel daemon on the same machine may explicitly enable
-  `reverse_proxy` (`https` public URL, no local TLS fields, loopback listener
-  only): rc derives scheme, `Secure` cookies and HSTS from that configuration
-  plus the exact Host allowlist and still never trusts
-  `X-Forwarded-Proto`/`Cf-*`. Residuals: the proxy→rc hop is plaintext
-  loopback on one machine (sniffing needs root/same-user), and any local
-  process can reach the API presenting the public Host (device auth still
-  required). Proxy mode is for a same-machine proxy only; forwarding the
-  plain listener through a remote relay defeats it and is unsupported — use
-  the TLS origin there. Since Cloudflare already sees plaintext at its edge,
-  the loopback TLS hop is defense-in-depth rather than protection against
-  Cloudflare. Enabling `require_pop` in this mode still raises the bar
-  (a leaked cookie alone is useless without the device key), but payloads
-  remain plaintext to the terminating proxy; `rc doctor` warns about this
-  combination.
+- **No reverse-proxy mode; HTTPS origin only.** Earlier versions offered an
+  opt-in `reverse_proxy` mode (plain loopback listener behind a same-machine
+  TLS-terminating proxy). It was removed in the security consolidation: any
+  terminating proxy sees plaintext and delivers the JS client, and the mode
+  silently weakened the mandatory factor stack. Configs still carrying
+  `"reverse_proxy": true` now fail closed at load (strict unknown-field
+  decoding; `rc doctor` names the fix). The plain HTTP listener is bound
+  only in local-only mode and is not bound at all when a remote TLS listener
+  is configured. Same-machine tunnels must target the verified HTTPS
+  loopback origin; since a terminating edge already sees plaintext at its
+  edge, the loopback TLS hop is defense-in-depth rather than protection
+  against that edge — confidential sessions require the opaque transports.
+- **Finite, unified exposure (consolidation).** One gate governs direct
+  IPv4/IPv6 and `tls_listen` alike: default-off at every daemon start,
+  finite TTL by construction (default 4h, max 24h, no indefinite path),
+  generation-guarded expiry plus a wall-clock watchdog for sleep. While
+  off, the underlying listening sockets are closed (not merely refusing
+  accepts) and outstanding PoP challenges are invalidated; queued writes
+  re-check authorization under the auth gate and observe
+  revocation/expiry/read-only transitions before executing.
+  `--read-only` windows refuse paste/keys server-side (reads/streams
+  unaffected; streams also stop at the wall deadline within one keepalive
+  interval). Independently launched helpers (`rc relay connect`, `rc ddns`,
+  `ssh -R`, `cloudflared`) are not managed by the daemon and are not
+  claimed to stop on `rc off`; while exposure is off their traffic reaches
+  a closed socket and authenticates nothing.
+- **Single-owner state reconciliation.** With a remote listener configured,
+  daemon startup clamps legacy device expiries to 30 days and revokes all
+  but the newest active device when more than `max_devices` are active, so
+  upgraded installs cannot silently keep the excess devices or
+  decade-long expiries that pre-consolidation defaults allowed. Protocol
+  versioning is single-version and fail-closed (`rc-pop-v1` plus persisted
+  per-device `proto_version`/`key_alg`; mismatch requires re-pairing; no
+  negotiation, no config knob). Device activity is recorded only after
+  successful PoP verification, never via the cookie-only challenge
+  bootstrap. The opaque relay requires tokens with 32 bytes of material
+  (refused at CLI startup otherwise), rate-limits control-port auth
+  failures per source IP (5/min → 60s block, capped table), and refuses
+  non-loopback targets with no override flag.
 - **External OpenSSH reverse forwarding + TLS on Mac (documented, not supervised;
   the recommended confidential deployment)**:
   user runs `ssh -N -T ... StrictHostKeyChecking=yes ... -R <relay>:127.0.0.1:8788`
@@ -431,7 +451,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 - Relay confidentiality is P0. Device-bound proof of possession and
   pair-time Mac identity pinning are implemented on the
   `impl/relay-confidentiality` branch (point 10), so a stolen cookie alone
-  no longer authorizes access. However, in `reverse_proxy`/Cloudflare
+  no longer authorizes access. However, in Cloudflare
   Tunnel mode the terminating edge still sees plaintext terminal traffic
   and delivers the JS client, so that mode remains **not approved for
   confidential sessions**; genuine end-to-end confidentiality requires the
@@ -468,10 +488,9 @@ history. Machine-specific configuration and credentials live outside the repo.
   user-managed; `rc install`/`uninstall` do not manage `cloudflared`, DNS or
   Cloudflare resources; `cloudflared` and Cloudflare terms are outside rc's trust
   and supply-chain boundary. Use external OpenSSH+TLS where edge plaintext
-  visibility is unacceptable. Loopback HTTPS origin (validated cert/key) remains
-  the default for public hosts; a plain HTTP origin is supported only in the
-  explicit same-machine `reverse_proxy` mode above and otherwise fails
-  Origin/scheme validation.
+  visibility is unacceptable. Mac-terminated HTTPS (validated cert/key) is
+  the only supported origin for public hosts; the plain HTTP listener is
+  bound only in local-only mode, and there is no proxy mode.
 - Hard crash mid-operation can leave one `rc-*` tmux paste buffer (contains pasted
   text) or one `~/.rc/run/env-*` 0600 env snapshot (contains environment) until
   manual cleanup/opportunistic >1h cleanup; consider startup cleanup in P3.

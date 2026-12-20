@@ -527,3 +527,52 @@ separate reviewable change from networking:
 - Estimated size: ~250 lines Go (challenge store reuse, COSE parsing,
   verification) + ~150 lines JS + tests. Do not implement until the iOS
   availability spike passes on the maintainer's phone.
+
+## Security consolidation (branch `sec/consolidation`, from `audit/whole-system` @ 3597982)
+
+Implemented and locally committed; no merge/push/tag/publication until
+physical home-network + iPhone acceptance. The consolidation removes
+weaker access paths instead of adding compensating mechanisms:
+
+- **Legacy `reverse_proxy` mode removed.** TLS always terminates on the
+  Mac; configs still carrying the key fail closed at load. The plain HTTP
+  listener is bound only in local-only mode. TLS Host allowlists exclude
+  loopback names; local administration stays on the Unix socket.
+- **Single-owner remote invariants, enforced (`ValidateConfig`):** every
+  remote listener (`tls_listen`, `direct_listen`, `direct_listen_v4`)
+  requires `require_pop=true` and `max_devices=1`, an https non-loopback
+  `public_url`, and `device_ttl_days` ≤ 30. Default `max_devices` is 1.
+- **One exposure lifecycle.** A single gate governs direct IPv4/IPv6 and
+  `tls_listen`; windows are finite by construction (default 4h, max 24h,
+  no indefinite path); the underlying sockets close while off and rebind
+  lazily on enable; PoP challenges are invalidated on disable; PCP
+  mappings follow the gate. Independently launched helpers (`rc relay
+  connect`, `rc ddns`, `ssh -R`, `cloudflared`) remain owner-managed and
+  are not claimed to stop with `rc off` — with exposure off they reach a
+  closed socket.
+- **Read-only windows** (`rc expose on --read-only`): paste/keys refused
+  server-side after re-authentication under the auth gate, including
+  writes queued behind the per-session input lock.
+- **Startup reconciliation** for upgraded installs: with a remote listener
+  configured, legacy device expiries clamp to 30 days and all but the
+  newest active device are revoked (transactional, logged).
+- **Activity integrity:** `LastSeenAt` recorded only after successful PoP
+  verification (keyless local devices: after full cookie auth on non-
+  challenge API calls), never on cookie-only bootstrap paths.
+- **Protocol versioning without knobs:** single compiled-in version
+  (`rc-pop-v1`, relay `HELLO … v1` + `rc-relay-stream-v1`), persisted
+  per-device `proto_version`/`key_alg` bound into the enrollment
+  signature; mismatch fails closed and requires re-pairing. The browser
+  Ed25519 "continue anyway" fallback is gone (pre-flight probe fails
+  closed before any secret is sent).
+- **Relay hardening:** tokens need 32 bytes of decoded key material
+  (enforced in CLI and `run*` entry points; generation stays external:
+  `openssl rand -base64 32`); control-port auth failures rate-limited
+  per IP (5/min → 60s block, hard-capped table); target loopback-only
+  with no override flag (preset addresses revalidated as loopback).
+- **Reproducible zero-dependency build:** `CGO_ENABLED=0`, `-trimpath
+  -buildvcs=false`, `make check` fails if `go list -m all` reports any
+  external module; `make install` runs the same gate.
+- Freezes retained: no WebRTC/ICE/TURN, no WebAuthn production code,
+  no NAT-traversal additions, no PCP removal/MAP-E assumptions — all
+  still gated on physical Iliad Fibra + iPhone measurements.

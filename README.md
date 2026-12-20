@@ -402,24 +402,19 @@ repository. Do not commit `~/.cloudflared/` credentials or your account details.
    Do not use `noTLSVerify`; configure `caPool` or a publicly trusted certificate
    instead. Browser requests reach rc via HTTPS, so rc sets `Secure` cookies and
    HSTS and validates `Origin: https://rc.example.com` and the Host allowlist.
-   Pointing `cloudflared` at rc's plain HTTP listener fails closed on
-   Origin/scheme validation unless the opt-in `reverse_proxy` mode below is
-   enabled; otherwise verified HTTPS to the loopback origin is required so
-   `Secure` cookies/HSTS/Origin checks stay sound without trusting
-   forwarded headers. The `cloudflared`↔Mac hop is local but TLS certificate
-   validation remains mandatory; see [SECURITY.md](SECURITY.md) for the trust
-   rationale. After connecting, verify `https://rc.example.com/` answers over
-   valid TLS with no warnings (a generic `404 Not Found` before pairing is
-   expected — only a live `rc pair` link serves the enrollment page) and, on
-   the origin, that TLS, `Host`, `Origin` and the certificate SAN all agree.
-   **Certificate-free alternative (opt-in):** if your tunnel daemon runs on the
-   same machine, set `"reverse_proxy": true` with an `https` `public_url` and no
-   `tls_*` fields, and point the ingress at the plain loopback listener
-   (`service: http://127.0.0.1:8787`). rc then derives HTTPS-ness from this
-   explicit configuration plus the exact Host allowlist — forwarded headers are
-   never trusted — and sets `Secure` cookies/HSTS for public-host requests.
-   The listener must stay loopback-only and reachable only through that proxy;
-   never expose it directly.
+   The ingress must target the verified HTTPS loopback origin
+   (`service: https://127.0.0.1:8788`): pointing `cloudflared` at rc's plain
+   HTTP listener fails closed, and when a remote TLS listener is configured
+   that plain listener is not bound at all. There is no certificate-free
+   proxy mode: TLS always terminates on this machine, `Secure` cookies/HSTS/
+   Origin checks never depend on forwarded headers. (Configs from older rc
+   versions carrying `"reverse_proxy": true` no longer load — see
+   "Upgrading from earlier rc versions" below.) After connecting, verify
+   `https://rc.example.com/` answers over valid TLS with no warnings (a
+   generic `404 Not Found` before pairing is expected — only a live
+   `rc pair` link serves the enrollment page) and, on the origin, that TLS,
+   `Host`, `Origin` and the certificate SAN all agree. See
+   [SECURITY.md](SECURITY.md) for the trust rationale.
 7. **Validate** before exposing anything widely:
    ```sh
    cloudflared tunnel ingress validate
@@ -611,13 +606,13 @@ the external `ssh` process; monitor your own LaunchAgent/SSH logs.
   mature system VPN, not built in. Web Crypto application-layer *encryption*
   on top of TLS was rejected as custom-protocol risk; device-bound PoP
   *signing* (no payload encryption) is implemented instead — see Device pairing.
-- Local HTTP (`127.0.0.1:8787`) is local-only; it accepts loopback Host names only
-  (`rc` refuses public Host values on the plain HTTP listener), except when
-  opt-in `reverse_proxy` mode explicitly allows the configured public hosts
-  behind a same-machine loopback proxy. Never forward it through a tunnel or
-  bind it to a LAN interface. Remote patterns target the loopback HTTPS
-  listener, the opt-in gated `direct_listen` TLS listener (section C below),
-  or the plain listener only in that explicit proxy mode.
+- Local HTTP (`127.0.0.1:8787`) exists only in local-only mode (no remote TLS
+  listener configured); it accepts loopback Host names only and is never
+  bound when `tls_listen`/`direct_listen` is configured, so there is no
+  ungated parallel web server and no non-Secure cookie path in remote
+  deployments. Never forward it through a tunnel or bind it to a LAN
+  interface. Remote patterns target the loopback HTTPS listener or the
+  gated `direct_listen` TLS listener (section C below).
 
 ### C. Direct to the Mac (zero infrastructure): IPv6 or forwarded IPv4
 
@@ -635,15 +630,20 @@ to it. Two sub-cases, same gated listener mechanism:
   (below) and let rc request a temporary mapping. UPnP is never used.
 
 `direct_listen` requires `tls_cert`/`tls_key`, an `https` `public_url` whose
-host is in `public_hosts`, and `require_pop: true`, and it is mutually
-exclusive with `tls_listen`/`reverse_proxy`. Crucially, the listener is
-**gated off at every daemon start**: it accepts no connections until you run
-`rc expose on`, and `rc expose off` immediately refuses new connections
-(live keep-alive connections and SSE streams are closed immediately). Nothing is
-exposed automatically after a reboot.
+host is in `public_hosts`, `require_pop: true` and `max_devices: 1` (the same
+single-owner invariants as every remote listener), and it is mutually
+exclusive with `tls_listen`. Crucially, the listener socket is **closed at
+every daemon start** and exposure is off until you run `rc expose on`;
+`rc expose off` closes the socket and live keep-alive connections/SSE
+streams immediately. Nothing is exposed automatically after a reboot.
+`tls_listen` behind a relay/SSH tunnel follows the identical lifecycle:
+starting the connector alone exposes nothing while exposure is off.
 
 **Temporary exposure:** `rc expose on --ttl 8h` auto-disables at the deadline
-(server-enforced, max 30 days, live connections closed immediately). A
+(server-enforced; omitting `--ttl` defaults to 4 hours and the maximum is
+24 hours — there is no indefinite window; live connections are closed
+immediately at expiry). Add `--read-only` (`rc expose on --read-only`) for a
+monitoring-only window where the server refuses paste/keys outright. A
 manual `rc expose off` or a fresh `rc expose on` supersedes the timer.
 
 **Dual-stack:** add `"direct_listen_v4": "192.168.1.50:8443"` (the Mac's LAN
@@ -756,7 +756,7 @@ On the relay host (once; token in the environment, never in argv/logs):
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout relay-key.pem -out relay-cert.pem -days 3650 -subj "/CN=relay.example.com"
 chmod 600 relay-key.pem
-export RC_RELAY_TOKEN="choose-a-long-random-token"
+export RC_RELAY_TOKEN="$(openssl rand -base64 32)"
 rc relay serve --public-listen 0.0.0.0:8443 --control-listen 0.0.0.0:9443 --tls-cert relay-cert.pem --tls-key relay-key.pem
 ```
 
@@ -770,7 +770,7 @@ On the Mac (foreground; Ctrl-C stops remote access, the daemon and tmux
 sessions keep running):
 
 ```sh
-export RC_RELAY_TOKEN="choose-a-long-random-token"
+export RC_RELAY_TOKEN="$(openssl rand -base64 32)"
 rc relay connect --relay relay.example.com:9443 --fingerprint 0123abcdef0123abcdef0123abcdef0123abcdef0123abcdef0123abcdef0123 --target 127.0.0.1:8788
 ```
 
@@ -796,6 +796,7 @@ rc run --name myapp -- opencode
 rc pair --qr
 rc pair --replace
 rc expose on --ttl 8h
+rc expose on --ttl 8h --read-only
 rc expose off
 rc net
 rc net --pcp
@@ -854,15 +855,17 @@ Key points:
 
 ## Advanced configuration
 
-`~/.rc/config.json` keys (defaults): `listen` (`127.0.0.1:8787`), `public_url`
+`~/.rc/config.json` keys (defaults): `listen` (`127.0.0.1:8787`; bound only
+when no remote TLS listener is configured), `public_url`
 (`http://127.0.0.1:8787`), `tls_listen`, `tls_cert`, `tls_key`, `public_hosts`,
-`reverse_proxy` (`false`; opt-in loopback-proxy mode: requires a non-loopback
-`https` `public_url`, no `tls_*` fields, and a loopback `listen`),
-`require_pop` (`false`; when true, every device must register a WebCrypto
-public key at enrollment and sign every API request — no cookie-only
+`require_pop` (`false` for local-only mode; **mandatory `true` whenever any
+remote listener — `tls_listen`, `direct_listen` or `direct_listen_v4` — is
+configured**: every device must register a WebCrypto public key at enrollment
+and sign every API request, reads and streaming included — no cookie-only
 fallback; devices paired before enabling it must be revoked and re-paired),
-`max_devices` (`0` = unlimited; `1` selects single-owner mode: enrollment is
-rejected at the cap, `rc pair --replace` revokes the oldest device),
+`max_devices` (`1` by default; `0` = unlimited is accepted only for
+local-only mode — remote listeners require exactly `1`: enrollment is
+rejected at the cap, `rc pair --replace` revokes the existing device),
 `direct_listen` (empty; gated non-loopback TLS listener for direct
 IPv6/forwarded-IPv4 deployments — requires TLS cert/key, `require_pop`,
 and explicit `rc expose on` after every daemon start; see section C),
@@ -870,8 +873,8 @@ and explicit `rc expose on` after every daemon start; see section C),
 token, `zone_id`/`webhook_url`, `publish_ipv4`, `poll_interval`),
 `poll_interval` (`350ms`, min 50ms), `max_lines` (`2000`, 1–10000), `max_bytes`
 (`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`10`,
-1–3650), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
-require `https` `public_url` with loopback TLS or `reverse_proxy` mode; the TLS private key must be a
+1–30), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
+require an `https` `public_url` with a local TLS listener; the TLS private key must be a
 regular file owned by you with no group/world permissions. Unknown fields,
 overly open permissions or invalid values fail closed. The daemon and
 `rc install` never modify your global tmux configuration.
@@ -883,6 +886,39 @@ devices` / `rc revoke` manage devices. `rc install` is idempotent: it copies the
 (`RunAtLoad`, `KeepAlive`, `Umask 077`, PATH including the discovered tmux
 directory), and bootstraps the agent. It refuses to install if tmux is missing
 and prints remediation. It does not use sudo or modify system-wide files.
+
+## Upgrading from earlier rc versions
+
+Older configs fail closed rather than silently weakening. Run `rc doctor`
+first — it names the exact problem — then:
+
+- **Remove `"reverse_proxy": true`** (the mode is gone; configs carrying the
+  key no longer load). Point any same-machine tunnel at the verified HTTPS
+  loopback origin (`https://127.0.0.1:8788`) with a real certificate
+  (`rc ca init <hostname>` + `caPool`, or a publicly trusted cert). A
+  terminating edge still sees plaintext — for confidential sessions use the
+  opaque transports (direct, `ssh -R`, or `rc relay`).
+- **Remote listeners now require** `"require_pop": true` and
+  `"max_devices": 1`, an `https` non-loopback `public_url`, and
+  `device_ttl_days` ≤ 30. Adjust or remove the listener otherwise.
+- **The plain `http://127.0.0.1:8787` web UI is not bound** while a remote
+  TLS listener is configured. Use the `https` public URL (it resolves
+  locally too), or remove the remote listener for local-only mode. Local
+  administration (`rc` CLI commands) is unaffected.
+- **Devices:** at startup with a remote listener, rc reconciles legacy
+  state once: expiries are clamped to 30 days and, if more than one device
+  is active, all but the newest are revoked (the daemon log says so).
+  Keyless (cookie-only) devices cannot use remote listeners — re-pair from
+  the Mac: `rc pair --qr --replace`, then scan again. Verify with
+  `rc devices`.
+- **Relay tokens** must carry 32 bytes of material (`openssl rand -base64 32`
+  or hex); weak tokens are refused at startup. Control-port auth failures
+  are rate-limited per source IP, and the connector target is loopback-only
+  (the removed `--allow-nonloopback-target` flag is now a usage error).
+- **`rc expose on` is always finite** (default 4h, max 24h; `--read-only`
+  for monitoring-only windows). Windows never survive a daemon restart.
+- **`rc ca init --unconstrained` was removed**; init always requires a
+  hostname. Existing CA files are untouched.
 
 ## Troubleshooting
 
