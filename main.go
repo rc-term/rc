@@ -119,6 +119,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdRelay(paths, args[1:], stdout, stderr)
 	case "net":
 		return cmdNet(paths, args[1:], stdout, stderr)
+	case "ca":
+		return cmdCA(paths, args[1:], stdout, stderr)
 	case "expose":
 		return cmdExpose(paths, args[1:], stdout, stderr)
 	case "pair":

@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLocalCAInitIssueVerify(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ca, created, err := initLocalCA(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("first init reported created=false")
+	}
+	fp1 := caFingerprint(ca.cert.Raw)
+	if len(fp1) != 64 {
+		t.Fatalf("fingerprint len=%d", len(fp1))
+	}
+	keyPath, certPath, profilePath := caPaths(dir)
+	keyBytes1, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Second init must not regenerate anything.
+	ca2, created2, err := initLocalCA(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created2 || caFingerprint(ca2.cert.Raw) != fp1 {
+		t.Fatal("second init regenerated the CA")
+	}
+	keyBytes2, _ := os.ReadFile(keyPath)
+	if !bytes.Equal(keyBytes1, keyBytes2) {
+		t.Fatal("second init rewrote the CA key")
+	}
+	// CA key must be 0600.
+	if info, err := os.Stat(keyPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("ca key perms=%v err=%v want 0600", info.Mode().Perm(), err)
+	}
+	// Profile embeds the CA DER as a root payload.
+	prof, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prof), "com.apple.security.root") ||
+		!strings.Contains(string(prof), base64.StdEncoding.EncodeToString(ca.cert.Raw)) {
+		t.Fatal("profile does not embed the CA certificate")
+	}
+	_ = certPath
+
+	// Issue a DNS leaf and verify it chains to the CA.
+	certOut := filepath.Join(dir, "tls-cert.pem")
+	keyOut := filepath.Join(dir, "tls-key.pem")
+	if _, err := issueLeaf(ca, "rc.example.com", certOut, keyOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTLSPrivateKey(keyOut); err != nil {
+		t.Fatalf("leaf key rejected by TLS key validation: %v", err)
+	}
+	pair, err := tls.LoadX509KeyPair(certOut, keyOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: "rc.example.com", Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
+		t.Fatalf("leaf does not verify for rc.example.com: %v", err)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: "other.example.com", Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err == nil {
+		t.Fatal("leaf verified for a name it does not cover")
+	}
+	// IP-literal leaf gets an IP SAN.
+	ipCert := filepath.Join(dir, "ip-cert.pem")
+	ipKey := filepath.Join(dir, "ip-key.pem")
+	if _, err := issueLeaf(ca, "203.0.113.7", ipCert, ipKey); err != nil {
+		t.Fatal(err)
+	}
+	ipPair, err := tls.LoadX509KeyPair(ipCert, ipKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipLeaf, err := x509.ParseCertificate(ipPair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ipLeaf.IPAddresses) != 1 || !ipLeaf.IPAddresses[0].Equal(net.ParseIP("203.0.113.7")) {
+		t.Fatalf("ip leaf SANs=%v", ipLeaf.IPAddresses)
+	}
+	// The leaf pair must satisfy rc's TLS loader end to end.
+	cfg := DefaultConfig()
+	cfg.TLSListen = "127.0.0.1:8788"
+	cfg.TLSCert = certOut
+	cfg.TLSKey = keyOut
+	cfg.PublicURL = "https://rc.example.com:8443"
+	cfg.PublicHosts = []string{"rc.example.com"}
+	if _, err := loadTLS(cfg, nil); err != nil {
+		t.Fatalf("loadTLS with rc-ca leaf: %v", err)
+	}
+	// A corrupted CA key fails closed on load.
+	dir2 := t.TempDir()
+	k2, c2, _ := caPaths(dir2)
+	if err := os.WriteFile(k2, []byte("not a key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kb := certPEMBytes(t, certPath)
+	if err := os.WriteFile(c2, kb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadLocalCA(dir2); err == nil {
+		t.Fatal("corrupt CA key accepted")
+	}
+}
+
+func certPEMBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestCmdCA(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := Paths{DataDir: dataDir}
+	var outBuf, errBuf bytes.Buffer
+	if code := cmdCA(paths, []string{"issue", "rc.example.com"}, &outBuf, &errBuf); code != 1 {
+		t.Fatalf("issue before init code=%d want 1", code)
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdCA(paths, []string{"init"}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("init code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "ca fingerprint") {
+		t.Fatalf("init output=%q", outBuf.String())
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdCA(paths, []string{"issue", "rc.example.com"}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("issue code=%d err=%q", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, "tls-cert.pem")); err != nil {
+		t.Fatalf("leaf cert not written: %v", err)
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdCA(paths, []string{"bogus"}, &outBuf, &errBuf); code != 2 {
+		t.Fatalf("bogus subcommand code=%d want 2", code)
+	}
+	// Sanity: profile file parses as PEM-free plist text with the root type.
+	prof, err := os.ReadFile(filepath.Join(paths.DataDir, rcCAProfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(prof)
+	if block != nil {
+		t.Fatal("profile unexpectedly contains a PEM block")
+	}
+}

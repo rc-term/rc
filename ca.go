@@ -1,0 +1,362 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Local private CA for single-hostname TLS when no public ACME path
+// is in play (first home test, DuckDNS hostnames, CGNAT port sets).
+// The CA key never leaves this Mac. The phone trusts the CA only
+// after the owner installs the generated profile and enables full
+// trust in iOS Settings. Stdlib x509 only — no ACME implementation
+// here; for publicly trusted certificates run lego/certbot DNS-01
+// externally and let rc's hot reload pick the pair up.
+
+const (
+	rcCAKeyFile    = "rc-ca.key"
+	rcCACertFile   = "rc-ca.pem"
+	rcCAProfile    = "rc-ca.mobileconfig"
+	rcCAValidity   = 10 * 365 * 24 * time.Hour
+	rcLeafValidity = 398 * 24 * time.Hour
+)
+
+type localCA struct {
+	key  *ecdsa.PrivateKey
+	cert *x509.Certificate
+}
+
+func caPaths(dataDir string) (keyPath, certPath, profilePath string) {
+	return filepath.Join(dataDir, rcCAKeyFile),
+		filepath.Join(dataDir, rcCACertFile),
+		filepath.Join(dataDir, rcCAProfile)
+}
+
+func caSubjectKeyID(pub *ecdsa.PublicKey) []byte {
+	spki, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil
+	}
+	sum := sha1.Sum(spki)
+	return sum[:]
+}
+
+func randomSerial() (*big.Int, error) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	return rand.Int(rand.Reader, limit)
+}
+
+func loadLocalCA(dataDir string) (*localCA, error) {
+	keyPath, certPath, _ := caPaths(dataDir)
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(keyPEM)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return nil, errors.New("rc CA key is not an EC private key")
+	}
+	key, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse rc CA key: %w", err)
+	}
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, err
+	}
+	block, _ = pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("rc CA cert is not a certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse rc CA cert: %w", err)
+	}
+	if !cert.IsCA {
+		return nil, errors.New("rc CA cert is not a CA certificate")
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return nil, errors.New("rc CA key does not match rc CA cert")
+	}
+	return &localCA{key: key, cert: cert}, nil
+}
+
+// initLocalCA creates the CA key/cert/profile on first use. If a CA
+// already exists it is loaded and reported, never overwritten:
+// regenerating would silently invalidate the phone's trust.
+func initLocalCA(dataDir string) (ca *localCA, created bool, err error) {
+	keyPath, certPath, profilePath := caPaths(dataDir)
+	if _, err := os.Stat(keyPath); err == nil {
+		ca, err := loadLocalCA(dataDir)
+		if err != nil {
+			return nil, false, err
+		}
+		if _, serr := os.Stat(profilePath); serr != nil {
+			if werr := writeFileAtomic(profilePath, caProfile(ca.cert.Raw), 0o644); werr != nil {
+				return nil, false, werr
+			}
+		}
+		return ca, false, nil
+	}
+	if err := ensurePrivateDir(dataDir); err != nil {
+		return nil, false, err
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, false, err
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, false, err
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			Organization: []string{"rc local CA"},
+			CommonName:   "rc local CA",
+		},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(rcCAValidity),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLenZero:        true,
+		SubjectKeyId:          caSubjectKeyID(&key.PublicKey),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, false, fmt.Errorf("create rc CA cert: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, false, err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, false, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
+		return nil, false, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+		return nil, false, err
+	}
+	if err := writeFileAtomic(profilePath, caProfile(der), 0o644); err != nil {
+		return nil, false, err
+	}
+	return &localCA{key: key, cert: cert}, true, nil
+}
+
+func caFingerprint(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
+func randomUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "00000000-0000-0000-0000-000000000000"
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%X-%X-%X-%X-%X", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func caProfile(caDER []byte) []byte {
+	b64 := base64.StdEncoding.EncodeToString(caDER)
+	s := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+	<key>PayloadIdentifier</key>
+	<string>dev.rc.ca.profile</string>
+	<key>PayloadUUID</key>
+	<string>` + randomUUID() + `</string>
+	<key>PayloadDisplayName</key>
+	<string>rc local CA</string>
+	<key>PayloadDescription</key>
+	<string>Trusts the rc local CA on this Mac for its single hostname.</string>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadType</key>
+			<string>com.apple.security.root</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>PayloadIdentifier</key>
+			<string>dev.rc.ca.cert</string>
+			<key>PayloadUUID</key>
+			<string>` + randomUUID() + `</string>
+			<key>PayloadDisplayName</key>
+			<string>rc local CA</string>
+			<key>CertType</key>
+			<string>X.509</string>
+			<key>PayloadCertificateFileName</key>
+			<string>rc-ca.cer</string>
+			<key>PayloadContent</key>
+			<data>` + b64 + `</data>
+		</dict>
+	</array>
+</dict>
+</plist>
+`
+	return []byte(s)
+}
+
+// issueLeaf mints a server leaf for host (DNS name or IP literal)
+// signed by the local CA and writes cert/key files. The leaf is
+// served alone: clients trust it through the installed CA root.
+func issueLeaf(ca *localCA, host, certOut, keyOut string) (fingerprint string, err error) {
+	host, err = normalizeHostname(host)
+	if err != nil {
+		return "", fmt.Errorf("invalid hostname: %w", err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return "", err
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: host},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(rcLeafValidity),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		AuthorityKeyId:        ca.cert.SubjectKeyId,
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &leafKey.PublicKey, ca.key)
+	if err != nil {
+		return "", fmt.Errorf("create leaf certificate: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(keyOut, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(certOut, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		return "", err
+	}
+	return caFingerprint(der), nil
+}
+
+func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
+	usage := func() int {
+		fmt.Fprintf(stderr, "rc: usage: rc ca init | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
+		return 2
+	}
+	if len(args) == 0 {
+		return usage()
+	}
+	_, caCertPath, profilePath := caPaths(paths.DataDir)
+	switch args[0] {
+	case "init":
+		if len(args) != 1 {
+			return usage()
+		}
+		ca, created, err := initLocalCA(paths.DataDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		if created {
+			fmt.Fprintf(stdout, "rc CA created\n")
+		} else {
+			fmt.Fprintf(stdout, "rc CA already initialized (unchanged)\n")
+		}
+		fmt.Fprintf(stdout, "ca fingerprint (sha256): %s\n", caFingerprint(ca.cert.Raw))
+		fmt.Fprintf(stdout, "ca cert: %s\nprofile: %s\n", caCertPath, profilePath)
+		fmt.Fprintf(stdout, "On the iPhone: open the profile (AirDrop/Mail/Files), install it, then enable full trust in Settings > General > About > Certificate Trust Settings.\n")
+		return 0
+	case "profile":
+		if len(args) != 1 {
+			return usage()
+		}
+		ca, err := loadLocalCA(paths.DataDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "rc: %v (run rc ca init first)\n", err)
+			return 1
+		}
+		if err := writeFileAtomic(profilePath, caProfile(ca.cert.Raw), 0o644); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "profile: %s\n", profilePath)
+		return 0
+	case "issue":
+		if len(args) < 2 {
+			return usage()
+		}
+		host := args[1]
+		certOut := filepath.Join(paths.DataDir, "tls-cert.pem")
+		keyOut := filepath.Join(paths.DataDir, "tls-key.pem")
+		for i := 2; i < len(args); i++ {
+			switch {
+			case args[i] == "--cert" && i+1 < len(args):
+				certOut = args[i+1]
+				i++
+			case args[i] == "--key" && i+1 < len(args):
+				keyOut = args[i+1]
+				i++
+			case strings.HasPrefix(args[i], "--cert="):
+				certOut = strings.TrimPrefix(args[i], "--cert=")
+			case strings.HasPrefix(args[i], "--key="):
+				keyOut = strings.TrimPrefix(args[i], "--key=")
+			default:
+				return usage()
+			}
+		}
+		ca, err := loadLocalCA(paths.DataDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "rc: %v (run rc ca init first)\n", err)
+			return 1
+		}
+		fp, err := issueLeaf(ca, host, certOut, keyOut)
+		if err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "leaf issued for %s\ncert: %s\nkey: %s\nfingerprint (sha256): %s\n", host, certOut, keyOut, fp)
+		fmt.Fprintf(stdout, "Set tls_cert/tls_key in config.json to those paths, then rc restart. Ensure the phone has the rc CA profile installed with full trust enabled.\n")
+		return 0
+	default:
+		return usage()
+	}
+}
