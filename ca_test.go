@@ -146,7 +146,7 @@ func TestLocalCANameConstraints(t *testing.T) {
 		certOut := filepath.Join(dir, "leaf.pem")
 		keyOut := filepath.Join(dir, "leaf-key.pem")
 		if _, err := issueLeaf(ca, host, certOut, keyOut); err != nil {
-			t.Fatal(err)
+			return err // issuance refusal counts as rejection
 		}
 		pair, err := tls.LoadX509KeyPair(certOut, keyOut)
 		if err != nil {
@@ -191,7 +191,7 @@ func TestLocalCAIPConstraints(t *testing.T) {
 		certOut := filepath.Join(dir, "leaf.pem")
 		keyOut := filepath.Join(dir, "leaf-key.pem")
 		if _, err := issueLeaf(ca, host, certOut, keyOut); err != nil {
-			t.Fatal(err)
+			return err // issuance refusal counts as rejection
 		}
 		pair, err := tls.LoadX509KeyPair(certOut, keyOut)
 		if err != nil {
@@ -263,5 +263,65 @@ func TestCmdCA(t *testing.T) {
 	block, _ := pem.Decode(prof)
 	if block != nil {
 		t.Fatal("profile unexpectedly contains a PEM block")
+	}
+}
+
+func TestLocalCAKeyAndInitGuards(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ca, created, err := initLocalCA(dir, "rc.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("first init reported created=false")
+	}
+	keyPath, certPath, _ := caPaths(dir)
+	// Loose CA key permissions must be rejected on load.
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadLocalCA(dir); err == nil {
+		t.Fatal("CA key with 0644 permissions loaded")
+	}
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadLocalCA(dir); err != nil {
+		t.Fatalf("CA key with 0600 rejected: %v", err)
+	}
+	// Re-init with the same constraint is fine; a different one
+	// must fail loudly instead of being silently ignored.
+	if _, created, err := initLocalCA(dir, "rc.example.com"); err != nil || created {
+		t.Fatalf("re-init same constraint: created=%v err=%v", created, err)
+	}
+	if _, _, err := initLocalCA(dir, "other.example.com"); err == nil {
+		t.Fatal("re-init with mismatched constraint accepted")
+	}
+	// A cert without its key must never be overwritten.
+	dir2 := t.TempDir()
+	if err := os.Chmod(dir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, certPath2, _ := caPaths(dir2)
+	if err := os.WriteFile(certPath2, certPEMBytes(t, certPath), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := initLocalCA(dir2, ""); err == nil {
+		t.Fatal("init with orphan cert accepted")
+	}
+	// issueLeaf self-verifies: a leaf outside the CA constraints
+	// is refused before anything is written to disk.
+	certOut := filepath.Join(dir, "bad-leaf.pem")
+	keyOut := filepath.Join(dir, "bad-leaf-key.pem")
+	if _, err := issueLeaf(ca, "203.0.113.7", certOut, keyOut); err == nil {
+		t.Fatal("IP leaf issued under DNS-constrained CA")
+	}
+	for _, p := range []string{certOut, keyOut} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("refused leaf wrote %s (stat err=%v)", p, err)
+		}
 	}
 }

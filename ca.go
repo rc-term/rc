@@ -31,11 +31,13 @@ import (
 // externally and let rc's hot reload pick the pair up.
 
 const (
-	rcCAKeyFile    = "rc-ca.key"
-	rcCACertFile   = "rc-ca.pem"
-	rcCAProfile    = "rc-ca.mobileconfig"
-	rcCAValidity   = 10 * 365 * 24 * time.Hour
-	rcLeafValidity = 398 * 24 * time.Hour
+	rcCAKeyFile  = "rc-ca.key"
+	rcCACertFile = "rc-ca.pem"
+	rcCAProfile  = "rc-ca.mobileconfig"
+	rcCAValidity = 10 * 365 * 24 * time.Hour
+	// 397d from issuance (NotBefore is backdated 1h) stays inside
+	// the 398-day baseline Apple documents for issued certificates.
+	rcLeafValidity = 397 * 24 * time.Hour
 )
 
 type localCA struct {
@@ -65,6 +67,9 @@ func randomSerial() (*big.Int, error) {
 
 func loadLocalCA(dataDir string) (*localCA, error) {
 	keyPath, certPath, _ := caPaths(dataDir)
+	if err := validateTLSPrivateKey(keyPath); err != nil {
+		return nil, fmt.Errorf("rc CA key: %w", err)
+	}
 	keyPEM, err := os.ReadFile(keyPath)
 	if err != nil {
 		return nil, err
@@ -99,12 +104,64 @@ func loadLocalCA(dataDir string) (*localCA, error) {
 	return &localCA{key: key, cert: cert}, nil
 }
 
+// caConstraintsMatch reports whether cert carries exactly the
+// name constraints initLocalCA would create for host: one DNS
+// name (plus Go subdomain semantics) with all IP ranges excluded,
+// or one IP prefix with DNS pinned to .invalid.
+func caConstraintsMatch(cert *x509.Certificate, host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		var prefix *net.IPNet
+		if ip4 := ip.To4(); ip4 != nil {
+			prefix = &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)}
+		} else {
+			prefix = &net.IPNet{IP: ip.To16(), Mask: net.CIDRMask(128, 128)}
+		}
+		if len(cert.PermittedIPRanges) != 1 {
+			return false
+		}
+		got := cert.PermittedIPRanges[0]
+		if !got.IP.Equal(prefix.IP) || got.Mask.String() != prefix.Mask.String() {
+			return false
+		}
+		for _, d := range cert.PermittedDNSDomains {
+			if d == ".invalid" {
+				return true
+			}
+		}
+		return false
+	}
+	hasDNS := false
+	for _, d := range cert.PermittedDNSDomains {
+		if d == host {
+			hasDNS = true
+		}
+	}
+	if !hasDNS {
+		return false
+	}
+	hasV4, hasV6 := false, false
+	for _, n := range cert.ExcludedIPRanges {
+		ones, bits := n.Mask.Size()
+		if ones != 0 {
+			continue
+		}
+		if bits == 32 {
+			hasV4 = true
+		} else if bits == 128 {
+			hasV6 = true
+		}
+	}
+	return hasV4 && hasV6
+}
+
 // initLocalCA creates the CA key/cert/profile on first use. If a CA
 // already exists it is loaded and reported, never overwritten:
 // regenerating would silently invalidate the phone's trust. When
-// constrainHost is non-empty the new CA carries critical DNS name
-// constraints for that single hostname, so a leaked CA key cannot
-// mint trusted certificates for any other name on the phone.
+// constrainHost is non-empty the new CA carries critical name
+// constraints for that single host, so a leaked CA key cannot
+// mint trusted certificates for any other name on the phone. A
+// constrainHost that does not match an existing CA is an error,
+// never silently ignored.
 func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err error) {
 	keyPath, certPath, profilePath := caPaths(dataDir)
 	if _, err := os.Stat(keyPath); err == nil {
@@ -112,12 +169,24 @@ func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err 
 		if err != nil {
 			return nil, false, err
 		}
+		if constrainHost != "" {
+			host, herr := normalizeHostname(constrainHost)
+			if herr != nil {
+				return nil, false, fmt.Errorf("invalid constraint hostname: %w", herr)
+			}
+			if !caConstraintsMatch(ca.cert, host) {
+				return nil, false, fmt.Errorf("existing rc CA is not constrained for %s; refusing to silently ignore the constraint (remove %s and %s to recreate the CA)", host, certPath, keyPath)
+			}
+		}
 		if _, serr := os.Stat(profilePath); serr != nil {
 			if werr := writeFileAtomic(profilePath, caProfile(ca.cert.Raw), 0o644); werr != nil {
 				return nil, false, werr
 			}
 		}
 		return ca, false, nil
+	}
+	if _, err := os.Stat(certPath); err == nil {
+		return nil, false, fmt.Errorf("rc CA cert exists at %s without its key at %s; refusing to overwrite (restore the key, or remove both files to recreate the CA)", certPath, keyPath)
 	}
 	if err := ensurePrivateDir(dataDir); err != nil {
 		return nil, false, err
@@ -295,6 +364,17 @@ func issueLeaf(ca *localCA, host, certOut, keyOut string) (fingerprint string, e
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &leafKey.PublicKey, ca.key)
 	if err != nil {
 		return "", fmt.Errorf("create leaf certificate: %w", err)
+	}
+	// Self-verify before writing anything: a leaf that violates
+	// the CA's own name constraints must never reach disk.
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return "", fmt.Errorf("parse generated leaf: %w", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	if _, verr := leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); verr != nil {
+		return "", fmt.Errorf("generated leaf does not verify against rc CA for %s: %w", host, verr)
 	}
 	keyDER, err := x509.MarshalECPrivateKey(leafKey)
 	if err != nil {
