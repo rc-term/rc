@@ -47,7 +47,11 @@ func newDDNSProvider(d DDNSConfig) (ddnsProvider, error) {
 	case "cloudflare":
 		return &cloudflareProvider{base: "https://api.cloudflare.com/client/v4", token: d.Token, zoneID: d.ZoneID, client: client}, nil
 	case "desec":
-		return &desecProvider{base: "https://desec.io/api/v1", token: d.Token, zone: d.Zone, client: client}, nil
+		zone := d.Zone
+		if n, err := normalizeHostname(zone); err == nil {
+			zone = n // hostname is normalized by cmdDDNS; match its case
+		}
+		return &desecProvider{base: "https://desec.io/api/v1", token: d.Token, zone: zone, client: client}, nil
 	case "duckdns":
 		return &duckdnsProvider{base: "https://www.duckdns.org", token: d.Token, client: client}, nil
 	case "webhook":
@@ -213,6 +217,27 @@ func (p *desecProvider) update(ctx context.Context, hostname, ipv4, ipv6 string)
 			return fmt.Errorf("desec update %s: %w", rtype, scrubURLError(err))
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			// The single-RRset endpoint may refuse to create a new
+			// RRset; fall back to the bulk endpoint for this type.
+			bulkURL := fmt.Sprintf("%s/domains/%s/rrsets/", p.base, url.PathEscape(domain))
+			bulkPayload, _ := json.Marshal([]map[string]any{{"subname": subname, "type": rtype, "ttl": 3600, "records": []string{ip}}})
+			breq, err := http.NewRequestWithContext(ctx, http.MethodPut, bulkURL, bytes.NewReader(bulkPayload))
+			if err != nil {
+				return fmt.Errorf("desec update %s: %w", rtype, scrubURLError(err))
+			}
+			breq.Header.Set("Authorization", "Token "+p.token)
+			breq.Header.Set("Content-Type", "application/json")
+			bresp, err := p.client.Do(breq)
+			if err != nil {
+				return fmt.Errorf("desec update %s: %w", rtype, scrubURLError(err))
+			}
+			defer bresp.Body.Close()
+			if bresp.StatusCode < 200 || bresp.StatusCode > 299 {
+				return ddnsHTTPError("desec update "+rtype, bresp)
+			}
+			return nil
+		}
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			return ddnsHTTPError("desec update "+rtype, resp)
 		}

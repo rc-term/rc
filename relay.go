@@ -468,6 +468,10 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 		logf = func(string, ...any) {}
 	}
 	backoff := time.Second
+	// Connector-wide stream budget: slots are held until each splice
+	// ends, across reconnects, so a relay churning control sessions
+	// cannot exceed relayMaxStreams concurrent streams.
+	streamSem := make(chan struct{}, relayMaxStreams)
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -512,7 +516,6 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 			authed = true
 			_ = conn.SetDeadline(time.Time{})
 			logf("relay connect: authenticated to %s, forwarding to %s", opts.relayAddr, opts.target)
-			streamSem := make(chan struct{}, relayMaxStreams)
 			for {
 				line, err := readRelayLine(r)
 				if err != nil {

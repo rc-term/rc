@@ -69,7 +69,7 @@ func TestParseIfconfigOutput(t *testing.T) {
 		"\tinet6 2606:4700:4700::3333 prefixlen 64 autoconf secured\n"
 	addrs := parseIfconfigOutput(out)
 	if len(addrs) != 5 {
-		t.Fatalf("parsed=%d want 4: %+v", len(addrs), addrs)
+		t.Fatalf("parsed=%d want 5: %+v", len(addrs), addrs)
 	}
 	byIP := map[string]ifaceAddr{}
 	for _, a := range addrs {

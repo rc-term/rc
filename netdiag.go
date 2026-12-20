@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,13 @@ func inPrefix(ip net.IP, cidr string) bool {
 func enumerateAddrs(ctx context.Context) []ifaceAddr {
 	if addrs, ok := darwinIfconfigAddrs(ctx); ok {
 		return addrs
+	}
+	if runtime.GOOS == "darwin" {
+		// ifconfig is the address-classification source on macOS;
+		// without it we cannot tell stable addresses from temporary
+		// ones, so fail closed rather than risk publishing a
+		// temporary privacy address via the Unknown fallback.
+		return nil
 	}
 	ifaces, err := net.Interfaces()
 	if err != nil {

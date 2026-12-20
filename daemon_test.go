@@ -972,10 +972,13 @@ func TestDaemonDirectListenExposeGate(t *testing.T) {
 	if st, err := getSessions(); err != nil || st != 401 {
 		t.Fatalf("enabled expose: status=%d err=%v, want 401", st, err)
 	}
-	// [::] bind must be IPv6-only (V6ONLY): IPv4 dial to the same port fails.
-	v4client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-	if _, err := v4client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/sessions", directPort)); err == nil {
-		t.Fatal("IPv4 dial to [::] direct listener succeeded; want IPv6-only bind")
+	// [::] bind must be IPv6-only (V6ONLY): a raw IPv4 TCP dial to the
+	// same port must be refused at connect time. (An HTTP GET would be
+	// a false positive here: even a dual-stack bind drops the plaintext
+	// bytes at the TLS listener and returns an error.)
+	if c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", directPort), 2*time.Second); err == nil {
+		c.Close()
+		t.Fatal("IPv4 tcp4 dial to [::] direct listener succeeded; want IPv6-only bind")
 	}
 	// Keep-alive connections must also die the moment exposure turns
 	// off (tracked connections), not survive until idle timeout.

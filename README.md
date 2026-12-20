@@ -628,7 +628,7 @@ host is in `public_hosts`, and `require_pop: true`, and it is mutually
 exclusive with `tls_listen`/`reverse_proxy`. Crucially, the listener is
 **gated off at every daemon start**: it accepts no connections until you run
 `rc expose on`, and `rc expose off` immediately refuses new connections
-(existing streams end naturally or via `rc revoke`/`rc off`). Nothing is
+(live keep-alive connections and SSE streams are closed immediately). Nothing is
 exposed automatically after a reboot.
 
 Example `~/.rc/config.json` additions (IPv6-direct):

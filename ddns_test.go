@@ -141,6 +141,36 @@ func TestDesecProviderUpdate(t *testing.T) {
 	}
 }
 
+func TestDesecBulkFallbackOn404(t *testing.T) {
+	var bulkHits int
+	var bulkBody []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/domains/example.com/rrsets/" {
+			bulkHits++
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &bulkBody)
+			w.WriteHeader(200)
+			return
+		}
+		w.WriteHeader(404) // single-RRset PUT refuses to create
+	}))
+	defer srv.Close()
+	p := &desecProvider{base: srv.URL, token: "dtok", client: srv.Client()}
+	if err := p.update(context.Background(), "rc.example.com", "", "2001:db8::7"); err != nil {
+		t.Fatal(err)
+	}
+	if bulkHits != 1 {
+		t.Fatalf("bulk endpoint hits=%d want 1", bulkHits)
+	}
+	if len(bulkBody) != 1 || bulkBody[0]["subname"] != "rc" || bulkBody[0]["type"] != "AAAA" || bulkBody[0]["ttl"] != float64(3600) {
+		t.Fatalf("bulk payload=%v", bulkBody)
+	}
+	recs, _ := bulkBody[0]["records"].([]any)
+	if len(recs) != 1 || recs[0] != "2001:db8::7" {
+		t.Fatalf("bulk records=%v", bulkBody[0]["records"])
+	}
+}
+
 func TestDuckDNSProviderPreservesA(t *testing.T) {
 	var gotQuery url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
