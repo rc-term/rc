@@ -421,7 +421,14 @@ LAN trust), WebRTC/ICE hole punching for a browser client (needs a
 non-stdlib WebRTC stack + signaling; no traversal guarantee), WireGuard as
 browser transport (requires a VPN app on iOS). An IPv4-only client network
 cannot reach an IPv6-only server without a relay/translator — documented
-impossibility, not a roadmap item. Home-network acceptance (prefix
+impossibility, not a roadmap item. Review status: independent Ember review
+(CONDITIONAL PASS) and Neon review (BLOCKED) on the first implementation;
+all confirmed findings reconciled with regression tests (bounded relay
+lines and caps, DDNS token scrubbing and redirect refusal, IPv6-only bind,
+splice half-close with shared-activity idle, real deSEC wire format with
+explicit zone, tracked-connection termination on `rc expose off` including
+the accept/register race, multi-device `--replace` revocation), followed by
+delta closure reviews. Home-network acceptance (prefix
 stability, CPE IPv6 firewall state, inbound reachability from cellular
 and external Wi-Fi) is pending the maintainer's on-site tests; see STATE.md.
 
@@ -432,6 +439,14 @@ platform-authenticator user-verification (Face ID / Touch ID) ceremony to
 unlock the UI on first load, on foreground return after inactivity, and
 before paste/keys mutations when locked. Design sketch, deliberately a
 separate reviewable change from networking:
+
+- Distinction from PoP: proof of possession proves the *device key* is
+  present (per-request, already enforced); WebAuthn user verification adds
+  proof a *human* unlocked the device (Face ID/Touch ID) within a bounded
+  server-side window. Neither substitutes for the other; WebAuthn here is
+  an unlock gate only, never a second login or enrollment path, and it
+  must fail closed on WebAuthn-enrolled devices (no silent PoP-only
+  downgrade after a failed ceremony).
 
 - Enrollment (Mac-authorized, with or without PoP key): pair page calls
   `navigator.credentials.create` with `userVerification: "required"`,

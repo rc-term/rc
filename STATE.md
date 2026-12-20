@@ -15,8 +15,19 @@
   PCP/NAT-PMP/UPnP auto-mapping and WebRTC hole punching for this shape;
   their one substantive disagreement (IPv6-direct first vs MAP-E IPv4
   inbound first on MAP-E fiber) is covered by supporting both direct
-  sub-cases. WebAuthn unlock is designed in PLAN.md (Phase C2), not
-  implemented. Home-network acceptance pending (see final report checklist).
+  sub-cases. Review reconciliation: Ember networking review CONDITIONAL
+  PASS and Neon networking review BLOCKED on the first implementation; all
+  confirmed findings fixed with regression tests (token scrubbing, bounded
+  relay reads/caps, IPv6-only bind, splice half-close + shared-activity
+  idle so unidirectional SSE survives, real deSEC wire format, strict
+  hostname/zone validation, immediate keep-alive/SSE termination on
+  `rc expose off` including the accept/register race, multi-device
+  `--replace`). A fresh Ember delta review then returned CONDITIONAL PASS
+  with two HIGHs (expose-off race, relay half-close through the buffered
+  wrapper), both fixed with discriminating tests; Neon delta closure
+  review follows the same pattern as the P0 branch. WebAuthn unlock is
+  designed in PLAN.md (Phase C2), not implemented. Home-network acceptance
+  pending (see final report checklist).
 - **P0 relay-confidentiality implementation on local branch
   `impl/relay-confidentiality` (V1 `main` baseline preserved; nothing
   merged, pushed, tagged or published):** device-bound proof of possession
