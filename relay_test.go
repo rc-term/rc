@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -252,27 +253,43 @@ func TestSpliceHalfClose(t *testing.T) {
 }
 
 func TestSpliceUnidirectionalSurvives(t *testing.T) {
-	// Server-to-client only flow (like SSE): the request direction stays
-	// idle far beyond idleTimeout while data flows the other way. The
-	// shared-activity splice must not kill the stream.
+	// SSE-like flow: client sends one request, then stays silent while
+	// the backend streams responses for longer than idleTimeout. The
+	// backend also READS between writes: under a per-direction idle
+	// deadline the splice would half-close its read side mid-stream
+	// (EOF here); with shared activity it must see EOF only after the
+	// client fully closes.
+	var sawEarlyEOF atomic.Bool
+	backendDone := make(chan struct{})
 	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer backendLn.Close()
 	go func() {
+		defer close(backendDone)
 		c, err := backendLn.Accept()
 		if err != nil {
 			return
 		}
 		defer c.Close()
+		req := make([]byte, 5)
+		if _, err := io.ReadFull(c, req); err != nil {
+			return
+		}
 		for i := 0; i < 8; i++ {
 			time.Sleep(80 * time.Millisecond)
 			if _, err := c.Write([]byte("chunk")); err != nil {
 				return
 			}
+			_ = c.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+			var b [1]byte
+			if _, err := c.Read(b[:]); err == io.EOF {
+				sawEarlyEOF.Store(true)
+			}
 		}
-		time.Sleep(200 * time.Millisecond)
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, _ = io.Copy(io.Discard, c) // until client close propagates
 	}()
 	backendConn, err := net.Dial("tcp", backendLn.Addr().String())
 	if err != nil {
@@ -295,6 +312,9 @@ func TestSpliceUnidirectionalSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	if _, err := client.Write([]byte("HELLO")); err != nil {
+		t.Fatal(err)
+	}
 	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	got, err := io.ReadAll(client)
 	if err != nil {
@@ -302,6 +322,14 @@ func TestSpliceUnidirectionalSurvives(t *testing.T) {
 	}
 	if string(got) != strings.Repeat("chunk", 8) {
 		t.Fatalf("unidirectional stream truncated: got %d bytes want %d", len(got), 5*8)
+	}
+	select {
+	case <-backendDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend goroutine did not finish")
+	}
+	if sawEarlyEOF.Load() {
+		t.Fatal("backend saw EOF mid-stream: idle request direction was half-closed despite active response flow")
 	}
 }
 
@@ -337,6 +365,81 @@ func TestRelayRejectsBadStreamMAC(t *testing.T) {
 	buf := make([]byte, 16)
 	if _, err := conn.Read(buf); err == nil {
 		t.Fatal("stream with bad MAC was accepted (read succeeded)")
+	}
+}
+
+func TestSpliceReapsIdle(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	backendConn, err := net.Dial("tcp", backendLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frontLn.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := frontLn.Accept()
+		if err != nil {
+			return
+		}
+		spliceRelays(c, backendConn, 200*time.Millisecond)
+	}()
+	client, err := net.Dial("tcp", frontLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	// No traffic in either direction: the splice must reap itself.
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fully idle splice was not reaped")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("client connection still open after idle reap")
+	}
+}
+
+func TestBufferedConnCloseWrite(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	serverSide := <-accepted
+	defer serverSide.Close()
+	bc := &bufferedConn{Conn: serverSide, r: bufio.NewReader(serverSide)}
+	cw, ok := any(bc).(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("bufferedConn does not expose CloseWrite; splice half-close would silently no-op")
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("client read err=%v want EOF after CloseWrite through wrapper", err)
 	}
 }
 

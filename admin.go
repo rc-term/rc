@@ -362,6 +362,10 @@ func (d *Daemon) adminHandler() http.Handler {
 					d.logger.Printf("device replaced for pairing: %s", oldest.ID)
 				}
 				replaced = strings.Join(ids, ",")
+				if d.store.ActiveDeviceCount() >= d.cfg.MaxDevices {
+					writeAdminError(w, &adminError{http.StatusConflict, "device limit reached; revoke devices explicitly (rc revoke)"})
+					return
+				}
 			}
 			base := strings.TrimRight(d.cfg.PublicURL, "/")
 			// The Mac public identity key rides in the URL fragment next to

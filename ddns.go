@@ -87,7 +87,10 @@ func (p *cloudflareProvider) update(ctx context.Context, hostname, ipv4, ipv6 st
 
 func (p *cloudflareProvider) upsert(ctx context.Context, hostname, rtype, content string) error {
 	listURL := fmt.Sprintf("%s/zones/%s/dns_records?type=%s&name=%s", p.base, url.PathEscape(p.zoneID), rtype, url.QueryEscape(hostname))
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
+	if err != nil {
+		return fmt.Errorf("cloudflare list records: %w", scrubURLError(err))
+	}
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -132,7 +135,10 @@ func (p *cloudflareProvider) upsert(ctx context.Context, hostname, rtype, conten
 }
 
 func (p *cloudflareProvider) write(ctx context.Context, method, u string, payload []byte) error {
-	req, _ := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("cloudflare update: %w", scrubURLError(err))
+	}
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
@@ -196,7 +202,10 @@ func (p *desecProvider) update(ctx context.Context, hostname, ipv4, ipv6 string)
 		}
 		u := fmt.Sprintf("%s/domains/%s/rrsets/%s/%s/", p.base, url.PathEscape(domain), url.PathEscape(pathSubname), rtype)
 		payload, _ := json.Marshal(map[string]any{"subname": subname, "type": rtype, "ttl": 3600, "records": []string{ip}})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(payload))
+		if err != nil {
+			return fmt.Errorf("desec update %s: %w", rtype, scrubURLError(err))
+		}
 		req.Header.Set("Authorization", "Token "+p.token)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := p.client.Do(req)
@@ -255,7 +264,7 @@ func (p *duckdnsProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 			if ips, err := net.DefaultResolver.LookupIPAddr(ctx, hostname); err == nil {
 				for _, ipa := range ips {
 					ip := ipa.IP
-					if ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+					if ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() {
 						preserve = ip.String()
 						break
 					}
@@ -268,7 +277,10 @@ func (p *duckdnsProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 		q.Set("ip", preserve)
 	}
 	u := p.base + "/update?" + q.Encode()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return fmt.Errorf("duckdns update: %w", scrubURLError(err))
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("duckdns update: %w", scrubURLError(err))
@@ -306,7 +318,10 @@ func (p *webhookProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 		body["ipv6"] = ipv6
 	}
 	payload, _ := json.Marshal(body)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("webhook update: %w", scrubURLError(err))
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.token != "" {
 		req.Header.Set("Authorization", "Bearer "+p.token)

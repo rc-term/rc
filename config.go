@@ -140,8 +140,12 @@ func validateDDNSConfig(d *DDNSConfig, hosts map[string]struct{}, pubHost string
 			return errors.New("ddns " + d.Provider + " requires token")
 		}
 		if d.Provider == "desec" && d.Zone != "" {
-			if _, err := normalizeHostname(d.Zone); err != nil {
+			zoneNorm, err := normalizeHostname(d.Zone)
+			if err != nil {
 				return fmt.Errorf("invalid ddns.zone: %w", err)
+			}
+			if norm != zoneNorm && !strings.HasSuffix(norm, "."+zoneNorm) {
+				return errors.New("ddns.hostname is not within ddns.zone")
 			}
 		}
 	case "webhook":

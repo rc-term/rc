@@ -93,6 +93,23 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
+// CloseWrite/CloseRead delegate to the underlying connection: embedding
+// the net.Conn interface alone would hide them, silently breaking
+// splice half-close propagation through this wrapper.
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *bufferedConn) CloseRead() error {
+	if cr, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return cr.CloseRead()
+	}
+	return nil
+}
+
 func validRelayStreamID(id string) bool {
 	if len(id) != 32 {
 		return false
@@ -280,11 +297,20 @@ func (s *relayServer) handlePublic(conn net.Conn) {
 	s.mu.Unlock()
 
 	if err := writeRelayLine(writer, wmu, "OPEN "+id); err != nil {
+		// The entry may already have been promoted by a stream conn
+		// that raced ahead; only fail the phone side if it is still
+		// pending (same ownership check as the expiry timer).
 		s.mu.Lock()
-		delete(s.pending, id)
+		stillPending := false
+		if cur, ok := s.pending[id]; ok && cur == p {
+			delete(s.pending, id)
+			stillPending = true
+		}
 		s.mu.Unlock()
 		p.timer.Stop()
-		_ = conn.Close()
+		if stillPending {
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -534,7 +560,7 @@ func (o relayConnectOptions) handleOpen(ctx context.Context, id string) {
 	if !validRelayStreamID(id) {
 		return
 	}
-	var dialer net.Dialer
+	dialer := net.Dialer{Timeout: relayDialTimeout}
 	targetConn, err := dialer.DialContext(ctx, "tcp", o.target)
 	if err != nil {
 		if o.logf != nil {

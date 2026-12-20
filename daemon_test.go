@@ -855,6 +855,49 @@ func TestDaemonPairReplaceExcessDevices(t *testing.T) {
 	_ = enroll(pairR.URL) // must succeed now that both slots were freed
 }
 
+func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &gatedListener{ln: ln}
+	defer g.Close()
+	accepted := make(chan net.Conn, 64)
+	go func() {
+		for {
+			c, err := g.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		g.SetEnabled(true)
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Race the disable against Accept registering the connection:
+		// whichever side wins, the connection must end up closed.
+		g.SetEnabled(false)
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rerr := client.Read(make([]byte, 1))
+		if rerr == nil {
+			t.Fatalf("iteration %d: connection survived expose off", i)
+		}
+		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("iteration %d: connection still open after expose off (read timed out)", i)
+		}
+		client.Close()
+		select {
+		case c := <-accepted:
+			c.Close()
+		default:
+		}
+	}
+}
+
 func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, http.Header, []byte) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)

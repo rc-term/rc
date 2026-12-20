@@ -183,9 +183,8 @@ func (c *trackedConn) Close() error {
 	return err
 }
 
-func (g *gatedListener) register(c net.Conn) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+// registerLocked adds c to the tracked set; caller must hold g.mu.
+func (g *gatedListener) registerLocked(c net.Conn) {
 	if g.conns == nil {
 		g.conns = map[net.Conn]struct{}{}
 	}
@@ -204,11 +203,18 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Check-and-register atomically with respect to
+		// SetEnabled(false)'s store-and-snapshot (same mutex): a
+		// connection must never slip between the enabled check and
+		// the kill snapshot.
+		g.mu.Lock()
 		if g.enabled.Load() {
 			tc := &trackedConn{Conn: c, g: g}
-			g.register(tc)
+			g.registerLocked(tc)
+			g.mu.Unlock()
 			return tc, nil
 		}
+		g.mu.Unlock()
 		_ = c.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -217,20 +223,21 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 func (g *gatedListener) Close() error   { return g.ln.Close() }
 func (g *gatedListener) Addr() net.Addr { return g.ln.Addr() }
 func (g *gatedListener) SetEnabled(on bool) {
+	g.mu.Lock()
 	g.enabled.Store(on)
+	var live []net.Conn
 	if !on {
-		// Exposure off is immediate: close every tracked connection
-		// (keep-alive requests, SSE streams) instead of letting them
-		// run until idle timeout.
-		g.mu.Lock()
-		live := make([]net.Conn, 0, len(g.conns))
+		// Exposure off is immediate: snapshot every tracked connection
+		// (keep-alive requests, SSE streams) under the same lock
+		// Accept uses, then close them outside it.
+		live = make([]net.Conn, 0, len(g.conns))
 		for c := range g.conns {
 			live = append(live, c)
 		}
-		g.mu.Unlock()
-		for _, c := range live {
-			_ = c.Close()
-		}
+	}
+	g.mu.Unlock()
+	for _, c := range live {
+		_ = c.Close()
 	}
 }
 func (g *gatedListener) Enabled() bool { return g.enabled.Load() }
