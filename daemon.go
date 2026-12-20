@@ -45,14 +45,19 @@ type Daemon struct {
 	httpLn     net.Listener
 	tlsLn      net.Listener
 	exposeGate *gatedListener // non-nil only in direct_listen mode; disabled at start
-	httpAddr   string
-	tlsAddr    string
-	stopOnce   sync.Once
-	stopErr    error
-	fatalCh    chan error
-	started    bool
-	ownsSocket bool
-	lock       *daemonLock
+	// Exposure TTL state (guarded by mu): a generation counter makes
+	// manual on/off supersede any pending expiry timer.
+	exposeTimer *time.Timer
+	exposeUntil time.Time
+	exposeGen   uint64
+	httpAddr    string
+	tlsAddr     string
+	stopOnce    sync.Once
+	stopErr     error
+	fatalCh     chan error
+	started     bool
+	ownsSocket  bool
+	lock        *daemonLock
 }
 
 func NewDaemon(paths Paths, cfg Config) (*Daemon, error) {
@@ -241,6 +246,59 @@ func (g *gatedListener) SetEnabled(on bool) {
 	}
 }
 func (g *gatedListener) Enabled() bool { return g.enabled.Load() }
+
+const maxExposeTTL = 720 * time.Hour
+
+// setExposure toggles the direct-listener gate with an optional
+// server-enforced TTL. The expiry timer is generation-guarded: any
+// later manual toggle or new TTL supersedes it, so a stale timer can
+// never disable a newer exposure window. Expiry closes live
+// connections immediately (trackedConn termination in SetEnabled).
+func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
+	if d.exposeGate == nil {
+		return errors.New("direct_listen is not configured")
+	}
+	if enabled && ttl > maxExposeTTL {
+		return fmt.Errorf("expose ttl %s exceeds maximum %s", ttl, maxExposeTTL)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.exposeGen++
+	gen := d.exposeGen
+	if d.exposeTimer != nil {
+		d.exposeTimer.Stop()
+		d.exposeTimer = nil
+	}
+	d.exposeUntil = time.Time{}
+	if enabled && ttl > 0 {
+		d.exposeUntil = time.Now().Add(ttl)
+		d.exposeTimer = time.AfterFunc(ttl, func() {
+			d.mu.Lock()
+			if d.exposeGen != gen {
+				d.mu.Unlock()
+				return
+			}
+			d.exposeTimer = nil
+			d.exposeUntil = time.Time{}
+			d.mu.Unlock()
+			d.exposeGate.SetEnabled(false)
+			d.logger.Printf("direct exposure auto-disabled (ttl expired)")
+		})
+	}
+	d.exposeGate.SetEnabled(enabled)
+	return nil
+}
+
+// exposedUntil returns the scheduled auto-off instant, or the zero
+// time when exposure is off or has no TTL.
+func (d *Daemon) exposedUntil() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.exposeGate == nil || !d.exposeGate.Enabled() {
+		return time.Time{}
+	}
+	return d.exposeUntil
+}
 
 // verifyDirectListener accepts only the IPv6 wildcard or a global IPv6
 // bind, matching validateDirectListen (defense in depth at bind time).

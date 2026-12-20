@@ -898,6 +898,93 @@ func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
 	}
 }
 
+func TestDaemonExposeTTL(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	directPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
+	_ = startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := func() AdminStatus {
+		var st AdminStatus
+		if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	// Enable with a 1s TTL: expires server-side with no client action.
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	st := status()
+	if !st.Exposed || st.ExposedUntil == "" {
+		t.Fatalf("after ttl on: exposed=%v until=%q", st.Exposed, st.ExposedUntil)
+	}
+	time.Sleep(1600 * time.Millisecond)
+	if st := status(); st.Exposed || st.ExposedUntil != "" {
+		t.Fatalf("after ttl expiry: exposed=%v until=%q want off", st.Exposed, st.ExposedUntil)
+	}
+	// A stale timer must not kill a newer manual enable.
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": false}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1600 * time.Millisecond)
+	if st := status(); !st.Exposed {
+		t.Fatal("stale ttl timer disabled a newer manual enable")
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": false}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Out-of-range TTL is refused.
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": -5}, nil); err == nil {
+		t.Fatal("negative ttl accepted")
+	}
+}
+
+func TestCmdExposeTTLParsing(t *testing.T) {
+	paths := testDaemonPaths(t)
+	var outBuf, errBuf bytes.Buffer
+	for _, args := range [][]string{
+		{"on", "--ttl", "xyz"},
+		{"on", "--ttl"},
+		{"off", "--ttl", "8h"},
+		{"on", "--bogus"},
+		{"on", "--ttl", "0s"},
+		{"on", "--ttl", "9999h"},
+		{"bogus"},
+		{},
+	} {
+		outBuf.Reset()
+		errBuf.Reset()
+		if code := cmdExpose(paths, args, &outBuf, &errBuf); code != 2 {
+			t.Errorf("cmdExpose %v code=%d want 2 (out=%q err=%q)", args, code, outBuf.String(), errBuf.String())
+		}
+	}
+	// A valid parse reaches the admin client (no daemon here -> code 1).
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdExpose(paths, []string{"on", "--ttl", "8h"}, &outBuf, &errBuf); code != 1 {
+		t.Errorf("valid --ttl parse code=%d want 1 (connection failure)", code)
+	}
+}
+
 func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, http.Header, []byte) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)

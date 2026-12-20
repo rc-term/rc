@@ -24,6 +24,7 @@ type AdminStatus struct {
 	RequirePoP     bool      `json:"require_pop,omitempty"`
 	DirectListen   string    `json:"direct_listen,omitempty"`
 	Exposed        bool      `json:"exposed"`
+	ExposedUntil   string    `json:"exposed_until,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -71,6 +72,10 @@ func (d *Daemon) status() AdminStatus {
 	devices := len(d.store.ListDevices())
 	shares := len(d.store.ListShares())
 	exposed := d.exposeGate != nil && d.exposeGate.Enabled()
+	until := ""
+	if u := d.exposedUntil(); !u.IsZero() {
+		until = u.Format(time.RFC3339)
+	}
 	return AdminStatus{
 		Version:        Version,
 		PID:            os.Getpid(),
@@ -81,6 +86,7 @@ func (d *Daemon) status() AdminStatus {
 		RequirePoP:     d.cfg.RequirePoP,
 		DirectListen:   d.cfg.DirectListen,
 		Exposed:        exposed,
+		ExposedUntil:   until,
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
 		Devices:        devices,
@@ -398,7 +404,8 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			var req struct {
-				Enabled bool `json:"enabled"`
+				Enabled    bool  `json:"enabled"`
+				TTLSeconds int64 `json:"ttl_seconds,omitempty"`
 			}
 			if err := decodeAdminBody(r, &req); err != nil {
 				writeAdminError(w, err)
@@ -408,11 +415,28 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusConflict, "direct_listen is not configured"})
 				return
 			}
-			d.exposeGate.SetEnabled(req.Enabled)
-			d.logger.Printf("direct exposure %s", map[bool]string{true: "enabled", false: "disabled"}[req.Enabled])
-			writeJSON(w, http.StatusOK, struct {
-				Exposed bool `json:"exposed"`
-			}{Exposed: req.Enabled})
+			if req.TTLSeconds < 0 || req.TTLSeconds > int64(maxExposeTTL/time.Second) {
+				writeAdminError(w, &adminError{http.StatusBadRequest, "ttl_seconds out of range"})
+				return
+			}
+			ttl := time.Duration(req.TTLSeconds) * time.Second
+			if err := d.setExposure(req.Enabled, ttl); err != nil {
+				writeAdminError(w, &adminError{http.StatusBadRequest, err.Error()})
+				return
+			}
+			if req.Enabled && ttl > 0 {
+				d.logger.Printf("direct exposure enabled (ttl %s)", ttl)
+			} else {
+				d.logger.Printf("direct exposure %s", map[bool]string{true: "enabled", false: "disabled"}[req.Enabled])
+			}
+			resp := struct {
+				Exposed      bool   `json:"exposed"`
+				ExposedUntil string `json:"exposed_until,omitempty"`
+			}{Exposed: req.Enabled}
+			if u := d.exposedUntil(); !u.IsZero() {
+				resp.ExposedUntil = u.Format(time.RFC3339)
+			}
+			writeJSON(w, http.StatusOK, resp)
 		case "/admin/revoke":
 			if r.Method != http.MethodPost {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})

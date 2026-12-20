@@ -322,30 +322,65 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 }
 
 func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
-		fmt.Fprintf(stderr, "rc: usage: rc expose on|off\n")
+	usage := func() int {
+		fmt.Fprintf(stderr, "rc: usage: rc expose on [--ttl DURATION] | rc expose off\n")
 		return 2
 	}
+	if len(args) == 0 || (args[0] != "on" && args[0] != "off") {
+		return usage()
+	}
 	enabled := args[0] == "on"
+	var ttlSeconds int64
+	rest := args[1:]
+	for i := 0; i < len(rest); i++ {
+		var val string
+		switch {
+		case rest[i] == "--ttl":
+			if i+1 >= len(rest) {
+				return usage()
+			}
+			val = rest[i+1]
+			i++
+		case strings.HasPrefix(rest[i], "--ttl="):
+			val = strings.TrimPrefix(rest[i], "--ttl=")
+		default:
+			return usage()
+		}
+		if !enabled {
+			return usage()
+		}
+		d, err := time.ParseDuration(val)
+		if err != nil || d < time.Second || d > maxExposeTTL {
+			fmt.Fprintf(stderr, "rc: invalid --ttl %q (duration like 8h, between 1s and %s)\n", val, maxExposeTTL)
+			return 2
+		}
+		ttlSeconds = int64(d / time.Second)
+	}
 	client, err := newAdminClient(paths)
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
 	var resp struct {
-		Exposed bool `json:"exposed"`
+		Exposed      bool   `json:"exposed"`
+		ExposedUntil string `json:"exposed_until,omitempty"`
 	}
 	if err := client.do(http.MethodPost, "/admin/expose", struct {
-		Enabled bool `json:"enabled"`
-	}{Enabled: enabled}, &resp); err != nil {
+		Enabled    bool  `json:"enabled"`
+		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
+	}{Enabled: enabled, TTLSeconds: ttlSeconds}, &resp); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	state := "disabled"
 	if resp.Exposed {
-		state = "ENABLED (direct listener accepting connections)"
+		if resp.ExposedUntil != "" {
+			fmt.Fprintf(stdout, "direct exposure ENABLED until %s (auto-off)\n", resp.ExposedUntil)
+		} else {
+			fmt.Fprintf(stdout, "direct exposure ENABLED (direct listener accepting connections)\n")
+		}
+	} else {
+		fmt.Fprintf(stdout, "direct exposure disabled\n")
 	}
-	fmt.Fprintf(stdout, "direct exposure %s\n", state)
 	return 0
 }
 
