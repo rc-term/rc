@@ -31,6 +31,14 @@ type ddnsProvider interface {
 
 // scrubURLError strips *url.Error wrapping (which embeds the full request
 // URL — fatal for DuckDNS, whose API puts the token in the query string).
+// publishableIPv4 reports whether ip may be published as a public
+// A record: globally routable IPv4 only. CGNAT (100.64/10),
+// documentation and reserved ranges are excluded via isGlobalIPv4;
+// net.IP.IsPrivate alone does not cover CGNAT.
+func publishableIPv4(ip net.IP) bool {
+	return ip != nil && ip.To4() != nil && isGlobalIPv4(ip)
+}
+
 func scrubURLError(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.Err != nil {
@@ -110,7 +118,7 @@ func (p *cloudflareProvider) upsert(ctx context.Context, hostname, rtype, conten
 			Content string `json:"content"`
 		} `json:"result"`
 	}
-	derr := json.NewDecoder(resp.Body).Decode(&env)
+	derr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env)
 	resp.Body.Close()
 	if derr != nil {
 		return fmt.Errorf("cloudflare list records: decode response")
@@ -288,9 +296,8 @@ func (p *duckdnsProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 		if preserve == "" {
 			if ips, err := net.DefaultResolver.LookupIPAddr(ctx, hostname); err == nil {
 				for _, ipa := range ips {
-					ip := ipa.IP
-					if ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() {
-						preserve = ip.String()
+					if publishableIPv4(ipa.IP) {
+						preserve = ipa.IP.String()
 						break
 					}
 				}
@@ -479,7 +486,7 @@ func cmdDDNS(paths Paths, args []string, stdout, stderr io.Writer) int {
 		}
 		if cfg.DDNS.PublishIPv4 {
 			if s, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil {
-				if ip := net.ParseIP(s); ip != nil && ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() {
+				if ip := net.ParseIP(s); publishableIPv4(ip) {
 					v4 = s
 				}
 			}

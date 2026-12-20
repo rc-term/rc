@@ -297,25 +297,31 @@ func loadOrCreateConfig(path string) (Config, error) {
 		}
 	}
 	cfg := DefaultConfig()
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return Config{}, fmt.Errorf("read config: %w", err)
+			return Config{}, fmt.Errorf("stat config: %w", err)
 		}
 		if err := saveConfig(path, cfg); err != nil {
 			return Config{}, err
 		}
 		return cfg, nil
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return Config{}, err
+	if !info.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("config %s is not a regular file", path)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return Config{}, fmt.Errorf("config %s has permissions %o; require 0600 (run: chmod 600 %s)", path, info.Mode().Perm(), path)
 	}
-	if len(data) > 64<<10 {
+	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+		return Config{}, fmt.Errorf("config %s owned by a different user", path)
+	}
+	if info.Size() > 64<<10 {
 		return Config{}, errors.New("config file too large")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
 	}
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
@@ -744,7 +750,7 @@ func (r *certReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate,
 	now := time.Now()
 	ci, cerr := os.Stat(r.certFile)
 	ki, kerr := os.Stat(r.keyFile)
-	stale := cerr != nil || kerr != nil ||
+	stale := cerr != nil || kerr != nil || ki.Mode().Perm()&0o077 != 0 ||
 		!ci.ModTime().Equal(r.certMod) || !ki.ModTime().Equal(r.keyMod) ||
 		ci.Size() != r.certSize || ki.Size() != r.keySize
 	// Negative cache: while files are broken, retry the expensive

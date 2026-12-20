@@ -343,6 +343,22 @@ func pcpClampGranted(granted uint32) time.Duration {
 // granted lifetime (<=30m by our own request cap).
 func loadOrCreatePCPNonces(dataDir string) (map[int][12]byte, error) {
 	path := filepath.Join(dataDir, "pcp-nonces")
+	if info, serr := os.Lstat(path); serr == nil {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("pcp-nonces is not a regular file")
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("pcp-nonces has permissions %o; require 0600 (chmod 600 %s)", info.Mode().Perm(), path)
+		}
+		if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+			return nil, fmt.Errorf("pcp-nonces owned by a different user")
+		}
+		if info.Size() > 4096 {
+			return nil, fmt.Errorf("pcp-nonces too large (%d bytes)", info.Size())
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat pcp-nonces: %w", serr)
+	}
 	if data, err := os.ReadFile(path); err == nil {
 		out := map[int][12]byte{}
 		for _, line := range strings.Split(string(data), "\n") {
@@ -460,6 +476,14 @@ func (m *pcpManager) Start(deadline time.Time) {
 	m.cancel = cancel
 	m.gen++
 	gen := m.gen
+	// Publish the deadline before spawning loops, so a loop's
+	// first request can never be built against the previous
+	// window's deadline.
+	if deadline.IsZero() {
+		m.deadline.Store(0)
+	} else {
+		m.deadline.Store(deadline.UnixNano())
+	}
 	// One loop per family for the whole window, even if no spec
 	// exists yet: loops sleep while their family has no desired
 	// mapping and pick it up when an address appears.
@@ -471,11 +495,6 @@ func (m *pcpManager) Start(deadline time.Time) {
 		}(fam)
 	}
 	m.mu.Unlock()
-	if deadline.IsZero() {
-		m.deadline.Store(0)
-	} else {
-		m.deadline.Store(deadline.UnixNano())
-	}
 }
 
 func (m *pcpManager) Stop() {

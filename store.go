@@ -162,15 +162,21 @@ func NewStore(path string, deviceTTL time.Duration) (*Store, error) {
 }
 
 func (s *Store) load() error {
-	info, err := os.Stat(s.path)
+	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("stat state: %w", err)
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("state %s is not a regular file", s.path)
+	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("state %s has permissions %o; require 0600 (run: chmod 600 %s)", s.path, info.Mode().Perm(), s.path)
+	}
+	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+		return fmt.Errorf("state %s owned by a different user", s.path)
 	}
 	if info.Size() > maxStateSize {
 		return errors.New("state file too large")

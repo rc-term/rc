@@ -1378,3 +1378,23 @@ func TestPairReplaceClearsPriorPendingEnrollments(t *testing.T) {
 		t.Fatal("replacement device reused replaced device ID")
 	}
 }
+
+// Stop invalidates the exposure generation so a late watchdog
+// tick (or TTL timer) can never act on a stopped daemon.
+func TestDaemonStopBumpsExposureGeneration(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	d.mu.Lock()
+	before := d.exposeGen
+	d.mu.Unlock()
+	d.Stop(context.Background())
+	d.mu.Lock()
+	after := d.exposeGen
+	d.mu.Unlock()
+	if after != before+1 {
+		t.Fatalf("exposeGen after Stop=%d want %d", after, before+1)
+	}
+	// A stale-generation disable is a no-op on the stopped daemon.
+	d.disableIfGen(before)
+}

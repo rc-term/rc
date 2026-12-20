@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -461,5 +462,47 @@ func TestValidateConfigDDNS(t *testing.T) {
 	okHook := &DDNSConfig{Provider: "webhook", Hostname: "rc.example.com", WebhookURL: "http://127.0.0.1:9000/hook"}
 	if err := ValidateConfig(mk(okHook)); err != nil {
 		t.Errorf("loopback webhook rejected: %v", err)
+	}
+}
+
+func TestPublishableIPv4(t *testing.T) {
+	cases := map[string]bool{
+		"93.184.216.34":   true,
+		"100.64.1.2":      false, // CGNAT shared space
+		"100.127.9.9":     false, // CGNAT top of range
+		"203.0.113.9":     false, // documentation
+		"192.0.2.1":       false, // documentation
+		"198.51.100.1":    false, // documentation
+		"10.0.0.5":        false, // private
+		"172.16.0.5":      false, // private
+		"192.168.1.5":     false, // private
+		"127.0.0.1":       false, // loopback
+		"169.254.1.1":     false, // link-local
+		"224.0.0.1":       false, // multicast
+		"240.0.0.1":       false, // reserved
+		"0.0.0.0":         false, // unspecified
+		"2606:4700::1111": false, // IPv6 is not an A record
+	}
+	for in, want := range cases {
+		if got := publishableIPv4(net.ParseIP(in)); got != want {
+			t.Errorf("publishableIPv4(%s)=%v want %v", in, got, want)
+		}
+	}
+	if publishableIPv4(nil) {
+		t.Error("publishableIPv4(nil)=true want false")
+	}
+}
+
+// The Cloudflare list response decode is body-capped: an oversized
+// (hostile or broken) response fails instead of allocating freely.
+func TestCloudflareListCapsResponseBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 2<<20))
+	}))
+	defer srv.Close()
+	p := &cloudflareProvider{base: srv.URL, token: "test-token", zoneID: "z1", client: srv.Client()}
+	err := p.upsert(context.Background(), "rc.example.com", "AAAA", "2606:4700:4700::1111")
+	if err == nil || !strings.Contains(err.Error(), "decode response") {
+		t.Fatalf("oversized list response err=%v want decode response failure", err)
 	}
 }

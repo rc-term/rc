@@ -627,3 +627,55 @@ func TestCertReloaderFailureRateLimited(t *testing.T) {
 		t.Fatalf("steady-state call re-logged recovery (%d)", n)
 	}
 }
+
+// Loosening the key file's permissions (mtime/size unchanged) is
+// detected as staleness: the reload is attempted, fails key
+// validation, keeps serving the previous certificate, and logs.
+func TestCertReloaderDetectsLoosenedKeyPermissions(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	c := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	for _, p := range []struct{ from, to string }{{c.certPath, certPath}, {c.keyPath, keyPath}} {
+		b, err := os.ReadFile(p.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.to, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logMu sync.Mutex
+	var logText strings.Builder
+	r := &certReloader{
+		certFile: certPath,
+		keyFile:  keyPath,
+		logf: func(f string, a ...any) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			logText.WriteString(fmt.Sprintf(f, a...))
+			logText.WriteString("\n")
+		},
+	}
+	cur, err := r.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cur = cur
+	r.noteMods()
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != cur {
+		t.Fatal("previous certificate not served after loosened-key reload failure")
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if !strings.Contains(logText.String(), "reload failed") {
+		t.Fatalf("loosened key permissions not detected (log=%q)", logText.String())
+	}
+}

@@ -544,3 +544,73 @@ func TestPCPManagerRenewalStopsWhenDisabled(t *testing.T) {
 		t.Fatalf("renewals continued after disable: %d -> %d requests", settled, n)
 	}
 }
+
+// The exposure deadline must be published before mapping loops
+// start: every window's first request lifetime reflects that
+// window's deadline, never the previous window's (or none).
+func TestPCPStartDeadlinePublishedBeforeFirstRequest(t *testing.T) {
+	srv := startFakePCP(t)
+	var nonce [12]byte
+	copy(nonce[:], "managerNonce")
+	for i := 0; i < 10; i++ {
+		srv.mu.Lock()
+		beforeIdx := len(srv.requests)
+		srv.mu.Unlock()
+		before := srv.mapRequestCount()
+		m := &pcpManager{
+			nonces: map[int][12]byte{4: nonce},
+			specs: func() []pcpMappingSpec {
+				return []pcpMappingSpec{{family: 4, internalIP: net.ParseIP("127.0.0.1"), internalPort: 18888, suggestedExternalPort: 18888}}
+			},
+			gatewayFor: func(int) (*net.UDPAddr, error) { return srv.addr, nil },
+			renewWait:  func(uint32) time.Duration { return 40 * time.Millisecond },
+		}
+		m.Start(time.Now().Add(90 * time.Second))
+		waitPCP(t, "first request of window", func() bool { return srv.mapRequestCount() > before })
+		srv.mu.Lock()
+		var first uint32
+		for _, r := range srv.requests[beforeIdx:] {
+			if r.lifetime > 0 {
+				first = r.lifetime
+				break
+			}
+		}
+		srv.mu.Unlock()
+		if first < 30 || first > 95 {
+			t.Fatalf("iteration %d: first request lifetime=%d, want 30..95 (90s deadline)", i, first)
+		}
+		m.Stop()
+		m.Wait(3 * time.Second)
+	}
+}
+
+// Nonce persistence refuses loose permissions and non-regular
+// files instead of trusting their contents.
+func TestPCPNoncesRejectLoosePermissionsAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadOrCreatePCPNonces(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := dir + "/pcp-nonces"
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreatePCPNonces(dir); err == nil {
+		t.Fatal("loose-permission pcp-nonces accepted")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreatePCPNonces(dir); err != nil {
+		t.Fatalf("0600 pcp-nonces rejected: %v", err)
+	}
+	if err := os.Rename(path, path+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".bak", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreatePCPNonces(dir); err == nil {
+		t.Fatal("symlinked pcp-nonces accepted")
+	}
+}

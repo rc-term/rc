@@ -399,7 +399,16 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration) {
 		go func(gen uint64, until time.Time) {
 			t := time.NewTicker(5 * time.Second)
 			defer t.Stop()
-			for range t.C {
+			var done <-chan struct{}
+			if d.ctx != nil {
+				done = d.ctx.Done()
+			}
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+				}
 				d.mu.Lock()
 				cur := d.exposeGen
 				d.mu.Unlock()
@@ -413,8 +422,10 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration) {
 			}
 		}(gen, until)
 	}
-	d.exposeGate.SetEnabled(enabled)
+	// Publish the generation before opening the gate, so an
+	// accept-time wall disable always carries the current gen.
 	d.exposeGate.state().gen.Store(gen)
+	d.exposeGate.SetEnabled(enabled)
 	if d.pcp != nil {
 		if enabled {
 			d.pcp.Start(d.exposeUntil)
@@ -758,6 +769,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 			d.exposeTimer.Stop()
 			d.exposeTimer = nil
 		}
+		// Invalidate the exposure watchdog generation so a late
+		// tick can never resurrect teardown on a stopped daemon.
+		d.exposeGen++
 		if d.adminSrv != nil {
 			adminSrv = d.adminSrv
 		}
