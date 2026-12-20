@@ -910,6 +910,110 @@ func TestExposureDoesNotSurviveRestart(t *testing.T) {
 	}
 }
 
+// The write gate must deny in read-only windows AND whenever exposure
+// is off (a write queued across the end of a read-only window must not
+// slip through on the cleared flag), and in-flight writes drain before
+// an exposure transition returns.
+func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	sid := e.startSession(t, "gatecat", 80, 12, "/bin/sh", "-c", "exec cat")
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	tlsPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.RequirePoP = true
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	d := startTestDaemon(t, e, paths, cfg)
+	// Share the fixture session through the store directly (the
+	// daemon's tmux handle is the same test env).
+	meta, err := e.tm.ResolveSessionName(context.Background(), "gatecat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.store.AddShare(meta); err != nil {
+		t.Fatal(err)
+	}
+	_ = sid
+	if !d.web.readOnly() {
+		t.Fatal("writable before any exposure (gate exists but disabled)")
+	}
+	if err := d.setExposure(true, time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	if !d.web.readOnly() {
+		t.Fatal("writable in read-only window")
+	}
+	// Outstanding challenges die at disable (checked against a fresh
+	// challenge minted inside the window).
+	nonce, _, err := d.web.issuePoPChallenge("dev-gate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.setExposure(false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if !d.web.readOnly() {
+		t.Fatal("writable after exposure off (queued-write bypass)")
+	}
+	if d.web.consumePoPChallenge(nonce, "dev-gate") {
+		t.Fatal("PoP challenge from ended window still consumable")
+	}
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	if d.web.readOnly() {
+		t.Fatal("read-only denied a normal read-write window")
+	}
+	if d.web.consumePoPChallenge(nonce, "dev-gate") {
+		t.Fatal("PoP challenge resurrected in a later window")
+	}
+}
+
+func TestGatedListenerServeSurvivesToggleStorm(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	g := newGatedListener(func() (net.Listener, error) { return net.Listen("tcp", addr) }, nil, nil)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(g) }()
+	defer srv.Close()
+	for i := 0; i < 100; i++ {
+		g.SetEnabled(i%2 == 0)
+		time.Sleep(time.Millisecond)
+	}
+	g.SetEnabled(true)
+	client := &http.Client{Timeout: 3 * time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := client.Get("http://" + addr + "/")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d", resp.StatusCode)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("HTTP serve never recovered after toggle storm: %v", err)
+		}
+		select {
+		case serr := <-serveErr:
+			t.Fatalf("http.Server.Serve died during storm: %v", serr)
+		default:
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestTLSListenGatedByExposure(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	paths := testDaemonPaths(t)

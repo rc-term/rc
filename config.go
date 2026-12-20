@@ -372,7 +372,13 @@ func parsePollInterval(s string) (time.Duration, error) {
 
 func isLoopbackHostname(host string) bool {
 	h := strings.ToLower(strings.Trim(host, "[]"))
-	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // validateDirectListen accepts an explicit non-loopback bind for the
@@ -642,8 +648,10 @@ func ValidateConfig(cfg Config) error {
 // administration uses the Unix socket, not a spoofable Host header.
 func PublicAllowedHosts(cfg Config) map[string]struct{} {
 	out := AllowedHosts(cfg)
-	for _, loopback := range []string{"localhost", "127.0.0.1", "::1"} {
-		delete(out, loopback)
+	for h := range out {
+		if isLoopbackHostname(h) {
+			delete(out, h)
+		}
 	}
 	return out
 }

@@ -149,7 +149,11 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		fatalCh: make(chan error, 4),
 	}
 	d.web.readOnlyHook = func() bool {
-		return d.exposeGate != nil && d.exposeGate.state().readOnly.Load()
+		// Deny whenever a gate exists and the window is read-only OR
+		// not currently enabled: a write queued across the end of a
+		// read-only window must not slip through on the flag being
+		// cleared as exposure turns off.
+		return d.exposeGate != nil && (!d.exposeGate.Enabled() || d.exposeGate.state().readOnly.Load())
 	}
 	d.web.exposureHook = func() bool {
 		if d.exposeGate == nil {
@@ -427,6 +431,12 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 		c, err := ln.Accept()
 		if err != nil {
 			g.mu.Lock()
+			// intentional: the socket was closed under us by a
+			// disable (or replaced by a rebind) while Accept was
+			// blocked. Returning that ErrClosed to http.Server
+			// would kill the serve loop permanently; loop instead
+			// and re-evaluate the gate (which may already be back on).
+			intentional := g.ln != ln
 			if g.ln == ln {
 				g.ln = nil
 			}
@@ -435,7 +445,7 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			if closed {
 				return nil, http.ErrServerClosed
 			}
-			if !st.enabled.Load() {
+			if intentional || !st.enabled.Load() {
 				continue
 			}
 			return nil, err
@@ -510,6 +520,36 @@ func (g *gatedListener) Addr() net.Addr {
 
 func (g *gatedListener) SetEnabled(on bool) { g.state().setEnabled(on) }
 func (g *gatedListener) Enabled() bool      { return g.state().enabled.Load() }
+
+// applyExposure atomically publishes a full exposure transition
+// (enabled, generation, wall deadline, read-only) under s.mu, so an
+// Accept-time wall-deadline teardown can never observe a torn
+// (gen, deadline) pair and kill a newer window. Caller serializes
+// transitions (daemon.mu); connection/socket teardown runs outside
+// the lock like setEnabled.
+func (s *gateState) applyExposure(enabled bool, gen uint64, deadline time.Time, readOnly bool) {
+	s.mu.Lock()
+	s.enabled.Store(enabled)
+	s.gen.Store(gen)
+	if deadline.IsZero() {
+		s.wallDeadline.Store(0)
+	} else {
+		s.wallDeadline.Store(deadline.UnixNano())
+	}
+	s.readOnly.Store(readOnly)
+	s.broadcastLocked()
+	var live []net.Conn
+	if !enabled {
+		live = s.snapshotLocked()
+	}
+	s.mu.Unlock()
+	for _, c := range live {
+		_ = c.Close()
+	}
+	if !enabled {
+		s.closeUnderlyings()
+	}
+}
 
 func (s *gateState) setEnabled(on bool) {
 	s.mu.Lock()
@@ -593,10 +633,10 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly boo
 		d.exposeTimer = nil
 	}
 	d.exposeUntil = time.Time{}
-	d.exposeGate.setWallDeadline(time.Time{})
+	var deadline time.Time
 	if enabled && ttl > 0 {
 		until := time.Now().Add(ttl)
-		d.exposeGate.setWallDeadline(until)
+		deadline = until
 		d.exposeUntil = until
 		d.exposeTimer = time.AfterFunc(ttl, func() { d.disableIfGen(gen) })
 		// Wall-clock watchdog: monotonic timers may not fire
@@ -630,16 +670,24 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly boo
 			}
 		}(gen, until)
 	}
-	// Publish the generation before opening the gate, so an
-	// accept-time wall disable always carries the current gen.
-	d.exposeGate.state().gen.Store(gen)
-	d.exposeGate.state().readOnly.Store(enabled && readOnly)
-	d.exposeGate.SetEnabled(enabled)
+	// Publish the whole transition atomically under the gate lock,
+	// draining in-flight writes first: holding authGate.Lock means
+	// no paste/keys can execute across the boundary (writers hold
+	// RLock from re-auth through tmux execution), so when this call
+	// returns no pre-transition write remains in flight. Queued
+	// writers then re-check readOnly()/enabled and are refused.
+	if d.web != nil {
+		d.web.authGate.Lock()
+	}
+	d.exposeGate.state().applyExposure(enabled, gen, deadline, enabled && readOnly)
 	if !enabled && d.web != nil {
 		// Outstanding PoP challenges belong to the window that just
 		// ended; queued writes re-check authorization under the gate
 		// and queued reads die with their connections.
 		d.web.clearPoPChallenges()
+	}
+	if d.web != nil {
+		d.web.authGate.Unlock()
 	}
 	if d.pcp != nil {
 		if enabled {

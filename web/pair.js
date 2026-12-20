@@ -116,14 +116,19 @@ async function showMacFingerprint(macPubB64u) {
   // Identity-pinning probe: when the QR pinned a Mac key, this browser
   // must be able to verify Ed25519. Fail closed BEFORE the enrollment
   // secret is sent \u2014 there is no "continue anyway" downgrade path.
-  if (macPub) {
-    try {
-      await crypto.subtle.importKey('raw', b64uDecode(macPub), { name: 'Ed25519' }, false, ['verify']);
-    } catch (_) {
-      setErrorText('This browser cannot verify the Mac identity (Ed25519 unsupported; needs Safari 17+ or a current browser). The pairing link was not used \u2014 update the browser and try again.');
-      document.getElementById('enroll').disabled = true;
-      return;
-    }
+  if (!macPub) {
+    // No pinned Mac identity in the fragment: refuse rather than
+    // enroll unverified. Current rc pair links always carry it.
+    setErrorText('This pairing link has no Mac identity to verify against. Run rc pair on the Mac for a fresh link.');
+    document.getElementById('enroll').disabled = true;
+    return;
+  }
+  try {
+    await crypto.subtle.importKey('raw', b64uDecode(macPub), { name: 'Ed25519' }, false, ['verify']);
+  } catch (_) {
+    setErrorText('This browser cannot verify the Mac identity (Ed25519 unsupported; needs Safari 17+ or a current browser). The pairing link was not used \u2014 update the browser and try again.');
+    document.getElementById('enroll').disabled = true;
+    return;
   }
   // Capability probe: exercise WebCrypto + IndexedDB key storage up front so
   // an unsupported browser fails with a clear message, not mid-enroll.
@@ -192,14 +197,14 @@ async function showMacFingerprint(macPubB64u) {
 // Fail-closed whenever a Mac key is pinned (the production QR path): a
 // missing signature, a verification failure, or a browser without
 // Ed25519 all count as 'bad' (the pre-flight probe in the enroll flow
-// normally catches unsupported browsers before any secret is sent).
-// The only 'unsupported' outcome is a legacy fragment without a Mac key.
+// normally catches unsupported browsers before any secret is sent);
+// a fragment without a pinned Mac key is refused up front.
 // client capability an attacker cannot induce without already controlling
 // the delivered JS, in which case no client-side check could help anyway.
 async function checkEnrollSignature(macPubB64u, res, body, expectedPubkeyB64u, capability) {
   const sigB64u = res.headers.get('X-RC-Enroll-Sig');
   const deviceID = res.headers.get('X-RC-Device-Id');
-  if (!macPubB64u) return 'unsupported';
+  if (!macPubB64u) return 'bad';
   // Bind the response to this enrollment ceremony: the signed tuple must
   // name the device just created, echo the public key this browser
   // generated (not a substituted one), carry a future expiry, and cover

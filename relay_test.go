@@ -765,6 +765,45 @@ func TestRelayTokenStrengthFloor(t *testing.T) {
 
 const opensslRandB64Fixture = "dGVzdC1yZWxheS10b2tlbi1tYXRlcmlhbC1mb3ItdGVzdHM="
 
+func TestRelayControlLimiterViaHandleControl(t *testing.T) {
+	srv := &relayServer{
+		opts:       relayOptions{token: strings.Repeat("ab", 32)},
+		fails:      newRelayFailLimiter(),
+		pending:    make(map[string]*relayPending),
+		controlIPs: make(map[string]int),
+	}
+	attempt := func(line string) {
+		client, server := net.Pipe()
+		defer client.Close()
+		go srv.handleControl(server, func() {})
+		_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := client.Write([]byte(line + "\n")); err != nil {
+			return
+		}
+		buf := make([]byte, 64)
+		_, _ = client.Read(buf) // CHAL or EOF; either way attempt is over
+	}
+	// Malformed first lines (including bad stream ids) count as failures.
+	for i := 0; i < relayFailMax; i++ {
+		attempt("GARBAGE")
+		attempt("HELLO stream v1 not-a-valid-id 00")
+	}
+	// Blocked: a well-formed control HELLO must now be refused before
+	// any CHAL is issued.
+	client, server := net.Pipe()
+	defer client.Close()
+	go srv.handleControl(server, func() {})
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	// A blocked source may be refused before the HELLO is even read
+	// (write fails on the closed pipe) — either way no CHAL may flow.
+	_, _ = client.Write([]byte("HELLO control v1\n"))
+	buf := make([]byte, 64)
+	n, err := client.Read(buf)
+	if err == nil && strings.Contains(string(buf[:n]), "CHAL") {
+		t.Fatal("blocked source still received a challenge")
+	}
+}
+
 func TestRelayFailLimiter(t *testing.T) {
 	l := newRelayFailLimiter()
 	ip := "203.0.113.7"

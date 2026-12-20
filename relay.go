@@ -208,6 +208,10 @@ type relayServer struct {
 	opts  relayOptions
 	ctx   context.Context // serve lifetime; cancels splices on shutdown
 	fails *relayFailLimiter
+	// controlIPs counts concurrent unauthenticated control handshakes
+	// per limiter key (guarded by mu); bounds the check-then-fail
+	// burst window a single source can use against the limiter.
+	controlIPs map[string]int
 
 	mu            sync.Mutex
 	pending       map[string]*relayPending
@@ -428,6 +432,10 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 			return
 		}
 		id, macHex := parts[3], parts[4]
+		if !validRelayStreamID(id) {
+			recordFail()
+			return
+		}
 		expected := relayHexMAC(s.opts.token, "rc-relay-stream-v1\n"+id)
 		got, err := hex.DecodeString(macHex)
 		exp, _ := hex.DecodeString(expected)
@@ -464,6 +472,11 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 		recordFail()
 		return
 	}
+	if !s.acquireControlSlot(srcIP) {
+		recordFail()
+		return
+	}
+	defer s.releaseControlSlot(srcIP)
 	nonceBytes := make([]byte, 16)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return
@@ -941,31 +954,70 @@ func (l *relayFailLimiter) sweepLocked(now time.Time) {
 			delete(l.m, ip)
 		}
 	}
-	// Still full of live entries: evict the oldest first-seen.
+	// Still full of live entries: evict the oldest UNBLOCKED entry
+	// first so a spray cannot evict actively blocked attackers.
 	for len(l.m) >= relayFailMaxEntries {
-		var oldestIP string
-		var oldest time.Time
-		for ip, e := range l.m {
-			if oldestIP == "" || e.first.Before(oldest) {
-				oldestIP, oldest = ip, e.first
+		var victim string
+		var victimFirst time.Time
+		for pass := 0; pass < 2 && victim == ""; pass++ {
+			for ip, e := range l.m {
+				blocked := now.Before(e.blockedUntil)
+				if pass == 0 && blocked {
+					continue
+				}
+				if victim == "" || e.first.Before(victimFirst) {
+					victim, victimFirst = ip, e.first
+				}
 			}
 		}
-		if oldestIP == "" {
+		if victim == "" {
 			return
 		}
-		delete(l.m, oldestIP)
+		delete(l.m, victim)
 	}
 }
 
+const relayMaxPreAuthPerIP = 4
+
+func (s *relayServer) acquireControlSlot(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.controlIPs == nil {
+		s.controlIPs = make(map[string]int)
+	}
+	if s.controlIPs[ip] >= relayMaxPreAuthPerIP {
+		return false
+	}
+	s.controlIPs[ip]++
+	return true
+}
+
+func (s *relayServer) releaseControlSlot(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.controlIPs[ip] <= 1 {
+		delete(s.controlIPs, ip)
+	} else {
+		s.controlIPs[ip]--
+	}
+}
+
+// relayRemoteIP returns the rate-limit key for a peer: the IPv4
+// address, or for IPv6 the /64 prefix (one host rotating privacy
+// addresses inside its prefix shares one bucket).
 func relayRemoteIP(conn net.Conn) string {
-	addr := conn.RemoteAddr()
-	if addr == nil {
-		return ""
+	ipStr := connSourceIP(conn)
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return ipStr
 	}
-	if ta, ok := addr.(*net.TCPAddr); ok {
-		return ta.IP.String()
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
 	}
-	return addr.String()
+	if ip16 := ip.To16(); ip16 != nil {
+		return "v6/" + hex.EncodeToString(ip16[:8])
+	}
+	return ipStr
 }
 
 func cmdRelayServe(args []string, stdout, stderr io.Writer) int {

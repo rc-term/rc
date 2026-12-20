@@ -169,17 +169,42 @@ func TestLegacyReverseProxyKeyRejected(t *testing.T) {
 	// machine. A legacy config carrying the key must fail closed at load
 	// (strict unknown-field decoding), never silently ignore it.
 	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","reverse_proxy":true}`)
-	var decoded Config
-	dec := json.NewDecoder(strings.NewReader(string(legacy)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&decoded); err == nil {
-		t.Fatal("legacy reverse_proxy key decoded without error; config load must reject it")
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateConfig(path); err == nil {
+		t.Fatal("legacy reverse_proxy config loaded without error; load must reject it")
 	}
 	// https without a local TLS listener stays invalid.
 	c := DefaultConfig()
 	c.PublicURL = "https://rc.example.com"
 	if err := ValidateConfig(c); err == nil {
 		t.Fatal("https public_url without local TLS listener accepted")
+	}
+}
+
+func TestLoopbackHostnameNonCanonicalForms(t *testing.T) {
+	for _, h := range []string{"localhost", "sub.localhost", "127.0.0.1", "127.0.0.2", "::1", "0::1", "::ffff:127.0.0.1", "[::1]"} {
+		if !isLoopbackHostname(h) {
+			t.Errorf("isLoopbackHostname(%q) = false, want true", h)
+		}
+	}
+	for _, h := range []string{"rc.example.com", "127.0.0.1.evil.com", "localhost.evil.com", "10.0.0.1", "192.168.1.1"} {
+		if isLoopbackHostname(h) {
+			t.Errorf("isLoopbackHostname(%q) = true, want false", h)
+		}
+	}
+	cfg := DefaultConfig()
+	cfg.PublicHosts = []string{"127.0.0.2", "0::1", "sub.localhost", "rc.example.com"}
+	for h := range PublicAllowedHosts(cfg) {
+		if isLoopbackHostname(h) {
+			t.Errorf("PublicAllowedHosts contains loopback host %q", h)
+		}
+	}
+	if _, ok := PublicAllowedHosts(cfg)["rc.example.com"]; !ok {
+		t.Error("PublicAllowedHosts missing rc.example.com")
 	}
 }
 

@@ -1091,6 +1091,10 @@ func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusConflict, "target has not enabled bracketed paste; multiline paste refused")
 		return
 	}
+	if s.readOnly() {
+		writeError(w, http.StatusForbidden, "read-only mode")
+		return
+	}
 	if err := s.tmux.Paste(ctx, meta.PaneID, text); err != nil {
 		s.writeSessionError(w, err)
 		return
@@ -1153,6 +1157,10 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 	}
 	if _, err := s.store.Authenticate(ai.token); err != nil {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if s.readOnly() {
+		writeError(w, http.StatusForbidden, "read-only mode")
 		return
 	}
 	if s.readOnly() {

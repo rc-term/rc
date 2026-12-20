@@ -1378,7 +1378,10 @@ func TestReadOnlyModeRefusesWrites(t *testing.T) {
 	sid := e.startSession(t, "cat", 80, 12, "/bin/sh", "-c", "exec cat")
 	f := newWebFixture(t, e, []string{"cat"}, nil)
 	var ro atomic.Bool
-	f.web.readOnlyHook = func() bool { return ro.Load() }
+	var enabled atomic.Bool
+	enabled.Store(true)
+	// Mirror the daemon wiring: deny when read-only OR disabled.
+	f.web.readOnlyHook = func() bool { return !enabled.Load() || ro.Load() }
 
 	pastePath := "/api/sessions/" + url.PathEscape(sid) + "/paste"
 	keysPath := "/api/sessions/" + url.PathEscape(sid) + "/keys"
@@ -1415,6 +1418,25 @@ func TestReadOnlyModeRefusesWrites(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if out := e.capture(t, sid); strings.Contains(out, "QUEUED-WRITE-MARKER") {
 		t.Fatal("queued write executed despite read-only transition")
+	}
+
+	// Same queue across exposure-off: the cleared read-only flag must
+	// not let the write through.
+	ro.Store(false)
+	unlock = f.web.inputLocks.lock(sid)
+	go func() {
+		status, _, _ := f.post(pastePath, `{"text":"QUEUED-AFTER-OFF"}`, nil)
+		done <- status
+	}()
+	time.Sleep(150 * time.Millisecond)
+	enabled.Store(false)
+	unlock()
+	if status := <-done; status != http.StatusForbidden {
+		t.Fatalf("queued write after exposure off = %d, want 403", status)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if out := e.capture(t, sid); strings.Contains(out, "QUEUED-AFTER-OFF") {
+		t.Fatal("queued write executed after exposure off")
 	}
 }
 
