@@ -1,6 +1,11 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -88,6 +93,49 @@ func FuzzDecodeEnv(f *testing.F) {
 			if !ok || key == "" || hasControl(key) {
 				t.Fatalf("invalid env entry accepted: %q", kv)
 			}
+		}
+	})
+}
+
+// FuzzParseDevicePublicKey exercises the enrollment-supplied device
+// public key parser: arbitrary attacker-controlled strings must never
+// panic, and anything accepted must be a canonical P-256 key.
+func FuzzParseDevicePublicKey(f *testing.F) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		f.Fatalf("generate seed key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		f.Fatalf("marshal seed key: %v", err)
+	}
+	valid := base64.RawURLEncoding.EncodeToString(der)
+	for _, seed := range []string{"", "AAAA", valid, valid + "=", valid[:len(valid)-2], strings.Repeat("A", 300)} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, pubkeyB64u string) {
+		pub, err := parseDevicePublicKey(pubkeyB64u)
+		if pub == nil {
+			if err == nil {
+				t.Fatal("nil key with nil error")
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("key with error: %v %v", pub, err)
+		}
+		if pub.Curve != elliptic.P256() {
+			t.Fatal("accepted non-P256 key")
+		}
+		if len(pubkeyB64u) > 256 || hasControl(pubkeyB64u) {
+			t.Fatal("accepted oversized or control-bearing key")
+		}
+		reDER, err := x509.MarshalPKIXPublicKey(pub)
+		if err != nil {
+			t.Fatalf("re-marshal accepted key: %v", err)
+		}
+		if base64.RawURLEncoding.EncodeToString(reDER) != pubkeyB64u {
+			t.Fatal("accepted key does not round-trip canonically")
 		}
 	})
 }

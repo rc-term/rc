@@ -52,6 +52,9 @@ fuzz: ## Bounded fuzz runs
 	$(GO) test -run='^$$' -fuzz='^FuzzValidKey$$' -fuzztime=2s .
 	$(GO) test -run='^$$' -fuzz='^FuzzParsePublicURL$$' -fuzztime=2s .
 	$(GO) test -run='^$$' -fuzz='^FuzzDecodeEnv$$' -fuzztime=2s .
+	$(GO) test -run='^$$' -fuzz='^FuzzParsePCPResponse$$' -fuzztime=2s .
+	$(GO) test -run='^$$' -fuzz='^FuzzReadRelayLine$$' -fuzztime=2s .
+	$(GO) test -run='^$$' -fuzz='^FuzzParseDevicePublicKey$$' -fuzztime=2s .
 
 browser-test: ## Optional dev-only Chrome/CDP ANSI regression test (python3 stdlib + local Chrome; not part of check)
 	python3 tools/ansi_browser_test.py

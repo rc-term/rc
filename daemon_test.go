@@ -874,6 +874,42 @@ func dialRetry(t *testing.T, addr string) net.Conn {
 	}
 }
 
+// Exposure never survives a daemon restart: the gate starts off and
+// the underlying socket stays closed until `rc expose on` again.
+func TestExposureDoesNotSurviveRestart(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	tlsPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.RequirePoP = true
+	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	d := startTestDaemon(t, e, paths, cfg)
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	dialRetry(t, addr).Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := d.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d2 := startTestDaemon(t, e, paths, cfg)
+	if d2.exposeGate == nil || d2.exposeGate.Enabled() {
+		t.Fatal("exposure enabled after restart")
+	}
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("tls_listen reachable after restart with exposure never re-enabled")
+	}
+}
+
 func TestTLSListenGatedByExposure(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	paths := testDaemonPaths(t)
