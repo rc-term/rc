@@ -1,0 +1,133 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func certFingerprintHex(t *testing.T, certPath string) string {
+	t.Helper()
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		t.Fatal("no PEM block in test cert")
+	}
+	sum := sha256.Sum256(block.Bytes)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestOpaqueRelaySignalDial(t *testing.T) {
+	cert := makeTestCert(t, []string{"relay.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	fp := certFingerprintHex(t, cert.certPath)
+
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "CANARY-RELAY-OK")
+	}))
+	target.StartTLS()
+	defer target.Close()
+	targetAddr := strings.TrimPrefix(target.URL, "https://")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readyCh := make(chan [2]string, 1)
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- runRelayServe(ctx, relayOptions{
+			publicListen: "127.0.0.1:0", controlListen: "127.0.0.1:0",
+			certFile: cert.certPath, keyFile: cert.keyPath,
+			token: "test-relay-token", pendingTimeout: 3 * time.Second, idleTimeout: 10 * time.Second,
+			ready: func(pub, ctrl string) { readyCh <- [2]string{pub, ctrl} },
+		})
+	}()
+	var addrs [2]string
+	select {
+	case addrs = <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not become ready")
+	}
+	publicAddr, controlAddr := addrs[0], addrs[1]
+
+	// Wrong fingerprint must fail the TLS dial outright.
+	if _, err := relayDialTLS(controlAddr, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("dial with wrong fingerprint succeeded")
+	}
+
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	go func() {
+		_ = runRelayConnect(cctx, relayConnectOptions{
+			relayAddr: controlAddr, token: "test-relay-token", fingerprint: fp,
+			target: targetAddr, idleTimeout: 10 * time.Second,
+		})
+	}()
+
+	phone := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
+		DisableKeepAlives: true, // fresh relay stream per request
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // test target cert; product path verifies via rc TLS config
+	}}
+	getViaRelay := func() (string, error) {
+		resp, err := phone.Get("https://" + publicAddr + "/")
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode != 200 {
+			return "", &relayStatusError{resp.StatusCode}
+		}
+		return string(b), nil
+	}
+	var body string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		body, err = getViaRelay()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("phone request via relay failed: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.Contains(body, "CANARY-RELAY-OK") {
+		t.Fatalf("body=%q want canary", body)
+	}
+
+	// Wrong-token connector: phone traffic must fail (no authenticated
+	// connector, pending streams expire).
+	ccancel()
+	bctx, bcancel := context.WithCancel(context.Background())
+	defer bcancel()
+	go func() {
+		_ = runRelayConnect(bctx, relayConnectOptions{
+			relayAddr: controlAddr, token: "wrong-token", fingerprint: fp,
+			target: targetAddr, idleTimeout: time.Second,
+		})
+	}()
+	time.Sleep(300 * time.Millisecond) // let the bad connector attempt auth
+	if _, err := getViaRelay(); err == nil {
+		t.Fatal("phone request via relay with only a wrong-token connector succeeded")
+	}
+}
+
+type relayStatusError struct{ code int }
+
+func (e *relayStatusError) Error() string { return fmt.Sprintf("status %d", e.code) }

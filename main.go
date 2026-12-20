@@ -38,6 +38,7 @@ DAILY USE
   rc expose on|off
   rc net [--egress]
   rc ddns
+  rc relay serve|connect [flags]
   rc devices
   rc revoke <device-id-or-prefix>
   rc off
@@ -114,6 +115,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		}
 	case "ddns":
 		return cmdDDNS(paths, args[1:], stdout, stderr)
+	case "relay":
+		return cmdRelay(paths, args[1:], stdout, stderr)
 	case "net":
 		return cmdNet(paths, args[1:], stdout, stderr)
 	case "expose":

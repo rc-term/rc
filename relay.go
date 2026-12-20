@@ -1,0 +1,575 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Opaque TCP relay (signal-and-dial):
+//   phone browser --TLS--> relay public port (raw TCP, no termination)
+//   <-- OPEN id -- control TLS channel -- connector (on the Mac)
+//   connector dials back with a fresh stream connection + dials the
+//   Mac loopback TLS listener; relay splices phone <-> stream.
+//
+// The relay never terminates the phone's TLS (end-to-end to rc on the
+// Mac), never sees application plaintext, and keeps no payload logs.
+// The control channel is TLS-terminated at the relay with a pinned
+// certificate fingerprint and HMAC challenge-response authentication
+// (pre-shared token from the environment, never argv/logs).
+
+const (
+	relayMaxPending  = 64
+	relayMaxStreams  = 64
+	relayLineLimit   = 512
+	relayDialTimeout = 10 * time.Second
+)
+
+func relayMAC(token, msg string) []byte {
+	m := hmac.New(sha256.New, []byte(token))
+	m.Write([]byte(msg))
+	return m.Sum(nil)
+}
+
+func relayHexMAC(token, msg string) string {
+	return hex.EncodeToString(relayMAC(token, msg))
+}
+
+func readRelayLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if len(line) > relayLineLimit {
+		return "", errors.New("relay line too long")
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func writeRelayLine(w io.Writer, mu *sync.Mutex, line string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	_, err := io.WriteString(w, line+"\n")
+	return err
+}
+
+// spliceRelays copies bidirectionally with idle deadlines and half-close
+// propagation; both conns are closed when either direction ends.
+func spliceRelays(a, b net.Conn, idle time.Duration) {
+	done := make(chan struct{}, 2)
+	copyDir := func(dst, src net.Conn) {
+		defer func() { done <- struct{}{} }()
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(idle))
+			n, err := src.Read(buf)
+			if n > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idle))
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				return
+			}
+		}
+	}
+	go copyDir(a, b)
+	go copyDir(b, a)
+	<-done
+	_ = a.Close()
+	_ = b.Close()
+	<-done
+}
+
+// --- Relay server ---------------------------------------------------------
+
+type relayOptions struct {
+	publicListen   string
+	controlListen  string
+	certFile       string
+	keyFile        string
+	token          string
+	pendingTimeout time.Duration
+	idleTimeout    time.Duration
+	ready          func(publicAddr, controlAddr string)
+}
+
+type relayPending struct {
+	conn  net.Conn
+	timer *time.Timer
+}
+
+type relayServer struct {
+	opts relayOptions
+
+	mu            sync.Mutex
+	pending       map[string]*relayPending
+	streams       int
+	controlConn   net.Conn
+	controlWriter io.Writer
+	controlMu     *sync.Mutex
+}
+
+func runRelayServe(ctx context.Context, opts relayOptions) error {
+	if opts.token == "" {
+		return errors.New("relay token is empty")
+	}
+	if opts.pendingTimeout <= 0 {
+		opts.pendingTimeout = 10 * time.Second
+	}
+	if opts.idleTimeout <= 0 {
+		opts.idleTimeout = 5 * time.Minute
+	}
+	cert, err := tls.LoadX509KeyPair(opts.certFile, opts.keyFile)
+	if err != nil {
+		return fmt.Errorf("load relay TLS: %w", err)
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
+	controlLn, err := tls.Listen("tcp", opts.controlListen, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("relay control listen: %w", err)
+	}
+	defer controlLn.Close()
+	publicLn, err := net.Listen("tcp", opts.publicListen)
+	if err != nil {
+		return fmt.Errorf("relay public listen: %w", err)
+	}
+	defer publicLn.Close()
+	s := &relayServer{opts: opts, pending: make(map[string]*relayPending)}
+	if opts.ready != nil {
+		opts.ready(publicLn.Addr().String(), controlLn.Addr().String())
+	}
+	go func() {
+		<-ctx.Done()
+		_ = controlLn.Close()
+		_ = publicLn.Close()
+	}()
+	go func() {
+		for {
+			conn, err := controlLn.Accept()
+			if err != nil {
+				return
+			}
+			go s.handleControl(conn)
+		}
+	}()
+	for {
+		conn, err := publicLn.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("relay public accept: %w", err)
+		}
+		go s.handlePublic(conn)
+	}
+}
+
+func (s *relayServer) handlePublic(conn net.Conn) {
+	s.mu.Lock()
+	if s.controlConn == nil || len(s.pending) >= relayMaxPending || s.streams >= relayMaxStreams {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	idBytes := make([]byte, 16)
+	if _, err := rand.Read(idBytes); err != nil {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	id := hex.EncodeToString(idBytes)
+	p := &relayPending{conn: conn}
+	p.timer = time.AfterFunc(s.opts.pendingTimeout, func() {
+		s.mu.Lock()
+		if cur, ok := s.pending[id]; ok && cur == p {
+			delete(s.pending, id)
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.mu.Unlock()
+	})
+	s.pending[id] = p
+	writer, wmu := s.controlWriter, s.controlMu
+	s.mu.Unlock()
+
+	if err := writeRelayLine(writer, wmu, "OPEN "+id); err != nil {
+		s.mu.Lock()
+		delete(s.pending, id)
+		s.mu.Unlock()
+		p.timer.Stop()
+		_ = conn.Close()
+	}
+}
+
+func (s *relayServer) handleControl(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	r := bufio.NewReader(conn)
+	first, err := readRelayLine(r)
+	if err != nil {
+		return
+	}
+	if strings.HasPrefix(first, "HELLO stream ") {
+		parts := strings.Fields(first)
+		if len(parts) != 4 {
+			return
+		}
+		id, macHex := parts[2], parts[3]
+		expected := relayHexMAC(s.opts.token, "rc-relay-stream\n"+id)
+		got, err := hex.DecodeString(macHex)
+		exp, _ := hex.DecodeString(expected)
+		if err != nil || !hmac.Equal(got, exp) {
+			return
+		}
+		s.mu.Lock()
+		p, ok := s.pending[id]
+		if ok {
+			delete(s.pending, id)
+			s.streams++
+		}
+		s.mu.Unlock()
+		if !ok {
+			return
+		}
+		p.timer.Stop()
+		_ = conn.SetDeadline(time.Time{})
+		spliceRelays(p.conn, conn, s.opts.idleTimeout)
+		s.mu.Lock()
+		s.streams--
+		s.mu.Unlock()
+		return
+	}
+	if first != "HELLO control" {
+		return
+	}
+	nonceBytes := make([]byte, 16)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return
+	}
+	nonce := hex.EncodeToString(nonceBytes)
+	if _, err := io.WriteString(conn, "CHAL "+nonce+"\n"); err != nil {
+		return
+	}
+	line, err := readRelayLine(r)
+	if err != nil {
+		return
+	}
+	parts := strings.Fields(line)
+	if len(parts) != 2 || parts[0] != "AUTH" {
+		return
+	}
+	got, err := hex.DecodeString(parts[1])
+	if err != nil || !hmac.Equal(got, relayMAC(s.opts.token, "rc-relay-v1\n"+nonce)) {
+		return
+	}
+	if _, err := io.WriteString(conn, "OK\n"); err != nil {
+		return
+	}
+	_ = conn.SetDeadline(time.Time{})
+	// Register as the (single) connector, replacing any previous one.
+	wmu := &sync.Mutex{}
+	s.mu.Lock()
+	old := s.controlConn
+	s.controlConn = conn
+	s.controlWriter = conn
+	s.controlMu = wmu
+	s.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	defer func() {
+		s.mu.Lock()
+		if s.controlConn == conn {
+			s.controlConn = nil
+			s.controlWriter = nil
+		}
+		s.mu.Unlock()
+	}()
+	// Block until the connector disconnects (TCP keepalive detects loss).
+	buf := make([]byte, 64)
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(24 * time.Hour))
+		if _, err := conn.Read(buf); err != nil {
+			return
+		}
+	}
+}
+
+// --- Connector ------------------------------------------------------------
+
+type relayConnectOptions struct {
+	relayAddr   string
+	token       string
+	fingerprint string // lowercase hex SHA-256 of relay cert DER
+	target      string
+	idleTimeout time.Duration
+	logf        func(format string, args ...any)
+}
+
+func relayDialTLS(addr, fingerprint string) (*tls.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	want, err := hex.DecodeString(strings.ToLower(fingerprint))
+	if err != nil || len(want) != sha256.Size {
+		return nil, errors.New("invalid relay fingerprint (want 64 hex chars)")
+	}
+	cfg := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		ServerName:         host,
+		InsecureSkipVerify: true, // replaced by fingerprint pinning below (documented pattern)
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("relay presented no certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			if !hmac.Equal(sum[:], want) {
+				return errors.New("relay certificate fingerprint mismatch")
+			}
+			return nil
+		},
+	}
+	d := &net.Dialer{Timeout: relayDialTimeout}
+	conn, err := tls.DialWithDialer(d, "tcp", addr, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
+	if opts.token == "" {
+		return errors.New("relay token is empty")
+	}
+	if opts.idleTimeout <= 0 {
+		opts.idleTimeout = 5 * time.Minute
+	}
+	logf := opts.logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		authed := false
+		func() {
+			conn, err := relayDialTLS(opts.relayAddr, opts.fingerprint)
+			if err != nil {
+				logf("relay connect: dial: %v", err)
+				return
+			}
+			defer conn.Close()
+			go func() {
+				<-ctx.Done()
+				_ = conn.Close()
+			}()
+			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+			if _, err := io.WriteString(conn, "HELLO control\n"); err != nil {
+				return
+			}
+			r := bufio.NewReader(conn)
+			line, err := readRelayLine(r)
+			if err != nil || !strings.HasPrefix(line, "CHAL ") {
+				logf("relay connect: bad challenge")
+				return
+			}
+			nonce := strings.TrimSpace(strings.TrimPrefix(line, "CHAL "))
+			mac := relayHexMAC(opts.token, "rc-relay-v1\n"+nonce)
+			if _, err := io.WriteString(conn, "AUTH "+mac+"\n"); err != nil {
+				return
+			}
+			line, err = readRelayLine(r)
+			if err != nil || line != "OK" {
+				logf("relay connect: authentication rejected")
+				return
+			}
+			authed = true
+			_ = conn.SetDeadline(time.Time{})
+			logf("relay connect: authenticated to %s, forwarding to %s", opts.relayAddr, opts.target)
+			for {
+				line, err := readRelayLine(r)
+				if err != nil {
+					return
+				}
+				if strings.HasPrefix(line, "OPEN ") {
+					id := strings.TrimSpace(strings.TrimPrefix(line, "OPEN "))
+					go opts.handleOpen(id)
+				}
+			}
+		}()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if authed {
+			backoff = time.Second
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+	}
+}
+
+func (o relayConnectOptions) handleOpen(id string) {
+	targetConn, err := net.DialTimeout("tcp", o.target, relayDialTimeout)
+	if err != nil {
+		if o.logf != nil {
+			o.logf("relay stream %s: target dial: %v", id, err)
+		}
+		return
+	}
+	streamConn, err := relayDialTLS(o.relayAddr, o.fingerprint)
+	if err != nil {
+		_ = targetConn.Close()
+		return
+	}
+	mac := relayHexMAC(o.token, "rc-relay-stream\n"+id)
+	if _, err := io.WriteString(streamConn, "HELLO stream "+id+" "+mac+"\n"); err != nil {
+		_ = streamConn.Close()
+		_ = targetConn.Close()
+		return
+	}
+	spliceRelays(streamConn, targetConn, o.idleTimeout)
+}
+
+// --- CLI ------------------------------------------------------------------
+
+func parseRelayFlags(args []string, allowed map[string]bool) (map[string]string, error) {
+	out := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "--") {
+			return nil, fmt.Errorf("unexpected argument %q", a)
+		}
+		name := a[2:]
+		val := ""
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			val = name[eq+1:]
+			name = name[:eq]
+		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			val = args[i+1]
+			i++
+		}
+		if !allowed[name] {
+			return nil, fmt.Errorf("unknown flag --%s", name)
+		}
+		out[name] = val
+	}
+	return out, nil
+}
+
+func relayTokenFromEnv(name string) (string, error) {
+	if name == "" {
+		name = "RC_RELAY_TOKEN"
+	}
+	tok := os.Getenv(name)
+	if tok == "" {
+		return "", fmt.Errorf("relay token environment variable %s is not set", name)
+	}
+	return tok, nil
+}
+
+func cmdRelayServe(args []string, stdout, stderr io.Writer) int {
+	flags, err := parseRelayFlags(args, map[string]bool{
+		"public-listen": true, "control-listen": true, "tls-cert": true, "tls-key": true, "token-env": true,
+	})
+	if err != nil || flags["public-listen"] == "" || flags["control-listen"] == "" || flags["tls-cert"] == "" || flags["tls-key"] == "" {
+		fmt.Fprintf(stderr, "rc: usage: rc relay serve --public-listen ADDR --control-listen ADDR --tls-cert FILE --tls-key FILE [--token-env NAME]\n")
+		return 2
+	}
+	token, err := relayTokenFromEnv(flags["token-env"])
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Fprintf(stdout, "rc relay: serving public=%s control=%s (Ctrl-C to stop)\n", flags["public-listen"], flags["control-listen"])
+	if err := runRelayServe(ctx, relayOptions{
+		publicListen: flags["public-listen"], controlListen: flags["control-listen"],
+		certFile: flags["tls-cert"], keyFile: flags["tls-key"], token: token,
+	}); err != nil {
+		fmt.Fprintf(stderr, "rc: relay serve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
+	flags, err := parseRelayFlags(args, map[string]bool{
+		"relay": true, "target": true, "token-env": true, "fingerprint": true,
+	})
+	if err != nil || flags["relay"] == "" || flags["fingerprint"] == "" {
+		fmt.Fprintf(stderr, "rc: usage: rc relay connect --relay HOST:PORT --fingerprint HEX [--target 127.0.0.1:8788] [--token-env NAME]\n")
+		return 2
+	}
+	token, err := relayTokenFromEnv(flags["token-env"])
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	target := flags["target"]
+	if target == "" {
+		target = "127.0.0.1:8788"
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Fprintf(stdout, "rc relay: connecting to %s, target %s (Ctrl-C to stop)\n", flags["relay"], target)
+	if err := runRelayConnect(ctx, relayConnectOptions{
+		relayAddr: flags["relay"], token: token,
+		fingerprint: strings.ToLower(flags["fingerprint"]), target: target,
+		logf: func(format string, a ...any) { fmt.Fprintf(stdout, format+"\n", a...) },
+	}); err != nil {
+		fmt.Fprintf(stderr, "rc: relay connect: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdRelay(paths Paths, args []string, stdout, stderr io.Writer) int {
+	_ = paths
+	if len(args) < 1 {
+		fmt.Fprintf(stderr, "rc: usage: rc relay serve|connect [flags]\n")
+		return 2
+	}
+	switch args[0] {
+	case "serve":
+		return cmdRelayServe(args[1:], stdout, stderr)
+	case "connect":
+		return cmdRelayConnect(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "rc: usage: rc relay serve|connect [flags]\n")
+		return 2
+	}
+}
