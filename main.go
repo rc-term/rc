@@ -36,6 +36,8 @@ DAILY USE
   rc list
   rc pair [--qr] [--replace]
   rc expose on|off
+  rc net [--egress]
+  rc ddns
   rc devices
   rc revoke <device-id-or-prefix>
   rc off
@@ -110,6 +112,10 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		default:
 			return runDoctor(paths, stdout, stderr)
 		}
+	case "ddns":
+		return cmdDDNS(paths, args[1:], stdout, stderr)
+	case "net":
+		return cmdNet(paths, args[1:], stdout, stderr)
 	case "expose":
 		return cmdExpose(paths, args[1:], stdout, stderr)
 	case "pair":

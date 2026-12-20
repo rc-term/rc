@@ -1,0 +1,275 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Local network diagnostics for direct/relay deployment decisions. Purely
+// observational: no configuration is changed and, unless --egress is
+// given, no external service is contacted.
+
+type ifaceAddr struct {
+	Iface   string
+	IP      net.IP
+	Temp    bool // temporary/privacy address (macOS flags, when known)
+	Stable  bool // known non-temporary
+	Unknown bool // classification unavailable (non-darwin fallback)
+}
+
+func classifyIP(ip net.IP) string {
+	switch {
+	case ip.IsLoopback():
+		return "loopback"
+	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
+		return "link-local"
+	case ip.To4() != nil:
+		if ip.IsPrivate() {
+			return "private-IPv4"
+		}
+		return "global-IPv4"
+	case ip.IsGlobalUnicast() && !ip.IsPrivate():
+		return "global-IPv6"
+	case ip.IsPrivate():
+		return "ULA-IPv6"
+	default:
+		return "other"
+	}
+}
+
+// enumerateAddrs returns interface addresses with macOS temporary/stable
+// classification when ifconfig is available (darwin), falling back to
+// net.InterfaceAddrs (temporary flags unknown there).
+func enumerateAddrs(ctx context.Context) []ifaceAddr {
+	if addrs, ok := darwinIfconfigAddrs(ctx); ok {
+		return addrs
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []ifaceAddr
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		raw, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range raw {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			out = append(out, ifaceAddr{Iface: iface.Name, IP: ip, Unknown: true})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Iface != out[j].Iface {
+			return out[i].Iface < out[j].Iface
+		}
+		return out[i].IP.String() < out[j].IP.String()
+	})
+	return out
+}
+
+// darwinIfconfigAddrs parses `ifconfig` output. macOS marks SLAAC privacy
+// addresses with the "temporary" flag and stable ones with "secured".
+func darwinIfconfigAddrs(ctx context.Context) ([]ifaceAddr, bool) {
+	out, err := exec.CommandContext(ctx, "/sbin/ifconfig").Output()
+	if err != nil {
+		return nil, false
+	}
+	var res []ifaceAddr
+	iface := ""
+	for _, line := range strings.Split(string(out), "\n") {
+		if line != "" && line[0] != '\t' && line[0] != ' ' {
+			// "en0: flags=..."
+			if i := strings.Index(line, ":"); i > 0 {
+				iface = line[:i]
+			}
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || (fields[0] != "inet" && fields[0] != "inet6") {
+			continue
+		}
+		addrStr := fields[1]
+		if i := strings.Index(addrStr, "%"); i >= 0 {
+			addrStr = addrStr[:i]
+		}
+		ip := net.ParseIP(addrStr)
+		if ip == nil {
+			continue
+		}
+		a := ifaceAddr{Iface: iface, IP: ip}
+		for _, f := range fields[2:] {
+			switch f {
+			case "temporary":
+				a.Temp = true
+			case "secured", "static":
+				a.Stable = true
+			}
+		}
+		res = append(res, a)
+	}
+	if len(res) == 0 {
+		return nil, false
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].Iface != res[j].Iface {
+			return res[i].Iface < res[j].Iface
+		}
+		return res[i].IP.String() < res[j].IP.String()
+	})
+	return res, true
+}
+
+// stableGlobalIPv6 returns globally routable IPv6 addresses suitable as a
+// published server identity: non-temporary when classification is known.
+func stableGlobalIPv6(addrs []ifaceAddr) []net.IP {
+	var out []net.IP
+	for _, a := range addrs {
+		if a.IP.To4() != nil || !isGlobalIPv6(a.IP) || a.Temp {
+			continue
+		}
+		out = append(out, a.IP)
+	}
+	// Stable-classified first.
+	sort.SliceStable(out, func(i, j int) bool {
+		si, sj := addrStable(addrs, out[i]), addrStable(addrs, out[j])
+		return si && !sj
+	})
+	return out
+}
+
+func addrStable(addrs []ifaceAddr, ip net.IP) bool {
+	for _, a := range addrs {
+		if a.IP.Equal(ip) {
+			return a.Stable
+		}
+	}
+	return false
+}
+
+func defaultRoute(ctx context.Context, family string) string {
+	// family: "-inet6" or "-inet" (darwin route).
+	out, err := exec.CommandContext(ctx, "/sbin/route", "-n", "get", family, "default").Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] == "gateway:" {
+			return f[1]
+		}
+		if len(f) >= 2 && f[0] == "interface:" {
+			return "via " + f[1] + " (on-link)"
+		}
+	}
+	return ""
+}
+
+func discoverEgress(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 256))
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(b))
+	if net.ParseIP(s) == nil {
+		return "", fmt.Errorf("unexpected egress response")
+	}
+	return s, nil
+}
+
+func cmdNet(paths Paths, args []string, stdout, stderr io.Writer) int {
+	egress := false
+	for _, a := range args {
+		switch a {
+		case "--egress":
+			egress = true
+		default:
+			fmt.Fprintf(stderr, "rc: usage: rc net [--egress]\n")
+			return 2
+		}
+	}
+	_ = paths
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	addrs := enumerateAddrs(ctx)
+	fmt.Fprintf(stdout, "interfaces:\n")
+	seen := map[string]bool{}
+	for _, a := range addrs {
+		key := a.Iface + "|" + a.IP.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		kind := classifyIP(a.IP)
+		if a.IP.To4() == nil && a.IP.IsGlobalUnicast() && !a.IP.IsPrivate() {
+			switch {
+			case a.Temp:
+				kind = "global-IPv6 (temporary)"
+			case a.Stable:
+				kind = "global-IPv6 (stable)"
+			case a.Unknown:
+				kind = "global-IPv6 (stability unknown)"
+			default:
+				kind = "global-IPv6"
+			}
+		}
+		fmt.Fprintf(stdout, "  %-8s %-40s %s\n", a.Iface, a.IP.String(), kind)
+	}
+	if v6 := stableGlobalIPv6(addrs); len(v6) > 0 {
+		fmt.Fprintf(stdout, "preferred stable IPv6 (publish this in AAAA): %s\n", v6[0].String())
+	} else {
+		fmt.Fprintf(stdout, "preferred stable IPv6: none found (no global non-temporary IPv6 on any up interface)\n")
+	}
+	if gw := defaultRoute(ctx, "-inet6"); gw != "" {
+		fmt.Fprintf(stdout, "default IPv6 route: %s\n", gw)
+	} else {
+		fmt.Fprintf(stdout, "default IPv6 route: none\n")
+	}
+	if gw := defaultRoute(ctx, "-inet"); gw != "" {
+		fmt.Fprintf(stdout, "default IPv4 route: %s\n", gw)
+	} else {
+		fmt.Fprintf(stdout, "default IPv4 route: none\n")
+	}
+	if egress {
+		if ip, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil {
+			fmt.Fprintf(stdout, "egress IPv4 (api.ipify.org): %s\n", ip)
+		} else {
+			fmt.Fprintf(stdout, "egress IPv4: unavailable (%v)\n", err)
+		}
+		if ip, err := discoverEgress(ctx, "https://api64.ipify.org"); err == nil {
+			fmt.Fprintf(stdout, "egress via api64.ipify.org (IPv6 if available): %s\n", ip)
+		} else {
+			fmt.Fprintf(stdout, "egress IPv6: unavailable (%v)\n", err)
+		}
+	}
+	return 0
+}

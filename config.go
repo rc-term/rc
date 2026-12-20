@@ -85,23 +85,98 @@ func ResolvePaths() (Paths, error) {
 	}, nil
 }
 
+// DDNSConfig configures the optional foreground `rc ddns` updater.
+// Token lives in the 0600 config file; it is never logged or printed.
+type DDNSConfig struct {
+	Provider     string `json:"provider"` // cloudflare|desec|duckdns|webhook
+	Hostname     string `json:"hostname"`
+	Token        string `json:"token,omitempty"`
+	ZoneID       string `json:"zone_id,omitempty"`      // cloudflare only
+	WebhookURL   string `json:"webhook_url,omitempty"`  // webhook only
+	PublishIPv4  bool   `json:"publish_ipv4,omitempty"` // publish egress-discovered A record
+	PollInterval string `json:"poll_interval,omitempty"`
+}
+
+func validateDDNSConfig(d *DDNSConfig, hosts map[string]struct{}, pubHost string) error {
+	switch d.Provider {
+	case "cloudflare", "desec", "duckdns", "webhook":
+	default:
+		return fmt.Errorf("ddns.provider %q must be cloudflare, desec, duckdns or webhook", d.Provider)
+	}
+	norm, err := normalizeHostname(d.Hostname)
+	if err != nil {
+		return fmt.Errorf("invalid ddns.hostname: %w", err)
+	}
+	normPub, _ := normalizeHostname(pubHost)
+	if _, ok := hosts[norm]; !ok && norm != normPub {
+		return errors.New("ddns.hostname must be listed in public_hosts or match public_url host")
+	}
+	if len(d.Token) > 512 || hasControl(d.Token) {
+		return errors.New("ddns.token is invalid")
+	}
+	switch d.Provider {
+	case "cloudflare":
+		if d.Token == "" || d.ZoneID == "" {
+			return errors.New("ddns cloudflare requires token and zone_id (Zone:DNS:Edit scoped token)")
+		}
+		if hasControl(d.ZoneID) || len(d.ZoneID) > 128 {
+			return errors.New("ddns.zone_id is invalid")
+		}
+	case "desec", "duckdns":
+		if d.Token == "" {
+			return errors.New("ddns " + d.Provider + " requires token")
+		}
+	case "webhook":
+		if d.WebhookURL == "" {
+			return errors.New("ddns webhook requires webhook_url")
+		}
+		wu, err := url.Parse(d.WebhookURL)
+		if err != nil || wu.Host == "" || wu.User != nil {
+			return errors.New("ddns.webhook_url is invalid")
+		}
+		if wu.Scheme == "http" && !isLoopbackHostname(wu.Hostname()) {
+			return errors.New("ddns.webhook_url must use https (http only for loopback)")
+		}
+		if wu.Scheme != "https" && wu.Scheme != "http" {
+			return errors.New("ddns.webhook_url must use https")
+		}
+	}
+	_, err = d.pollInterval()
+	return err
+}
+
+func (d *DDNSConfig) pollInterval() (time.Duration, error) {
+	if d == nil || d.PollInterval == "" {
+		return 30 * time.Second, nil
+	}
+	dur, err := time.ParseDuration(d.PollInterval)
+	if err != nil {
+		return 0, fmt.Errorf("invalid ddns.poll_interval: %w", err)
+	}
+	if dur < 10*time.Second || dur > time.Hour {
+		return 0, errors.New("ddns.poll_interval must be between 10s and 1h")
+	}
+	return dur, nil
+}
+
 type Config struct {
-	Listen         string   `json:"listen"`
-	PublicURL      string   `json:"public_url"`
-	TLSListen      string   `json:"tls_listen,omitempty"`
-	TLSCert        string   `json:"tls_cert,omitempty"`
-	TLSKey         string   `json:"tls_key,omitempty"`
-	PublicHosts    []string `json:"public_hosts,omitempty"`
-	ReverseProxy   bool     `json:"reverse_proxy,omitempty"`
-	RequirePoP     bool     `json:"require_pop,omitempty"`
-	MaxDevices     int      `json:"max_devices,omitempty"`
-	DirectListen   string   `json:"direct_listen,omitempty"`
-	PollInterval   string   `json:"poll_interval,omitempty"`
-	MaxLines       int      `json:"max_lines,omitempty"`
-	MaxBytes       int      `json:"max_bytes,omitempty"`
-	MaxClients     int      `json:"max_clients,omitempty"`
-	DeviceTTLDays  int      `json:"device_ttl_days,omitempty"`
-	MaxConnections int      `json:"max_connections,omitempty"`
+	Listen         string      `json:"listen"`
+	PublicURL      string      `json:"public_url"`
+	TLSListen      string      `json:"tls_listen,omitempty"`
+	TLSCert        string      `json:"tls_cert,omitempty"`
+	TLSKey         string      `json:"tls_key,omitempty"`
+	PublicHosts    []string    `json:"public_hosts,omitempty"`
+	ReverseProxy   bool        `json:"reverse_proxy,omitempty"`
+	RequirePoP     bool        `json:"require_pop,omitempty"`
+	MaxDevices     int         `json:"max_devices,omitempty"`
+	DirectListen   string      `json:"direct_listen,omitempty"`
+	DDNS           *DDNSConfig `json:"ddns,omitempty"`
+	PollInterval   string      `json:"poll_interval,omitempty"`
+	MaxLines       int         `json:"max_lines,omitempty"`
+	MaxBytes       int         `json:"max_bytes,omitempty"`
+	MaxClients     int         `json:"max_clients,omitempty"`
+	DeviceTTLDays  int         `json:"device_ttl_days,omitempty"`
+	MaxConnections int         `json:"max_connections,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -444,6 +519,11 @@ func ValidateConfig(cfg Config) error {
 	pubHost := hostFromURL(u)
 	if _, ok := hosts[pubHost]; !ok {
 		if _, err := normalizeHostname(pubHost); err != nil {
+			return err
+		}
+	}
+	if cfg.DDNS != nil {
+		if err := validateDDNSConfig(cfg.DDNS, hosts, pubHost); err != nil {
 			return err
 		}
 	}
