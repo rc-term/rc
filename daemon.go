@@ -452,10 +452,18 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			if ne, ok := err.(net.Error); ok && ne.Temporary() {
 				temporary = true
 			}
+			cleared := false
 			if !intentional && !closed && !temporary && g.ln == ln {
 				g.ln = nil
+				cleared = true
 			}
 			g.mu.Unlock()
+			if cleared {
+				// We took exclusive ownership by clearing g.ln:
+				// close now, before any continue path can orphan
+				// the bound socket (closeUnderlying would find nil).
+				_ = ln.Close()
+			}
 			if closed {
 				return nil, http.ErrServerClosed
 			}
@@ -469,7 +477,6 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 				// and disable could no longer close it).
 				return nil, err
 			}
-			_ = ln.Close()
 			return nil, err
 		}
 		// Check-and-register atomically with respect to
@@ -551,14 +558,24 @@ func (g *gatedListener) Enabled() bool      { return g.state().enabled.Load() }
 // the lock like setEnabled.
 func (s *gateState) applyExposure(enabled bool, gen uint64, deadline time.Time, readOnly bool) {
 	s.mu.Lock()
-	s.enabled.Store(enabled)
-	s.gen.Store(gen)
-	if deadline.IsZero() {
-		s.wallDeadline.Store(0)
+	if enabled {
+		// Publish gen/deadline/readOnly BEFORE enabled so lock-free
+		// observers (write gate) never see (enabled && !readOnly)
+		// torn from an OFF -> RO transition.
+		s.gen.Store(gen)
+		if deadline.IsZero() {
+			s.wallDeadline.Store(0)
+		} else {
+			s.wallDeadline.Store(deadline.UnixNano())
+		}
+		s.readOnly.Store(readOnly)
+		s.enabled.Store(true)
 	} else {
-		s.wallDeadline.Store(deadline.UnixNano())
+		s.enabled.Store(false)
+		s.gen.Store(gen)
+		s.wallDeadline.Store(0)
+		s.readOnly.Store(readOnly)
 	}
-	s.readOnly.Store(readOnly)
 	s.broadcastLocked()
 	var live []net.Conn
 	if !enabled {

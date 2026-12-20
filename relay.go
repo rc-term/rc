@@ -421,9 +421,9 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	}
 	// Bound concurrent pre-auth connections per source at entry:
 	// one IP must not be able to park all global pre-auth slots in
-	// the first-line read. Denial is silent (no failure recorded):
-	// the legitimate connector retries, and fast auth normally
-	// keeps well under this cap.
+	// the first-line read. Denial is silent (no failure recorded);
+	// the connector's authenticated address gets the global budget
+	// (see acquireControlSlot) and its stream dials pace + retry.
 	if !s.acquireControlSlot(srcIP) {
 		return
 	}
@@ -557,6 +557,9 @@ type relayConnectOptions struct {
 	token       string
 	fingerprint string // lowercase hex SHA-256 of relay cert DER
 	target      string
+	// dialSem paces concurrent stream dials (TLS handshake + HELLO)
+	// so bursts cannot exceed what the relay admits per source.
+	dialSem chan struct{}
 	// targetAddrs are the startup-pinned IP:port dial addresses
 	// (resolved once, so per-stream dials cannot be rebound by DNS
 	// to a different host). Computed by runRelayConnect when nil.
@@ -636,7 +639,8 @@ func validateRelayTarget(target string) error {
 	return nil
 }
 
-func relayDialTLS(addr, fingerprint string) (*tls.Conn, error) {
+// relayDialTLS is a var so tests can inject dial failures.
+var relayDialTLS = func(addr, fingerprint string) (*tls.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
@@ -705,6 +709,9 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 	// ends, across reconnects, so a relay churning control sessions
 	// cannot exceed relayMaxStreams concurrent streams.
 	streamSem := make(chan struct{}, relayMaxStreams)
+	if opts.dialSem == nil {
+		opts.dialSem = make(chan struct{}, relayMaxPreAuthPerIP)
+	}
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -796,35 +803,82 @@ func (o relayConnectOptions) handleOpen(ctx context.Context, id string) {
 	if !validRelayStreamID(id) {
 		return
 	}
+	// Pace concurrent stream dials: the relay admits only a bounded
+	// number of pre-auth handshakes per source, and this connector
+	// presents one source address. The semaphore is held only across
+	// dial+HELLO, never across the splice.
+	semHeld := false
+	if o.dialSem != nil {
+		select {
+		case o.dialSem <- struct{}{}:
+			semHeld = true
+		case <-ctx.Done():
+			return
+		}
+	}
+	releaseSem := func() {
+		if semHeld {
+			<-o.dialSem
+			semHeld = false
+		}
+	}
+	defer releaseSem()
+
 	dialer := net.Dialer{Timeout: relayDialTimeout}
 	var targetConn net.Conn
+	var streamConn *tls.Conn
 	var lastErr error
-	for _, addr := range o.targetAddrs {
-		c, derr := dialer.DialContext(ctx, "tcp", addr)
-		if derr == nil {
-			targetConn = c
-			break
+	// Retry transient dial/HELLO failures (relay pre-auth slots can
+	// momentarily fill under burst): the relay keeps the pending
+	// stream for its timeout, far longer than these attempts.
+	for attempt := 0; attempt < 3 && streamConn == nil; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+			}
 		}
-		lastErr = derr
+		targetConn = nil
+		for _, addr := range o.targetAddrs {
+			c, derr := dialer.DialContext(ctx, "tcp", addr)
+			if derr == nil {
+				targetConn = c
+				break
+			}
+			lastErr = derr
+		}
+		if targetConn == nil {
+			continue
+		}
+		sc, err := relayDialTLS(o.relayAddr, o.fingerprint)
+		if err != nil {
+			lastErr = err
+			_ = targetConn.Close()
+			targetConn = nil
+			continue
+		}
+		mac := relayHexMAC(o.token, "rc-relay-stream-v1\n"+id)
+		_ = sc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_, werr := io.WriteString(sc, "HELLO stream v1 "+id+" "+mac+"\n")
+		_ = sc.SetWriteDeadline(time.Time{})
+		if werr != nil {
+			lastErr = werr
+			_ = sc.Close()
+			_ = targetConn.Close()
+			targetConn = nil
+			continue
+		}
+		streamConn = sc
 	}
-	if targetConn == nil {
+	releaseSem()
+	if streamConn == nil {
 		if o.logf != nil {
-			o.logf("relay stream %s: target dial: %v", id, lastErr)
+			o.logf("relay stream %s: dial: %v", id, lastErr)
 		}
-		return
-	}
-	streamConn, err := relayDialTLS(o.relayAddr, o.fingerprint)
-	if err != nil {
-		_ = targetConn.Close()
-		return
-	}
-	mac := relayHexMAC(o.token, "rc-relay-stream-v1\n"+id)
-	_ = streamConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, werr := io.WriteString(streamConn, "HELLO stream v1 "+id+" "+mac+"\n")
-	_ = streamConn.SetWriteDeadline(time.Time{})
-	if werr != nil {
-		_ = streamConn.Close()
-		_ = targetConn.Close()
+		if targetConn != nil {
+			_ = targetConn.Close()
+		}
 		return
 	}
 	spliceRelays(streamConn, targetConn, o.idleTimeout, ctx)
@@ -1000,7 +1054,18 @@ func (s *relayServer) acquireControlSlot(ip string) bool {
 	if s.controlIPs == nil {
 		s.controlIPs = make(map[string]int)
 	}
-	if s.controlIPs[ip] >= relayMaxPreAuthPerIP {
+	limit := relayMaxPreAuthPerIP
+	if s.controlConn != nil && relayRemoteIP(s.controlConn) == ip {
+		// The authenticated connector's own address: its stream
+		// dials are already token-authenticated, so the parking cap
+		// must not drop legitimate >4 bursts. The global pre-auth
+		// semaphore still bounds total concurrent handshakes. (A
+		// hostile host sharing the connector's public NAT address
+		// would share this allowance — unavoidable at this layer;
+		// it gains only handshake slots, never authentication.)
+		limit = relayMaxPreAuth
+	}
+	if s.controlIPs[ip] >= limit {
 		return false
 	}
 	s.controlIPs[ip]++

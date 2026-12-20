@@ -812,6 +812,92 @@ func TestRelayPreAuthPerIPCapAtEntry(t *testing.T) {
 	}
 }
 
+func TestAcquireControlSlotGrantsConnectorIPHeadroom(t *testing.T) {
+	srv := &relayServer{pending: make(map[string]*relayPending)}
+	srv.controlConn = &fakeAddrConn{addr: &net.TCPAddr{IP: net.ParseIP("203.0.113.5"), Port: 443}}
+	for i := 0; i < relayMaxPreAuthPerIP+2; i++ {
+		if !srv.acquireControlSlot("203.0.113.5") {
+			t.Fatalf("connector IP denied slot %d (authenticated headroom missing)", i)
+		}
+	}
+	for i := 0; i < relayMaxPreAuthPerIP; i++ {
+		if !srv.acquireControlSlot("198.51.100.9") {
+			t.Fatalf("stranger IP denied slot %d within cap", i)
+		}
+	}
+	if srv.acquireControlSlot("198.51.100.9") {
+		t.Fatal("stranger IP exceeded per-IP cap")
+	}
+}
+
+func TestHandleOpenRetriesTransientDialFailures(t *testing.T) {
+	// Local target listener that accepts and holds.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	cert := makeTestCert(t, []string{"localhost"}, nil, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	pair, err := tls.LoadX509KeyPair(cert.certPath, cert.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origDial := relayDialTLS
+	defer func() { relayDialTLS = origDial }()
+	var calls int
+	relayDialTLS = func(addr, fingerprint string) (*tls.Conn, error) {
+		calls++
+		if calls <= 2 {
+			return nil, errors.New("transient dial failure")
+		}
+		clientSide, serverSide := net.Pipe()
+		go func() {
+			defer serverSide.Close()
+			srv := tls.Server(serverSide, &tls.Config{Certificates: []tls.Certificate{pair}})
+			_ = srv.SetDeadline(time.Now().Add(3 * time.Second))
+			if err := srv.Handshake(); err != nil {
+				return
+			}
+			r := bufio.NewReader(srv)
+			_, _ = r.ReadString('\n') // HELLO stream line
+		}()
+		return tls.Client(clientSide, &tls.Config{InsecureSkipVerify: true}), nil //nolint:gosec // test double
+	}
+	opts := relayConnectOptions{
+		relayAddr:   "127.0.0.1:1",
+		token:       strings.Repeat("ab", 32),
+		targetAddrs: []string{ln.Addr().String()},
+		idleTimeout: time.Second,
+		dialSem:     make(chan struct{}, relayMaxPreAuthPerIP),
+	}
+	id := strings.Repeat("cd", 16)
+	done := make(chan struct{})
+	go func() {
+		opts.handleOpen(context.Background(), id)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleOpen did not return after successful retry + splice end")
+	}
+	if calls != 3 {
+		t.Fatalf("relayDialTLS calls=%d, want 3 (2 failures + success)", calls)
+	}
+	if len(opts.dialSem) != 0 {
+		t.Fatal("dial semaphore not released after handleOpen")
+	}
+}
+
 func TestRelayRemoteIPBucketsIPv6By64(t *testing.T) {
 	mk := func(ip string) net.Conn {
 		return &fakeAddrConn{addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 443}}

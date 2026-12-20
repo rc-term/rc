@@ -990,14 +990,59 @@ func (temporaryAcceptError) Temporary() bool { return true }
 type flakyListener struct {
 	net.Listener
 	failures int
+	err      error // nil means temporaryAcceptError
 }
 
 func (l *flakyListener) Accept() (net.Conn, error) {
 	if l.failures > 0 {
 		l.failures--
+		if l.err != nil {
+			return nil, l.err
+		}
 		return nil, temporaryAcceptError{}
 	}
 	return l.Listener.Accept()
+}
+
+type permanentAcceptError struct{}
+
+func (permanentAcceptError) Error() string   { return "permanent accept error" }
+func (permanentAcceptError) Timeout() bool   { return false }
+func (permanentAcceptError) Temporary() bool { return false }
+
+// A non-temporary Accept error clears and closes the socket (no leak:
+// the address is immediately rebindable) and surfaces from Serve.
+func TestGatedListenerPermanentAcceptErrorClosesSocket(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	g := newGatedListener(func() (net.Listener, error) {
+		real, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		return &flakyListener{Listener: real, failures: 1, err: permanentAcceptError{}}, nil
+	}, nil, nil)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(g) }()
+	g.SetEnabled(true)
+	select {
+	case serr := <-serveErr:
+		if serr == nil {
+			t.Fatal("Serve returned nil on permanent Accept error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not surface the permanent Accept error")
+	}
+	ln2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("address still bound after permanent Accept error (socket leaked): %v", err)
+	}
+	ln2.Close()
 }
 
 // A temporary Accept error must not leak the bound socket: the retry
