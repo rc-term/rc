@@ -195,6 +195,63 @@ func TestValidateConfigReverseProxy(t *testing.T) {
 	}
 }
 
+func TestValidateConfigDirectListen(t *testing.T) {
+	mk := func() Config {
+		c := DefaultConfig()
+		c.DirectListen = "[::]:8443"
+		c.TLSCert = "/tmp/rc-test-cert.pem"
+		c.TLSKey = "/tmp/rc-test-key.pem"
+		c.PublicURL = "https://rc.example.com:8443"
+		c.PublicHosts = []string{"rc.example.com"}
+		c.RequirePoP = true
+		return c
+	}
+	if err := ValidateConfig(mk()); err != nil {
+		t.Fatalf("valid direct config rejected: %v", err)
+	}
+	bad := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"ipv4 wildcard", func(c *Config) { c.DirectListen = "0.0.0.0:8443" }},
+		{"ipv4 loopback", func(c *Config) { c.DirectListen = "127.0.0.1:8443" }},
+		{"ipv6 loopback", func(c *Config) { c.DirectListen = "[::1]:8443" }},
+		{"link-local", func(c *Config) { c.DirectListen = "[fe80::1]:8443" }},
+		{"ula", func(c *Config) { c.DirectListen = "[fd12::1]:8443" }},
+		{"hostname", func(c *Config) { c.DirectListen = "rc.example.com:8443" }},
+		{"empty host", func(c *Config) { c.DirectListen = ":8443" }},
+		{"no require_pop", func(c *Config) { c.RequirePoP = false }},
+		{"with tls_listen", func(c *Config) { c.TLSListen = "127.0.0.1:8788" }},
+		{"with reverse_proxy", func(c *Config) { c.ReverseProxy = true }},
+		{"without cert", func(c *Config) { c.TLSCert = "" }},
+	}
+	for _, tc := range bad {
+		c := mk()
+		tc.mod(&c)
+		if err := ValidateConfig(c); err == nil {
+			t.Errorf("%s: accepted, want error", tc.name)
+		}
+	}
+	// Global literal is accepted.
+	c := mk()
+	c.DirectListen = "[2606:4700:4700::1111]:8443"
+	if err := ValidateConfig(c); err != nil {
+		t.Errorf("global literal rejected: %v", err)
+	}
+	// LAN IPv4 literal (MAP-E port-forward target) is accepted.
+	c = mk()
+	c.DirectListen = "192.168.1.50:8443"
+	if err := ValidateConfig(c); err != nil {
+		t.Errorf("LAN IPv4 literal rejected: %v", err)
+	}
+	// Link-local IPv4 is rejected.
+	c = mk()
+	c.DirectListen = "169.254.10.20:8443"
+	if err := ValidateConfig(c); err == nil {
+		t.Errorf("link-local IPv4 accepted, want error")
+	}
+}
+
 func TestValidateConfigMaxDevices(t *testing.T) {
 	for _, n := range []int{0, 1, 2, 1000} {
 		cfg := DefaultConfig()

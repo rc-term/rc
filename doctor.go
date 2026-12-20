@@ -83,14 +83,21 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if cfgValid && cfg.TLSListen != "" {
+	if cfgValid && (cfg.TLSListen != "" || cfg.DirectListen != "") {
+		tlsListenAddr := cfg.TLSListen
+		if cfg.DirectListen != "" {
+			tlsListenAddr = cfg.DirectListen
+		}
 		if _, err := LoadTLS(cfg); err != nil {
 			r.line("FAIL", "tls", err.Error())
 		} else {
-			r.line("OK", "tls", fmt.Sprintf("certificate valid and covers configured hosts (%s, %s)", cfg.TLSCert, cfg.TLSListen))
+			r.line("OK", "tls", fmt.Sprintf("certificate valid and covers configured hosts (%s, %s)", cfg.TLSCert, tlsListenAddr))
 		}
 		if !cfg.RequirePoP {
 			r.line("WARN", "proof-of-possession", "remote TLS is configured but require_pop is off: paired devices authenticate with the bearer cookie only; enable require_pop and re-pair devices for device-bound proof of possession")
+		}
+		if cfg.DirectListen != "" {
+			r.line("WARN", "direct", fmt.Sprintf("direct_listen %s configured; exposure starts disabled at every daemon start — enable explicitly with rc expose on, disable with rc expose off", cfg.DirectListen))
 		}
 	}
 
@@ -169,6 +176,15 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			r.line("OK", "daemon", fmt.Sprintf("pid=%d version=%s uptime=%s", st.PID, st.Version, time.Since(st.StartedAt).Round(time.Second)))
 			if cfgValid && st.RequirePoP != cfg.RequirePoP {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon require_pop=%v but config require_pop=%v; run rc restart to apply", st.RequirePoP, cfg.RequirePoP))
+			}
+			if cfgValid && cfg.DirectListen != "" {
+				lvl := "OK"
+				state := "disabled"
+				if st.Exposed {
+					lvl = "WARN"
+					state = "ENABLED"
+				}
+				r.line(lvl, "direct", fmt.Sprintf("exposure %s (toggle with rc expose on|off)", state))
 			}
 		}
 	}

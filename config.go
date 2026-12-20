@@ -95,6 +95,7 @@ type Config struct {
 	ReverseProxy   bool     `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool     `json:"require_pop,omitempty"`
 	MaxDevices     int      `json:"max_devices,omitempty"`
+	DirectListen   string   `json:"direct_listen,omitempty"`
 	PollInterval   string   `json:"poll_interval,omitempty"`
 	MaxLines       int      `json:"max_lines,omitempty"`
 	MaxBytes       int      `json:"max_bytes,omitempty"`
@@ -268,6 +269,51 @@ func isLoopbackHostname(host string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
+// validateDirectListen accepts an explicit non-loopback bind for the
+// gated direct mode: the IPv6 wildcard ([::]), a global IPv6 literal, or
+// a specific IPv4 literal (global, or LAN/RFC1918 for router port-forward
+// deployments such as MAP-E inbound). Hostnames, empty hosts (dual-stack
+// wildcard), loopback, link-local and ULA IPv6 binds are rejected. The
+// listener additionally stays gated off until `rc expose on`.
+func validateDirectListen(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid direct_listen %q: %w", addr, err)
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("invalid port in direct_listen %q", addr)
+	}
+	if host == "::" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("direct_listen host %q must be [::] or an IP literal", host)
+	}
+	if ip.To4() != nil {
+		if ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			return fmt.Errorf("direct_listen host %q is not a bindable IPv4 (loopback/link-local rejected; use the LAN address)", host)
+		}
+		return nil
+	}
+	if !isGlobalIPv6(ip) {
+		return fmt.Errorf("direct_listen host %q is not a global IPv6 address", host)
+	}
+	return nil
+}
+
+// isGlobalIPv6 reports a globally routable unicast IPv6 address: not
+// loopback, multicast, link-local, ULA/private, or unspecified. (Go's
+// IsGlobalUnicast alone still returns true for ULA, hence IsPrivate.)
+func isGlobalIPv6(ip net.IP) bool {
+	if ip.To4() != nil || ip.IsUnspecified() {
+		return false
+	}
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() && !ip.IsLoopback() && !ip.IsMulticast()
+}
+
 func validateLoopbackListen(addr, field string) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -332,18 +378,34 @@ func ValidateConfig(cfg Config) error {
 	if err := validateLoopbackListen(cfg.Listen, "listen"); err != nil {
 		return err
 	}
-	if cfg.TLSListen != "" {
-		if err := validateLoopbackListen(cfg.TLSListen, "tls_listen"); err != nil {
+	if cfg.DirectListen != "" {
+		if cfg.TLSListen != "" {
+			return errors.New("direct_listen and tls_listen are mutually exclusive (direct_listen replaces tls_listen)")
+		}
+		if cfg.ReverseProxy {
+			return errors.New("direct_listen must not be combined with reverse_proxy")
+		}
+		if err := validateDirectListen(cfg.DirectListen); err != nil {
 			return err
 		}
+		if !cfg.RequirePoP {
+			return errors.New("direct_listen requires require_pop=true (a public listener must use device-bound proof of possession)")
+		}
+	}
+	if cfg.TLSListen != "" || cfg.DirectListen != "" {
+		if cfg.TLSListen != "" {
+			if err := validateLoopbackListen(cfg.TLSListen, "tls_listen"); err != nil {
+				return err
+			}
+		}
 		if cfg.TLSCert == "" || cfg.TLSKey == "" {
-			return errors.New("tls_listen requires tls_cert and tls_key")
+			return errors.New("tls_listen/direct_listen requires tls_cert and tls_key")
 		}
 		if !filepath.IsAbs(cfg.TLSCert) || !filepath.IsAbs(cfg.TLSKey) {
 			return errors.New("tls_cert and tls_key must be absolute paths")
 		}
 	} else if cfg.TLSCert != "" || cfg.TLSKey != "" {
-		return errors.New("tls_cert/tls_key set without tls_listen")
+		return errors.New("tls_cert/tls_key set without tls_listen or direct_listen")
 	}
 	u, err := parsePublicURL(cfg.PublicURL)
 	if err != nil {
@@ -358,8 +420,8 @@ func ValidateConfig(cfg Config) error {
 		}
 	}
 	if u.Scheme == "https" && !cfg.ReverseProxy {
-		if cfg.TLSListen == "" || cfg.TLSCert == "" || cfg.TLSKey == "" {
-			return errors.New("https public_url requires tls_listen, tls_cert and tls_key")
+		if (cfg.TLSListen == "" && cfg.DirectListen == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
+			return errors.New("https public_url requires tls_listen/direct_listen, tls_cert and tls_key")
 		}
 	}
 	if u.Scheme == "http" && !isLoopbackHostname(hostFromURL(u)) {
@@ -374,7 +436,7 @@ func ValidateConfig(cfg Config) error {
 		if strings.ContainsAny(norm, ":") && net.ParseIP(norm) == nil {
 			return fmt.Errorf("invalid public_hosts entry %q", h)
 		}
-		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && !cfg.ReverseProxy)) {
+		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && cfg.DirectListen == "" && !cfg.ReverseProxy)) {
 			return errors.New("non-loopback public_hosts require an https public_url with local TLS")
 		}
 		hosts[norm] = struct{}{}
@@ -448,7 +510,7 @@ func validateTLSPrivateKey(path string) error {
 }
 
 func LoadTLS(cfg Config) (*tls.Config, error) {
-	if cfg.TLSListen == "" || cfg.TLSCert == "" || cfg.TLSKey == "" {
+	if (cfg.TLSListen == "" && cfg.DirectListen == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
 		return nil, errors.New("tls is not configured")
 	}
 	if err := validateTLSPrivateKey(cfg.TLSKey); err != nil {

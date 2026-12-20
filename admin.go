@@ -22,6 +22,8 @@ type AdminStatus struct {
 	TLSListen      string    `json:"tls_listen,omitempty"`
 	ReverseProxy   bool      `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool      `json:"require_pop,omitempty"`
+	DirectListen   string    `json:"direct_listen,omitempty"`
+	Exposed        bool      `json:"exposed,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -68,6 +70,7 @@ func (d *Daemon) status() AdminStatus {
 	d.mu.Unlock()
 	devices := len(d.store.ListDevices())
 	shares := len(d.store.ListShares())
+	exposed := d.exposeGate != nil && d.exposeGate.Enabled()
 	return AdminStatus{
 		Version:        Version,
 		PID:            os.Getpid(),
@@ -76,6 +79,8 @@ func (d *Daemon) status() AdminStatus {
 		TLSListen:      d.cfg.TLSListen,
 		ReverseProxy:   d.cfg.ReverseProxy,
 		RequirePoP:     d.cfg.RequirePoP,
+		DirectListen:   d.cfg.DirectListen,
+		Exposed:        exposed,
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
 		Devices:        devices,
@@ -371,6 +376,27 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"devices": d.store.ListDevices()})
+		case "/admin/expose":
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			if d.exposeGate == nil {
+				writeAdminError(w, &adminError{http.StatusConflict, "direct_listen is not configured"})
+				return
+			}
+			d.exposeGate.SetEnabled(req.Enabled)
+			d.logger.Printf("direct exposure %s", map[bool]string{true: "enabled", false: "disabled"}[req.Enabled])
+			writeJSON(w, http.StatusOK, struct {
+				Exposed bool `json:"exposed"`
+			}{Exposed: req.Enabled})
 		case "/admin/revoke":
 			if r.Method != http.MethodPost {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})

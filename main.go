@@ -34,7 +34,8 @@ DAILY USE
   rc attach [<session>] | rc attach --pid <pid>
   rc unshare <session>
   rc list
-  rc pair [--qr]
+  rc pair [--qr] [--replace]
+  rc expose on|off
   rc devices
   rc revoke <device-id-or-prefix>
   rc off
@@ -109,6 +110,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		default:
 			return runDoctor(paths, stdout, stderr)
 		}
+	case "expose":
+		return cmdExpose(paths, args[1:], stdout, stderr)
 	case "pair":
 		return cmdPair(paths, args[1:], stdout, stderr)
 	case "devices":
@@ -299,10 +302,41 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "proxy:    loopback reverse-proxy mode (no local TLS)\n")
 	}
 	fmt.Fprintf(stdout, "pop:      require_pop=%v (device proof of possession)\n", st.RequirePoP)
+	if st.DirectListen != "" {
+		fmt.Fprintf(stdout, "direct:   %s exposed=%v (toggle: rc expose on|off)\n", st.DirectListen, st.Exposed)
+	}
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)
 	fmt.Fprintf(stdout, "devices:  %d\n", st.Devices)
+	return 0
+}
+
+func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
+		fmt.Fprintf(stderr, "rc: usage: rc expose on|off\n")
+		return 2
+	}
+	enabled := args[0] == "on"
+	client, err := newAdminClient(paths)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	var resp struct {
+		Exposed bool `json:"exposed"`
+	}
+	if err := client.do(http.MethodPost, "/admin/expose", struct {
+		Enabled bool `json:"enabled"`
+	}{Enabled: enabled}, &resp); err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	state := "disabled"
+	if resp.Exposed {
+		state = "ENABLED (direct listener accepting connections)"
+	}
+	fmt.Fprintf(stdout, "direct IPv6 exposure %s\n", state)
 	return 0
 }
 

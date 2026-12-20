@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,6 +43,7 @@ type Daemon struct {
 	adminLn    net.Listener
 	httpLn     net.Listener
 	tlsLn      net.Listener
+	exposeGate *gatedListener // non-nil only in direct_listen mode; disabled at start
 	httpAddr   string
 	tlsAddr    string
 	stopOnce   sync.Once
@@ -107,7 +109,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		return nil, err
 	}
 	var tlsCfg *tls.Config
-	if cfg.TLSListen != "" {
+	if cfg.TLSListen != "" || cfg.DirectListen != "" {
 		tlsCfg, err = LoadTLS(cfg)
 		if err != nil {
 			web.Close()
@@ -151,6 +153,62 @@ func prepareSocket(path string) error {
 		return errors.New("daemon already running for this data directory")
 	}
 	return os.Remove(path)
+}
+
+// gatedListener refuses (accepts and immediately closes) connections
+// while exposure is off, so a configured direct listener is never
+// reachable until the owner explicitly enables it with `rc expose on` —
+// including after daemon restarts and machine reboots (gate starts off).
+type gatedListener struct {
+	ln      net.Listener
+	enabled atomic.Bool
+}
+
+func (g *gatedListener) Accept() (net.Conn, error) {
+	for {
+		c, err := g.ln.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if g.enabled.Load() {
+			return c, nil
+		}
+		_ = c.Close()
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (g *gatedListener) Close() error   { return g.ln.Close() }
+func (g *gatedListener) Addr() net.Addr { return g.ln.Addr() }
+func (g *gatedListener) SetEnabled(on bool) {
+	g.enabled.Store(on)
+}
+func (g *gatedListener) Enabled() bool { return g.enabled.Load() }
+
+// verifyDirectListener accepts only the IPv6 wildcard or a global IPv6
+// bind, matching validateDirectListen (defense in depth at bind time).
+func verifyDirectListener(ln net.Listener) error {
+	tcp, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return fmt.Errorf("refusing non-TCP direct listener %s", ln.Addr())
+	}
+	ip := tcp.IP
+	if ip == nil {
+		return fmt.Errorf("refusing direct listener without IP %s", ln.Addr())
+	}
+	if ip.IsUnspecified() {
+		return nil // [::] wildcard (validation only permits this form)
+	}
+	if ip.To4() != nil {
+		if ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+			return fmt.Errorf("refusing non-routable direct listener %s", ln.Addr())
+		}
+		return nil
+	}
+	if !isGlobalIPv6(ip) {
+		return fmt.Errorf("refusing non-global direct listener %s", ln.Addr())
+	}
+	return nil
 }
 
 func verifyLoopbackListener(ln net.Listener) error {
@@ -250,19 +308,38 @@ func (d *Daemon) Start() error {
 	d.httpSrv = httpSrv
 
 	var tlsSrv *http.Server
-	if d.cfg.TLSListen != "" {
-		tlsRawLn, err := net.Listen("tcp", d.cfg.TLSListen)
+	var tlsServeLn net.Listener
+	tlsListenAddr := d.cfg.TLSListen
+	directMode := d.cfg.DirectListen != ""
+	if directMode {
+		tlsListenAddr = d.cfg.DirectListen
+	}
+	if tlsListenAddr != "" {
+		tlsRawLn, err := net.Listen("tcp", tlsListenAddr)
 		if err != nil {
 			cleanup()
-			return fmt.Errorf("listen TLS %s: %w", d.cfg.TLSListen, err)
+			return fmt.Errorf("listen TLS %s: %w", tlsListenAddr, err)
 		}
-		if err := verifyLoopbackListener(tlsRawLn); err != nil {
+		if directMode {
+			if err := verifyDirectListener(tlsRawLn); err != nil {
+				tlsRawLn.Close()
+				cleanup()
+				return err
+			}
+		} else if err := verifyLoopbackListener(tlsRawLn); err != nil {
 			tlsRawLn.Close()
 			cleanup()
 			return err
 		}
 		d.tlsLn = tlsRawLn
 		d.tlsAddr = tlsRawLn.Addr().String()
+		tlsServeLn = tlsRawLn
+		if directMode {
+			// Exposure starts disabled at every daemon start; the owner
+			// enables it explicitly with `rc expose on` (admin socket).
+			d.exposeGate = &gatedListener{ln: tlsRawLn}
+			tlsServeLn = d.exposeGate
+		}
 		cfg := d.tlsCfg.Clone()
 		cfg.NextProtos = []string{"http/1.1"}
 		tlsSrv = &http.Server{
@@ -301,7 +378,7 @@ func (d *Daemon) Start() error {
 	}()
 
 	if tlsSrv != nil {
-		tlsLimited := newLimitListener(d.tlsLn, sharedSem)
+		tlsLimited := newLimitListener(tlsServeLn, sharedSem)
 		tlsListener := tls.NewListener(tlsLimited, tlsSrv.TLSConfig)
 		d.wg.Add(1)
 		go func() {

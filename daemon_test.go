@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -808,4 +809,75 @@ func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, htt
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, resp.Header, body
+}
+
+func TestDaemonDirectListenExposeGate(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	directPort := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
+	_ = startTestDaemon(t, e, paths, cfg)
+
+	// Client dials the IPv6 loopback while addressing the public name.
+	directURL := fmt.Sprintf("https://rc.test:%d", directPort)
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,                                  // fresh connection per request so the gate is observable
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // test CA, not a product shortcut
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", fmt.Sprintf("[::1]:%d", directPort))
+			},
+		},
+	}
+	getSessions := func() (int, error) {
+		resp, err := client.Get(directURL + "/api/sessions")
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, nil
+	}
+
+	// Expose starts disabled: connections are refused/closed.
+	if st, err := getSessions(); err == nil {
+		t.Fatalf("disabled expose: status=%d err=nil, want connection failure", st)
+	}
+	// Status reports configured direct listen, not exposed.
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.DirectListen != cfg.DirectListen || st.Exposed {
+		t.Fatalf("status direct=%q exposed=%v", st.DirectListen, st.Exposed)
+	}
+	// Enable via admin socket, then the listener serves (401 without auth).
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]bool{"enabled": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := getSessions(); err != nil || st != 401 {
+		t.Fatalf("enabled expose: status=%d err=%v, want 401", st, err)
+	}
+	// CLI toggle off closes it again.
+	var outBuf, errBuf bytes.Buffer
+	if code := cmdExpose(paths, []string{"off"}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("cmdExpose off code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+	if st, err := getSessions(); err == nil {
+		t.Fatalf("re-disabled expose: status=%d err=nil, want connection failure", st)
+	}
 }
