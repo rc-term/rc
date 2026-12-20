@@ -549,6 +549,16 @@ the relay account/key and firewall, and expose only the chosen relay port.
    Paths are outside the repo; the key must be a regular file owned by you with
    no group/world bits (e.g. `0600`); rc refuses symlinks, loose permissions,
    expired certificates or host-name mismatches. Never disable verification.
+   Two supported ways to obtain the pair: (a) rc's local CA —
+   `rc ca init <hostname>`, install the generated profile on the iPhone and
+   enable full trust (Settings → General → About → Certificate Trust
+   Settings), then `rc ca issue <hostname>`; (b) a public certificate from
+   an operator-run ACME client (e.g. `lego` DNS-01 with a scoped DNS token)
+   — rc hot-reloads replaced cert/key files at handshakes, so renewals need
+   no daemon restart and never reset the exposure gate. Embedded ACME
+   (CertMagic) was evaluated and deferred: it adds ~11 MB and a
+   multi-module dependency graph for a single-hostname tool; revisit only
+   if the external renewal dance proves painful.
 3. **SSH access**: key for the Mac client (`0600`) and the relay host key in
    `known_hosts` (verify the fingerprint out-of-band, or connect once with `ssh`
    after verifying it; `ssh-keyscan` only after verifying the fingerprint).
@@ -620,8 +630,8 @@ to it. Two sub-cases, same gated listener mechanism:
   — that case needs a relay (pattern B or section D).
 - **Forwarded IPv4 (e.g. MAP-E):** `direct_listen` binds the Mac's LAN IPv4
   address, and the router forwards one WAN port from your assigned block to
-  it. Configure the forward manually in the router UI (rc never creates
-  router mappings; UPnP/PCP auto-mapping is intentionally not used).
+  it. Configure the forward manually in the router UI, or opt in to PCP
+  (below) and let rc request a temporary mapping. UPnP is never used.
 
 `direct_listen` requires `tls_cert`/`tls_key`, an `https` `public_url` whose
 host is in `public_hosts`, and `require_pop: true`, and it is mutually
@@ -630,6 +640,30 @@ exclusive with `tls_listen`/`reverse_proxy`. Crucially, the listener is
 `rc expose on`, and `rc expose off` immediately refuses new connections
 (live keep-alive connections and SSE streams are closed immediately). Nothing is
 exposed automatically after a reboot.
+
+**Temporary exposure:** `rc expose on --ttl 8h` auto-disables at the deadline
+(server-enforced, max 30 days, live connections closed immediately). A
+manual `rc expose off` or a fresh `rc expose on` supersedes the timer.
+
+**Dual-stack:** add `"direct_listen_v4": "192.168.1.50:8443"` (the Mac's LAN
+IPv4) next to `direct_listen` on the **same port**; both listeners share the
+one exposure gate, so either family works from whichever network the phone
+is on. An IPv4-only configuration (only `direct_listen_v4`) is also accepted.
+
+**Automatic router mappings (PCP, opt-in):** with `"pcp_enabled": true`,
+`rc expose on` also asks the default gateway (UDP 5351, RFC 6887 MAP) for
+temporary mappings/pinholes for the configured listeners — requested
+lifetimes capped at 30 minutes, renewed while exposed, deleted on
+`rc expose off`, and auto-expiring server-side after a crash. Nothing is
+requested while exposure is off, at daemon startup, or after reboot. PCP
+replies are sanity-checked before use; if the gateway assigns a different
+port, `rc status`/`rc doctor` show the assigned tuple and `public_url` must
+be aligned to it. Probe first with `rc net --pcp` (read-only ANNOUNCE; it
+cannot create mappings). UPnP is deliberately not supported, and NAT-PMP
+fallback is deferred until home-router probes show a NAT-PMP-only gateway.
+Behind MAP-E/CGNAT a PCP mapping only works if the ISP gateway implements
+MAP-aware PCP honouring your assigned port set — verify from the phone on
+cellular, not from the LAN.
 
 Example `~/.rc/config.json` additions (IPv6-direct):
 
@@ -655,6 +689,7 @@ Then:
 rc restart
 rc doctor
 rc net
+rc net --pcp
 rc expose on
 rc pair --qr
 ```
@@ -743,7 +778,11 @@ port in `public_url` (e.g. `https://rc.example.com:8443`) with the usual
 loopback TLS listener config from pattern B plus `"require_pop": true`.
 The relay sees only ciphertext and connection metadata; it terminates no
 TLS and logs no payloads. Rotate the token by changing the environment on
-both sides and restarting both foreground processes.
+both sides and restarting both foreground processes. The connector target
+must be a loopback address unless you pass `--allow-nonloopback-target`
+(a LAN target would make the relay a pivot to that one service). Keep
+`require_pop: true` on the Mac listener in relay deployments too: rc cannot
+distinguish relay-arrived connections from local ones.
 
 ## Daily-use cheat sheet
 
@@ -755,9 +794,11 @@ rc list
 rc run --name myapp -- opencode
 rc pair --qr
 rc pair --replace
-rc expose on
+rc expose on --ttl 8h
 rc expose off
 rc net
+rc net --pcp
+rc ca init rc.example.com
 rc ddns
 rc devices
 rc revoke <device-id-prefix>

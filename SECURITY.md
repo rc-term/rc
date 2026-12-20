@@ -349,6 +349,22 @@ history. Machine-specific configuration and credentials live outside the repo.
     server-issued single-use challenges; no application-layer encryption.
 12. Bounded shutdown/restart (short graceful drain + forced close; hub context)
     does not touch tmux sessions; machine reboot limits documented honestly.
+13. Automatic router mappings are opt-in (`pcp_enabled`) and exist only
+    while exposure is on: RFC 6887 MAP requests to the default gateway with
+    capped lifetimes (<=30m), persisted nonces (0600), epoch-divergence
+    recreation, best-effort delete on expose end, and full sanity checks on
+    unauthenticated LAN replies (exact gateway source, nonce/protocol/port
+    binding, globally routable assigned address, IPv6 assigned==internal).
+    Assigned addresses are never auto-trusted into DNS. UPnP is not
+    supported; NAT-PMP is deferred pending home-router probe evidence.
+14. Exposure TTL is server-enforced with both a monotonic timer and a
+    wall-clock backstop checked at accept time (macOS sleep freezes
+    monotonic timers); the gate starts disabled at every daemon start and
+    after reboot, with or without a TTL. Public and loopback connection
+    budgets are separate semaphores so public floods cannot starve local
+    access. The relay connector refuses non-loopback targets by default
+    and the relay caps pending entries per source IP, so neither side can
+    be turned into a LAN pivot or starved by one flooder.
 
 ## Security test matrix (automated)
 
@@ -365,6 +381,11 @@ history. Machine-specific configuration and credentials live outside the repo.
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
 | Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPChallengeExemptFromGlobalAPILimiter`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
 | Single-owner cap (`max_devices`), Mac-authorized replacement pairing | `TestStoreMaxDevices`, `TestValidateConfigMaxDevices`, `TestDaemonPairMaxDevicesReplace` |
+| Exposure TTL (expiry, stale-timer generation guard, wall-clock sleep backstop), shared dual-stack gate, separate public/loopback budgets | `TestDaemonExposeTTL`, `TestCmdExposeTTLParsing`, `TestGatedListenerWallDeadline`, `TestGatedListenersSharedGate`, `TestDaemonDirectListenExposeGate`, `TestValidateConfigDirectListen` |
+| PCP client (fake-gateway exchange, assigned-address sanity, epoch divergence, nonce persistence, manager lifecycle/delete, unsupported-version handling) | `TestPCPExchangeFakeServer`, `TestPCPValidateAssigned`, `TestPCPEpochInvalid`, `TestPCPNoncesPersist`, `TestPCPManagerLifecycle`, `TestPCPManagerUnsupportedVersion`, `TestPCPSpecsFromConfig`, `FuzzParsePCPResponse` |
+| TLS hot reload (renewal pickup, corrupt replacement keeps previous, expired fails closed), local CA (chain verify, name constraints, key perms) | `TestCertReloaderReloadsAndFailsClosed`, `TestLoadTLSValidation`, `TestLocalCAInitIssueVerify`, `TestLocalCANameConstraints`, `TestCmdCA` |
+| Relay target restriction, per-IP pending cap, bounded relay lines | `TestValidateRelayTarget`, `TestRelayPendingPerIPCap`, `TestReadRelayLineBounded`, `FuzzReadRelayLine` |
+| DNS evidence classes (match/mismatch/absent/error, no reachability claims) | `TestDNSReachability` |
 | Direct listener validation + exposure gate (default off, admin toggle) | `TestValidateConfigDirectListen`, `TestDaemonDirectListenExposeGate` |
 | DDNS provider updates (auth headers, proxied=false, preserve-A, webhook) + change-only loop | `TestCloudflareProviderUpdate`, `TestDesecProviderUpdate`, `TestDuckDNSProviderPreservesA`, `TestWebhookProviderUpdate`, `TestDDNSLoopUpdatesOnlyOnChange`, `TestValidateConfigDDNS` |
 | Opaque relay signal-and-dial (e2e TLS through relay, fingerprint pin, wrong-token rejection) | `TestOpaqueRelaySignalDial` |

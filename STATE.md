@@ -34,6 +34,24 @@
   WebAuthn unlock is
   designed in PLAN.md (Phase C2), not implemented. Home-network acceptance
   pending (see final report checklist).
+- **Automatic networking + public-listener hardening on local branch
+  `feat/auto-net-hardening`** (stacked on `feat/direct-ipv6-relay`; nothing
+  merged/pushed/tagged/published): `rc expose on --ttl` server-enforced
+  expiry (monotonic + wall-clock sleep backstop), dual-stack
+  `direct_listen_v4` behind the same gate with separate public/loopback
+  connection budgets, opt-in gate-bound PCP MAP client (`pcp_enabled`,
+  persisted nonces, sanity-checked replies, `rc net --pcp` probe; NAT-PMP
+  deferred pending probe evidence, UPnP rejected), TLS cert hot-reload for
+  operator-run ACME, local private CA (`rc ca`, single-hostname name
+  constraints, iOS profile), relay loopback-target/per-IP-pending
+  hardening, non-SSE write deadlines, ctx-aware splice, DNS
+  evidence-class reporting. Library candidates evaluated with measured
+  footprints (CertMagic deferred, tailscale portmapper / go-nat-listener /
+  vitalvas/nat-pmp rejected — see PLAN.md). Independent Ember research +
+  Neon High research concurred on the shape; adversarial delta reviews on
+  this branch are the remaining gate before the feature freeze.
+  Home-network (Iliad Fibra) and iPhone acceptance still pending — the
+  maintainer probed from tethering only, which is not representative.
 - **P0 relay-confidentiality implementation on local branch
   `impl/relay-confidentiality` (V1 `main` baseline preserved; nothing
   merged, pushed, tagged or published):** device-bound proof of possession

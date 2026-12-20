@@ -415,11 +415,15 @@ foreground `rc ddns` (Cloudflare/deSEC/DuckDNS/webhook, stable-address
 selection via `rc net`), self-hosted opaque `rc relay` (signal-and-dial,
 fingerprint-pinned control TLS + HMAC auth, token from environment), and
 single-owner `max_devices` with Mac-only replacement (`rc pair --replace`).
-Explicitly not built (both independent research reviews concurred): PCP /
-NAT-PMP / UPnP auto-mapping (no benefit behind MAP-E/CGNAT; unauthenticated
-LAN trust), WebRTC/ICE hole punching for a browser client (needs a
-non-stdlib WebRTC stack + signaling; no traversal guarantee), WireGuard as
-browser transport (requires a VPN app on iOS). An IPv4-only client network
+Explicitly not built (both independent research reviews concurred): UPnP
+auto-mapping (unauthenticated LAN trust, IPv4-only), WebRTC/ICE hole
+punching for a browser client (needs a non-stdlib WebRTC stack +
+signaling; no traversal guarantee), WireGuard as browser transport
+(requires a VPN app on iOS). PCP was initially in this list; the follow-up
+hardening milestone (`feat/auto-net-hardening`, stacked on this branch)
+revisited it with fresh Ember + Neon research and built an opt-in,
+gate-bound MAP-only client instead — see the hardening status below.
+NAT-PMP remains deferred (probe evidence first via `rc net --pcp`). An IPv4-only client network
 cannot reach an IPv6-only server without a relay/translator — documented
 impossibility, not a roadmap item. Review status: independent Ember review
 (CONDITIONAL PASS) and Neon review (BLOCKED) on the first implementation;
@@ -431,6 +435,34 @@ the accept/register race, multi-device `--replace` revocation), followed by
 delta closure reviews. Home-network acceptance (prefix
 stability, CPE IPv6 firewall state, inbound reachability from cellular
 and external Wi-Fi) is pending the maintainer's on-site tests; see STATE.md.
+
+**Hardening milestone status (`feat/auto-net-hardening`, stacked):**
+implemented with regression tests — `rc expose on --ttl DURATION`
+(server-enforced expiry, monotonic timer + wall-clock accept backstop for
+macOS sleep), dual-stack `direct_listen_v4` sharing one gate (same port,
+separate public/loopback connection budgets), opt-in PCP MAP client bound
+to the gate (`pcp_enabled`; <=30m lifetimes, persisted nonces, epoch
+divergence recreation, sanity-checked replies, `rc net --pcp` read-only
+probe), cert hot-reload for operator-run ACME (lego/certbot files picked
+up at handshakes; corrupt replacement keeps previous, expired fails
+closed), local private CA (`rc ca init [hostname]` with single-hostname
+name constraints, `rc ca issue`, iOS profile), relay hardening
+(loopback-only connector target unless `--allow-nonloopback-target`,
+per-source-IP pending cap), non-SSE write deadlines, ctx-aware splice
+cancellation, DNS evidence-class reporting in `rc net`/`rc doctor`, and
+Go fuzz seeds for the relay-line and PCP parsers. Library evaluation
+(measured dependency graphs/binary sizes, both reviewers concurred):
+CertMagic deferred (~11 MB linked vs 2.3 MB hello-world, 31-module graph,
+go>=1.26 requirement — revisit if external renewal proves painful);
+`tailscale.com/portmapper` rejected (388-553 module graph, eventbus/
+netmon lifecycle, UDP-only PCP); `go-i2p/go-nat-listener` rejected
+(IPv4-only, no PCP); `vitalvas/nat-pmp` rejected (no LICENSE, internal/
+packages, Linux-only); Caddy-as-gateway documented as viable-but-third
+(access-log cookie/URI leakage trap, admin API must be disabled, custom
+xcaddy build needed for DNS providers, exposure-off becomes a second
+process to stop). NAT-PMP client deferred until `rc net --pcp` shows a
+NAT-PMP-only gateway on the home router. Feature freeze after this
+milestone until home-network + iPhone acceptance.
 
 ## Phase C2 — WebAuthn unlock lock (designed, not implemented)
 
