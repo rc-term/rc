@@ -934,8 +934,9 @@ def run_pop_e2e(tmp, repo, ws):
         check("pop: tampered enrollment does not redirect to app", bool(still_pair), still_pair)
 
         # Fresh pair link for the happy path (the tampered attempt consumed
-        # the first enrollment server-side).
-        pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
+        # the first enrollment server-side, filling the single-owner slot,
+        # so the retry pairs with --replace).
+        pair_out = subprocess.run([rc_bin, "pair", "--replace"], env=env, check=True,
                                   capture_output=True, text=True).stdout
         for line in pair_out.splitlines():
             if "/pair/" in line and "#" in line:
