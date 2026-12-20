@@ -163,6 +163,39 @@ func prepareSocket(path string) error {
 type gatedListener struct {
 	ln      net.Listener
 	enabled atomic.Bool
+
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+// trackedConn unregisters itself from the gate on close so SetEnabled
+// (false) can terminate every live connection, including keep-alive
+// HTTP connections and open SSE streams.
+type trackedConn struct {
+	net.Conn
+	g    *gatedListener
+	once sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { c.g.unregister(c) })
+	return err
+}
+
+func (g *gatedListener) register(c net.Conn) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.conns == nil {
+		g.conns = map[net.Conn]struct{}{}
+	}
+	g.conns[c] = struct{}{}
+}
+
+func (g *gatedListener) unregister(c net.Conn) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.conns, c)
 }
 
 func (g *gatedListener) Accept() (net.Conn, error) {
@@ -172,7 +205,9 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		if g.enabled.Load() {
-			return c, nil
+			tc := &trackedConn{Conn: c, g: g}
+			g.register(tc)
+			return tc, nil
 		}
 		_ = c.Close()
 		time.Sleep(100 * time.Millisecond)
@@ -183,6 +218,20 @@ func (g *gatedListener) Close() error   { return g.ln.Close() }
 func (g *gatedListener) Addr() net.Addr { return g.ln.Addr() }
 func (g *gatedListener) SetEnabled(on bool) {
 	g.enabled.Store(on)
+	if !on {
+		// Exposure off is immediate: close every tracked connection
+		// (keep-alive requests, SSE streams) instead of letting them
+		// run until idle timeout.
+		g.mu.Lock()
+		live := make([]net.Conn, 0, len(g.conns))
+		for c := range g.conns {
+			live = append(live, c)
+		}
+		g.mu.Unlock()
+		for _, c := range live {
+			_ = c.Close()
+		}
+	}
 }
 func (g *gatedListener) Enabled() bool { return g.enabled.Load() }
 

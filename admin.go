@@ -344,15 +344,24 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			replaced := ""
-			if atLimit && req.Replace {
-				if oldest, ok := d.store.OldestActiveDevice(); ok && d.web != nil {
+			if atLimit && req.Replace && d.web != nil {
+				// Revoke until a slot is actually free: max_devices may
+				// have been lowered since devices were enrolled, so one
+				// revocation may not be enough.
+				ids := []string{}
+				for guard := 0; guard < 1000 && d.store.ActiveDeviceCount() >= d.cfg.MaxDevices; guard++ {
+					oldest, ok := d.store.OldestActiveDevice()
+					if !ok {
+						break
+					}
 					if _, rerr := d.web.RevokeDevice(oldest.ID); rerr != nil {
 						writeAdminError(w, rerr)
 						return
 					}
-					replaced = oldest.ID
+					ids = append(ids, oldest.ID)
 					d.logger.Printf("device replaced for pairing: %s", oldest.ID)
 				}
+				replaced = strings.Join(ids, ",")
 			}
 			base := strings.TrimRight(d.cfg.PublicURL, "/")
 			// The Mac public identity key rides in the URL fragment next to

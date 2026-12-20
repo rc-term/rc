@@ -177,7 +177,10 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			if cfgValid && st.RequirePoP != cfg.RequirePoP {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon require_pop=%v but config require_pop=%v; run rc restart to apply", st.RequirePoP, cfg.RequirePoP))
 			}
-			if cfgValid && cfg.DirectListen != "" {
+			if cfgValid && st.DirectListen != cfg.DirectListen {
+				r.line("WARN", "config drift", fmt.Sprintf("running daemon direct_listen=%q but config direct_listen=%q; run rc restart to apply", st.DirectListen, cfg.DirectListen))
+			}
+			if st.DirectListen != "" {
 				lvl := "OK"
 				state := "disabled"
 				if st.Exposed {

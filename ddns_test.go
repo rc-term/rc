@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,18 +100,44 @@ func TestDesecProviderUpdate(t *testing.T) {
 	if err := p.update(context.Background(), "rc.example.com", "", "2001:db8::5"); err != nil {
 		t.Fatal(err)
 	}
-	if gotPath != "/rrsets/example.com/rc/AAAA/" {
+	// Real deSEC API shape: /domains/{domain}/rrsets/{subname}/{type}/
+	if gotPath != "/domains/example.com/rrsets/rc/AAAA/" {
 		t.Fatalf("path=%q", gotPath)
 	}
 	if gotAuth != "Token dtok" {
 		t.Fatalf("auth=%q", gotAuth)
 	}
 	recs, _ := gotBody["records"].([]any)
-	if len(recs) != 1 || recs[0] != "2001:db8::5 60" {
-		t.Fatalf("records=%v", gotBody["records"])
+	if len(recs) != 1 || recs[0] != "2001:db8::5" {
+		t.Fatalf("records=%v want bare IP", gotBody["records"])
 	}
-	if _, _, err := desecSplit("localhost"); err == nil {
+	if gotBody["ttl"] != float64(3600) {
+		t.Fatalf("ttl=%v want separate 3600 field", gotBody["ttl"])
+	}
+	if gotBody["subname"] != "rc" || gotBody["type"] != "AAAA" {
+		t.Fatalf("body subname/type=%v/%v", gotBody["subname"], gotBody["type"])
+	}
+	// Apex: "@" in the URL path, empty subname in the JSON body.
+	if err := p.update(context.Background(), "example.com", "", "2001:db8::6"); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/domains/example.com/rrsets/@/AAAA/" {
+		t.Fatalf("apex path=%q", gotPath)
+	}
+	if gotBody["subname"] != "" {
+		t.Fatalf("apex body subname=%v want empty", gotBody["subname"])
+	}
+	if _, _, err := desecSplit("localhost", ""); err == nil {
 		t.Fatal("single-label hostname accepted by desecSplit")
+	}
+	if dom, sub, err := desecSplit("rc.host.dedyn.io", "host.dedyn.io"); err != nil || dom != "host.dedyn.io" || sub != "rc" {
+		t.Fatalf("zone split=%q/%q err=%v", dom, sub, err)
+	}
+	if dom, sub, err := desecSplit("host.dedyn.io", "host.dedyn.io"); err != nil || dom != "host.dedyn.io" || sub != "" {
+		t.Fatalf("zone apex split=%q/%q err=%v", dom, sub, err)
+	}
+	if _, _, err := desecSplit("other.example.com", "host.dedyn.io"); err == nil {
+		t.Fatal("hostname outside configured zone accepted")
 	}
 }
 
@@ -271,6 +298,95 @@ func TestDDNSLoopUpdatesOnlyOnChange(t *testing.T) {
 	}
 }
 
+type recordingFullProvider struct {
+	mu    sync.Mutex
+	calls [][2]string
+}
+
+func (p *recordingFullProvider) name() string             { return "fakefull" }
+func (p *recordingFullProvider) publishAllFamilies() bool { return true }
+func (p *recordingFullProvider) update(_ context.Context, _, v4, v6 string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, [2]string{v4, v6})
+	return nil
+}
+func (p *recordingFullProvider) snapshot() [][2]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([][2]string(nil), p.calls...)
+}
+
+func TestDDNSLoopFullFamilyProvider(t *testing.T) {
+	prov := &recordingFullProvider{}
+	var v6 atomic.Value
+	v6.Store("2001:db8::1")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ddnsLoop(ctx, ddnsDeps{
+			provider: prov,
+			hostname: "rc.example.com",
+			interval: 15 * time.Millisecond,
+			addrs: func(context.Context) (string, string) {
+				return "203.0.113.9", v6.Load().(string)
+			},
+			logf: func(string, ...any) {},
+		})
+	}()
+	waitCalls := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for len(prov.snapshot()) < n && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitCalls(1)
+	v6.Store("2001:db8::2")
+	waitCalls(2)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ddnsLoop did not stop on cancel")
+	}
+	calls := prov.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("calls=%v want 2", calls)
+	}
+	if calls[1] != [2]string{"203.0.113.9", "2001:db8::2"} {
+		t.Fatalf("call1=%v want full pair (ipv4 must not be stripped for full-family providers)", calls[1])
+	}
+}
+
+func TestWebhookRedirectRefusedAndScrubbed(t *testing.T) {
+	var targetHit atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(200)
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/landed?k=SECRETZZZ", http.StatusFound)
+	}))
+	defer srv.Close()
+	p, err := newDDNSProvider(DDNSConfig{Provider: "webhook", Hostname: "rc.example.com", WebhookURL: srv.URL + "/hook?k=SECRETZZZ"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.update(context.Background(), "rc.example.com", "", "2001:db8::5")
+	if err == nil {
+		t.Fatal("redirected webhook update succeeded, want refusal")
+	}
+	if targetHit.Load() {
+		t.Fatal("redirect target was contacted")
+	}
+	if strings.Contains(err.Error(), "SECRETZZZ") {
+		t.Fatalf("webhook secret leaked into error: %v", err)
+	}
+}
+
 func TestValidateConfigDDNS(t *testing.T) {
 	mk := func(d *DDNSConfig) Config {
 		c := DefaultConfig()
@@ -282,7 +398,7 @@ func TestValidateConfigDDNS(t *testing.T) {
 		c.DDNS = d
 		return c
 	}
-	good := &DDNSConfig{Provider: "cloudflare", Hostname: "rc.example.com", Token: "t", ZoneID: "z"}
+	good := &DDNSConfig{Provider: "cloudflare", Hostname: "rc.example.com", Token: "t", ZoneID: "0123456789abcdef0123456789abcdef"}
 	if err := ValidateConfig(mk(good)); err != nil {
 		t.Fatalf("valid cloudflare ddns rejected: %v", err)
 	}
@@ -296,11 +412,20 @@ func TestValidateConfigDDNS(t *testing.T) {
 		{Provider: "webhook", Hostname: "rc.example.com", WebhookURL: "https://user:pass@hooks.example.com/x"},
 		{Provider: "duckdns", Hostname: "rc.example.com", Token: "t", PollInterval: "1s"},
 		{Provider: "duckdns", Hostname: "rc.example.com", Token: "bad\ntoken"},
+		{Provider: "cloudflare", Hostname: "rc.example.com", Token: "t", ZoneID: ".."},
+		{Provider: "cloudflare", Hostname: "rc.example.com", Token: "t", ZoneID: "zone..id"},
+		{Provider: "duckdns", Hostname: "a..example.com", Token: "t"},
+		{Provider: "desec", Hostname: "rc.example.com", Token: "t", Zone: ".."},
 	}
 	for i, b := range bads {
 		if err := ValidateConfig(mk(b)); err == nil {
 			t.Errorf("bad ddns #%d (%s) accepted", i, b.Provider)
 		}
+	}
+	// Explicit deSEC zone within the hostname is allowed.
+	okDesec := &DDNSConfig{Provider: "desec", Hostname: "rc.example.com", Token: "t", Zone: "example.com"}
+	if err := ValidateConfig(mk(okDesec)); err != nil {
+		t.Errorf("desec with explicit zone rejected: %v", err)
 	}
 	// Loopback webhook over http is allowed.
 	okHook := &DDNSConfig{Provider: "webhook", Hostname: "rc.example.com", WebhookURL: "http://127.0.0.1:9000/hook"}

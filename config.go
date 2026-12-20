@@ -92,9 +92,22 @@ type DDNSConfig struct {
 	Hostname     string `json:"hostname"`
 	Token        string `json:"token,omitempty"`
 	ZoneID       string `json:"zone_id,omitempty"`      // cloudflare only
+	Zone         string `json:"zone,omitempty"`         // desec only: zone domain when it differs from the last two hostname labels (e.g. a dedicated subdomain zone)
 	WebhookURL   string `json:"webhook_url,omitempty"`  // webhook only
 	PublishIPv4  bool   `json:"publish_ipv4,omitempty"` // publish egress-discovered A record
 	PollInterval string `json:"poll_interval,omitempty"`
+}
+
+func validZoneIDChars(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') && r != '-' && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateDDNSConfig(d *DDNSConfig, hosts map[string]struct{}, pubHost string) error {
@@ -119,12 +132,17 @@ func validateDDNSConfig(d *DDNSConfig, hosts map[string]struct{}, pubHost string
 		if d.Token == "" || d.ZoneID == "" {
 			return errors.New("ddns cloudflare requires token and zone_id (Zone:DNS:Edit scoped token)")
 		}
-		if hasControl(d.ZoneID) || len(d.ZoneID) > 128 {
+		if len(d.ZoneID) > 64 || !validZoneIDChars(d.ZoneID) {
 			return errors.New("ddns.zone_id is invalid")
 		}
 	case "desec", "duckdns":
 		if d.Token == "" {
 			return errors.New("ddns " + d.Provider + " requires token")
+		}
+		if d.Provider == "desec" && d.Zone != "" {
+			if _, err := normalizeHostname(d.Zone); err != nil {
+				return fmt.Errorf("invalid ddns.zone: %w", err)
+			}
 		}
 	case "webhook":
 		if d.WebhookURL == "" {
@@ -418,6 +436,11 @@ func normalizeHostname(host string) (string, error) {
 	if strings.ContainsAny(host, "\x00") {
 		return "", errors.New("invalid hostname")
 	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return "", fmt.Errorf("invalid hostname %q", host)
+		}
+	}
 	return host, nil
 }
 
@@ -524,6 +547,9 @@ func ValidateConfig(cfg Config) error {
 		if _, err := normalizeHostname(pubHost); err != nil {
 			return err
 		}
+	}
+	if cfg.DirectListen != "" && (u.Scheme != "https" || isLoopbackHostname(pubHost)) {
+		return errors.New("direct_listen requires an https public_url with a non-loopback host")
 	}
 	if cfg.DDNS != nil {
 		if err := validateDDNSConfig(cfg.DDNS, hosts, pubHost); err != nil {

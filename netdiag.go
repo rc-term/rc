@@ -21,6 +21,7 @@ type ifaceAddr struct {
 	IP      net.IP
 	Up      bool // interface administratively up (darwin parser; fallback skips down ifaces)
 	Temp    bool // temporary/privacy address (macOS flags, when known)
+	Bad     bool // deprecated/tentative/duplicated/detached (macOS flags): never publish
 	Stable  bool // known non-temporary
 	Unknown bool // classification unavailable (non-darwin fallback)
 }
@@ -154,6 +155,8 @@ func parseIfconfigOutput(out string) []ifaceAddr {
 			switch f {
 			case "temporary":
 				a.Temp = true
+			case "deprecated", "tentative", "duplicated", "detached":
+				a.Bad = true
 			case "secured", "static":
 				a.Stable = true
 			}
@@ -174,7 +177,7 @@ func parseIfconfigOutput(out string) []ifaceAddr {
 func stableGlobalIPv6(addrs []ifaceAddr) []net.IP {
 	var out []net.IP
 	for _, a := range addrs {
-		if !a.Up || a.IP.To4() != nil || !isGlobalIPv6(a.IP) || a.Temp {
+		if !a.Up || a.IP.To4() != nil || !isGlobalIPv6(a.IP) || a.Temp || a.Bad {
 			continue
 		}
 		out = append(out, a.IP)
@@ -219,7 +222,9 @@ func discoverEgress(ctx context.Context, url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -71,33 +72,73 @@ func readRelayLine(r *bufio.Reader) (string, error) {
 	}
 }
 
-func writeRelayLine(w io.Writer, mu *sync.Mutex, line string) error {
+func writeRelayLine(conn net.Conn, mu *sync.Mutex, line string) error {
 	mu.Lock()
 	defer mu.Unlock()
-	_, err := io.WriteString(w, line+"\n")
+	// A stalled control connection must not block the writer forever
+	// while holding wmu (all stream setups serialize on it).
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := io.WriteString(conn, line+"\n")
+	_ = conn.SetWriteDeadline(time.Time{})
 	return err
 }
 
-// spliceRelays copies bidirectionally with idle deadlines and true
-// half-close propagation: EOF in one direction CloseWrites the peer and
-// the other direction keeps flowing until its own EOF/idle; both conns
-// are closed only after both directions finish.
+// bufferedConn drains bytes already read into a bufio.Reader past the
+// handshake line before reading more from the underlying connection, so
+// pipelined stream bytes are never silently dropped at splice time.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func validRelayStreamID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+// spliceRelays copies bidirectionally with true half-close propagation:
+// EOF in one direction CloseWrites the peer and the other direction
+// keeps flowing until its own EOF/idle; both conns close only after both
+// directions finish. Idleness is tracked across BOTH directions: rc
+// streams are unidirectional (SSE server→phone), so a per-direction read
+// deadline would kill a healthy stream whose request direction is idle
+// while output flows the other way. Reads poll in short slices and stop
+// only when neither direction has moved for the full idle window.
 func spliceRelays(a, b net.Conn, idle time.Duration) {
+	var lastActivity atomic.Int64 // unix nano of last successful read/write either way
+	lastActivity.Store(time.Now().UnixNano())
+	touch := func() { lastActivity.Store(time.Now().UnixNano()) }
+	idleSince := func() bool {
+		return time.Since(time.Unix(0, lastActivity.Load())) >= idle
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	copyDir := func(dst, src net.Conn) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		for {
-			_ = src.SetReadDeadline(time.Now().Add(idle))
+			slice := idle
+			if slice > 30*time.Second {
+				slice = 30 * time.Second
+			}
+			_ = src.SetReadDeadline(time.Now().Add(slice))
 			n, err := src.Read(buf)
 			if n > 0 {
+				touch()
 				_ = dst.SetWriteDeadline(time.Now().Add(idle))
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					break
 				}
-			}
-			if err != nil {
+				touch()
+			} else if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && !idleSince() {
+					continue // peer direction is active; keep waiting
+				}
 				break
 			}
 		}
@@ -137,7 +178,7 @@ type relayServer struct {
 	pending       map[string]*relayPending
 	streams       int
 	controlConn   net.Conn
-	controlWriter io.Writer
+	controlWriter net.Conn
 	controlMu     *sync.Mutex
 }
 
@@ -150,6 +191,9 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 	}
 	if opts.idleTimeout <= 0 {
 		opts.idleTimeout = 5 * time.Minute
+	}
+	if err := validateTLSPrivateKey(opts.keyFile); err != nil {
+		return err
 	}
 	cert, err := tls.LoadX509KeyPair(opts.certFile, opts.keyFile)
 	if err != nil {
@@ -208,7 +252,7 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 
 func (s *relayServer) handlePublic(conn net.Conn) {
 	s.mu.Lock()
-	if s.controlConn == nil || len(s.pending) >= relayMaxPending || s.streams >= relayMaxStreams {
+	if s.controlConn == nil || s.streams+len(s.pending) >= relayMaxStreams {
 		s.mu.Unlock()
 		_ = conn.Close()
 		return
@@ -266,6 +310,11 @@ func (s *relayServer) handleControl(conn net.Conn) {
 		}
 		s.mu.Lock()
 		p, ok := s.pending[id]
+		// Re-check the combined cap at promotion: pending entries
+		// admitted earlier must not push active streams past the max.
+		if ok && s.streams >= relayMaxStreams {
+			ok = false // leave pending; its timer expires it
+		}
 		if ok {
 			delete(s.pending, id)
 			s.streams++
@@ -276,7 +325,7 @@ func (s *relayServer) handleControl(conn net.Conn) {
 		}
 		p.timer.Stop()
 		_ = conn.SetDeadline(time.Time{})
-		spliceRelays(p.conn, conn, s.opts.idleTimeout)
+		spliceRelays(p.conn, &bufferedConn{Conn: conn, r: r}, s.opts.idleTimeout)
 		s.mu.Lock()
 		s.streams--
 		s.mu.Unlock()
@@ -405,9 +454,14 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 				return
 			}
 			defer conn.Close()
+			done := make(chan struct{})
+			defer close(done)
 			go func() {
-				<-ctx.Done()
-				_ = conn.Close()
+				select {
+				case <-ctx.Done():
+					_ = conn.Close()
+				case <-done:
+				}
 			}()
 			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 			if _, err := io.WriteString(conn, "HELLO control\n"); err != nil {
@@ -440,11 +494,15 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 				}
 				if strings.HasPrefix(line, "OPEN ") {
 					id := strings.TrimSpace(strings.TrimPrefix(line, "OPEN "))
+					if !validRelayStreamID(id) {
+						logf("relay connect: ignoring malformed stream id")
+						continue
+					}
 					select {
 					case streamSem <- struct{}{}:
 						go func() {
 							defer func() { <-streamSem }()
-							opts.handleOpen(id)
+							opts.handleOpen(ctx, id)
 						}()
 					default:
 						logf("relay connect: dropping stream %s (at capacity)", id)
@@ -472,8 +530,12 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 	}
 }
 
-func (o relayConnectOptions) handleOpen(id string) {
-	targetConn, err := net.DialTimeout("tcp", o.target, relayDialTimeout)
+func (o relayConnectOptions) handleOpen(ctx context.Context, id string) {
+	if !validRelayStreamID(id) {
+		return
+	}
+	var dialer net.Dialer
+	targetConn, err := dialer.DialContext(ctx, "tcp", o.target)
 	if err != nil {
 		if o.logf != nil {
 			o.logf("relay stream %s: target dial: %v", id, err)
@@ -486,7 +548,10 @@ func (o relayConnectOptions) handleOpen(id string) {
 		return
 	}
 	mac := relayHexMAC(o.token, "rc-relay-stream\n"+id)
-	if _, err := io.WriteString(streamConn, "HELLO stream "+id+" "+mac+"\n"); err != nil {
+	_ = streamConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, werr := io.WriteString(streamConn, "HELLO stream "+id+" "+mac+"\n")
+	_ = streamConn.SetWriteDeadline(time.Time{})
+	if werr != nil {
 		_ = streamConn.Close()
 		_ = targetConn.Close()
 		return
@@ -563,6 +628,10 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil || flags["relay"] == "" || flags["fingerprint"] == "" {
 		fmt.Fprintf(stderr, "rc: usage: rc relay connect --relay HOST:PORT --fingerprint HEX [--target 127.0.0.1:8788] [--token-env NAME]\n")
+		return 2
+	}
+	if fb, err := hex.DecodeString(flags["fingerprint"]); err != nil || len(fb) != 32 {
+		fmt.Fprintf(stderr, "rc: --fingerprint must be the 64-character hex SHA-256 fingerprint of the relay certificate\n")
 		return 2
 	}
 	token, err := relayTokenFromEnv(flags["token-env"])

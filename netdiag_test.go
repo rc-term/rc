@@ -64,10 +64,11 @@ func TestParseIfconfigOutput(t *testing.T) {
 		"\tinet 192.168.1.50 netmask 0xffffff00 broadcast 192.168.1.255\n" +
 		"\tinet6 2606:4700:4700::1111 prefixlen 64 autoconf secured\n" +
 		"\tinet6 2606:4700:4700::2222 prefixlen 64 autoconf temporary\n" +
+		"\tinet6 2606:4700:4700::4444 prefixlen 64 autoconf secured deprecated\n" +
 		"en3: flags=8823<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n" +
 		"\tinet6 2606:4700:4700::3333 prefixlen 64 autoconf secured\n"
 	addrs := parseIfconfigOutput(out)
-	if len(addrs) != 4 {
+	if len(addrs) != 5 {
 		t.Fatalf("parsed=%d want 4: %+v", len(addrs), addrs)
 	}
 	byIP := map[string]ifaceAddr{}
@@ -79,6 +80,9 @@ func TestParseIfconfigOutput(t *testing.T) {
 	}
 	if a := byIP["2606:4700:4700::2222"]; !a.Up || a.Stable || !a.Temp {
 		t.Errorf("temporary addr misclassified: %+v", a)
+	}
+	if a := byIP["2606:4700:4700::4444"]; !a.Bad {
+		t.Errorf("deprecated addr not flagged Bad: %+v", a)
 	}
 	if a := byIP["2606:4700:4700::3333"]; a.Up {
 		t.Errorf("down-interface addr marked up: %+v", a)

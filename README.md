@@ -719,6 +719,7 @@ On the relay host (once; token in the environment, never in argv/logs):
 
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout relay-key.pem -out relay-cert.pem -days 3650 -subj "/CN=relay.example.com"
+chmod 600 relay-key.pem
 export RC_RELAY_TOKEN="choose-a-long-random-token"
 rc relay serve --public-listen 0.0.0.0:8443 --control-listen 0.0.0.0:9443 --tls-cert relay-cert.pem --tls-key relay-key.pem
 ```

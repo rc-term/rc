@@ -303,10 +303,14 @@ history. Machine-specific configuration and credentials live outside the repo.
    content-type, invalid IDs/keys/config/state, loose file/key permissions,
    trailing config/state data, or unknown session/share identity; missing and
    forbidden sessions both return 404.
-2. All network listeners bind literal loopback (`127.0.0.1`/`::1`), verified after
-   bind; plain HTTP accepts loopback Host names only; public Host names require
-   the TLS listener; local admin only on filesystem-protected Unix socket with a
-   daemon flock.
+2. Default network listeners bind literal loopback (`127.0.0.1`/`::1`), verified
+   after bind; the only exceptions are explicit opt-ins: `direct_listen`
+   (one gated public TLS listener that starts **disabled** on every daemon
+   start and serves nothing until `rc expose on`; `rc expose off` also closes
+   live keep-alive/SSE connections) and `rc relay serve` (opaque TCP splicer
+   that never terminates TLS). Plain HTTP accepts loopback Host names only;
+   public Host names require the TLS listener; local admin only on
+   filesystem-protected Unix socket with a daemon flock.
 3. Session identity is pinned (tmux server PID + session ID + creation time + name)
    and authorization is rechecked live before capture/paste/keys and on each poll;
    `rc run` shares the exact captured identity, never a re-resolved name.
@@ -335,7 +339,10 @@ history. Machine-specific configuration and credentials live outside the repo.
     lines, tmux timeout, write deadlines, rate limits, channel size 1 latest-wins,
     state/config/env/cover limits.
 11. TLS only via stdlib with MinVersion TLS 1.3, validated key/cert/host coverage,
-    private key regular/current-owner/no group/world bits, no `InsecureSkipVerify`;
+    private key regular/current-owner/no group/world bits, no `InsecureSkipVerify`
+    (single exception: the opaque-relay connector pins the relay certificate by
+    SHA-256 fingerprint via `VerifyPeerCertificate`, still enforcing the
+    CertificateVerify proof of key possession);
     external OpenSSH instructions require strict host checking/BatchMode. No custom
     cryptographic protocol: TLS from stdlib, Ed25519 (pair-time Mac identity) and
     ECDSA P-256 (device proof of possession) from stdlib/WebCrypto with

@@ -345,7 +345,7 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if resp.Exposed {
 		state = "ENABLED (direct listener accepting connections)"
 	}
-	fmt.Fprintf(stdout, "direct IPv6 exposure %s\n", state)
+	fmt.Fprintf(stdout, "direct exposure %s\n", state)
 	return 0
 }
 

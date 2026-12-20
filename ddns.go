@@ -47,7 +47,7 @@ func newDDNSProvider(d DDNSConfig) (ddnsProvider, error) {
 	case "cloudflare":
 		return &cloudflareProvider{base: "https://api.cloudflare.com/client/v4", token: d.Token, zoneID: d.ZoneID, client: client}, nil
 	case "desec":
-		return &desecProvider{base: "https://desec.io/api/v1", token: d.Token, client: client}, nil
+		return &desecProvider{base: "https://desec.io/api/v1", token: d.Token, zone: d.Zone, client: client}, nil
 	case "duckdns":
 		return &duckdnsProvider{base: "https://www.duckdns.org", token: d.Token, client: client}, nil
 	case "webhook":
@@ -150,34 +150,52 @@ func (p *cloudflareProvider) write(ctx context.Context, method, u string, payloa
 
 type desecProvider struct {
 	base, token string
+	zone        string // explicit zone domain; empty = last two hostname labels
 	client      *http.Client
 }
 
 func (p *desecProvider) name() string { return "desec" }
 
-func desecSplit(hostname string) (domain, subname string, err error) {
+// desecSplit maps a hostname to its deSEC zone domain and subname. The
+// real API lives under /domains/{domain}/rrsets/{subname}/{type}/ with
+// the TTL as a separate field (min 3600); the apex subname is empty in
+// JSON and "@" in the URL path.
+func desecSplit(hostname, zone string) (domain, subname string, err error) {
+	if zone != "" {
+		if hostname == zone {
+			return zone, "", nil
+		}
+		if strings.HasSuffix(hostname, "."+zone) {
+			return zone, strings.TrimSuffix(hostname, "."+zone), nil
+		}
+		return "", "", fmt.Errorf("desec hostname %q is not within zone %q", hostname, zone)
+	}
 	labels := strings.Split(hostname, ".")
 	if len(labels) < 2 {
 		return "", "", fmt.Errorf("desec requires a hostname with at least two labels")
 	}
 	domain = strings.Join(labels[len(labels)-2:], ".")
 	if len(labels) == 2 {
-		return domain, "@", nil
+		return domain, "", nil
 	}
 	return domain, strings.Join(labels[:len(labels)-2], "."), nil
 }
 
 func (p *desecProvider) update(ctx context.Context, hostname, ipv4, ipv6 string) error {
-	domain, subname, err := desecSplit(hostname)
+	domain, subname, err := desecSplit(hostname, p.zone)
 	if err != nil {
 		return err
+	}
+	pathSubname := subname
+	if pathSubname == "" {
+		pathSubname = "@"
 	}
 	put := func(rtype, ip string) error {
 		if ip == "" {
 			return nil
 		}
-		u := fmt.Sprintf("%s/rrsets/%s/%s/%s/", p.base, url.PathEscape(domain), url.PathEscape(subname), rtype)
-		payload, _ := json.Marshal(map[string]any{"records": []string{ip + " 60"}})
+		u := fmt.Sprintf("%s/domains/%s/rrsets/%s/%s/", p.base, url.PathEscape(domain), url.PathEscape(pathSubname), rtype)
+		payload, _ := json.Marshal(map[string]any{"subname": subname, "type": rtype, "ttl": 3600, "records": []string{ip}})
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(payload))
 		req.Header.Set("Authorization", "Token "+p.token)
 		req.Header.Set("Content-Type", "application/json")
@@ -207,6 +225,11 @@ type duckdnsProvider struct {
 
 func (p *duckdnsProvider) name() string { return "duckdns" }
 
+// publishAllFamilies: DuckDNS overwrites the omitted family with its
+// own detection, so the watcher loop always passes the full desired
+// (ipv4, ipv6) pair instead of changed-only families.
+func (p *duckdnsProvider) publishAllFamilies() bool { return true }
+
 func (p *duckdnsProvider) update(ctx context.Context, hostname, ipv4, ipv6 string) error {
 	sub := hostname
 	if i := strings.Index(hostname, "."); i > 0 {
@@ -229,8 +252,9 @@ func (p *duckdnsProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 		// seed the A record.
 		preserve := p.lastIPv4
 		if preserve == "" {
-			if ips, err := net.LookupIP(hostname); err == nil {
-				for _, ip := range ips {
+			if ips, err := net.DefaultResolver.LookupIPAddr(ctx, hostname); err == nil {
+				for _, ipa := range ips {
+					ip := ipa.IP
 					if ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 						preserve = ip.String()
 						break
@@ -300,6 +324,12 @@ func (p *webhookProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 
 // --- Watcher loop --------------------------------------------------------
 
+// fullFamilyProvider opts out of changed-only family stripping in
+// ddnsLoop: the provider always receives the full desired pair.
+type fullFamilyProvider interface {
+	publishAllFamilies() bool
+}
+
 type ddnsDeps struct {
 	provider ddnsProvider
 	hostname string
@@ -311,6 +341,10 @@ type ddnsDeps struct {
 func ddnsLoop(ctx context.Context, d ddnsDeps) {
 	var lastV4, lastV6 string
 	haveLast := false
+	fullFamily := false
+	if fp, ok := d.provider.(fullFamilyProvider); ok && fp.publishAllFamilies() {
+		fullFamily = true
+	}
 	backoff := 5 * time.Second
 	delay := time.Duration(0)
 	for {
@@ -336,9 +370,10 @@ func ddnsLoop(ctx context.Context, d ddnsDeps) {
 			delay = d.interval
 			continue
 		}
-		// Only publish changed families (empty = untouched at provider).
+		// Only publish changed families (empty = untouched at provider),
+		// unless the provider needs the full pair every update.
 		pub4, pub6 := v4, v6
-		if haveLast {
+		if haveLast && !fullFamily {
 			if pub4 == lastV4 {
 				pub4 = ""
 			}
@@ -403,8 +438,10 @@ func cmdDDNS(paths Paths, args []string, stdout, stderr io.Writer) int {
 			v6 = stable[0].String()
 		}
 		if cfg.DDNS.PublishIPv4 {
-			if ip, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil && net.ParseIP(ip).To4() != nil {
-				v4 = ip
+			if s, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil {
+				if ip := net.ParseIP(s); ip != nil && ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() {
+					v4 = s
+				}
 			}
 		}
 		return v4, v6

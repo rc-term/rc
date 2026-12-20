@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -111,6 +112,20 @@ func TestOpaqueRelaySignalDial(t *testing.T) {
 	}
 	if !strings.Contains(body, "CANARY-RELAY-OK") {
 		t.Fatalf("body=%q want canary", body)
+	}
+	// Opacity proof: the phone's TLS peer certificate is the target's,
+	// not the relay's — the relay spliced raw TLS end to end.
+	resp, err := phone.Get("https://" + publicAddr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+		t.Fatal("no TLS peer certificate observed by phone")
+	}
+	if !bytes.Equal(resp.TLS.PeerCertificates[0].Raw, target.Certificate().Raw) {
+		t.Fatal("phone TLS terminated at the relay, not at the target")
 	}
 
 	// Wrong-token connector: phone traffic must fail (no authenticated
@@ -233,6 +248,95 @@ func TestSpliceHalfClose(t *testing.T) {
 	}
 	if string(resp) != "PONG:PING" {
 		t.Fatalf("half-close response=%q want PONG:PING (response lost after CloseWrite)", resp)
+	}
+}
+
+func TestSpliceUnidirectionalSurvives(t *testing.T) {
+	// Server-to-client only flow (like SSE): the request direction stays
+	// idle far beyond idleTimeout while data flows the other way. The
+	// shared-activity splice must not kill the stream.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	go func() {
+		c, err := backendLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for i := 0; i < 8; i++ {
+			time.Sleep(80 * time.Millisecond)
+			if _, err := c.Write([]byte("chunk")); err != nil {
+				return
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}()
+	backendConn, err := net.Dial("tcp", backendLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frontLn.Close()
+	go func() {
+		c, err := frontLn.Accept()
+		if err != nil {
+			return
+		}
+		spliceRelays(c, backendConn, 300*time.Millisecond)
+	}()
+	client, err := net.Dial("tcp", frontLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	if string(got) != strings.Repeat("chunk", 8) {
+		t.Fatalf("unidirectional stream truncated: got %d bytes want %d", len(got), 5*8)
+	}
+}
+
+func TestRelayRejectsBadStreamMAC(t *testing.T) {
+	cert := makeTestCert(t, []string{"relay.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	fp := certFingerprintHex(t, cert.certPath)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readyCh := make(chan [2]string, 1)
+	go func() {
+		_ = runRelayServe(ctx, relayOptions{
+			publicListen: "127.0.0.1:0", controlListen: "127.0.0.1:0",
+			certFile: cert.certPath, keyFile: cert.keyPath,
+			token: "test-relay-token", pendingTimeout: 3 * time.Second, idleTimeout: 10 * time.Second,
+			ready: func(pub, ctrl string) { readyCh <- [2]string{pub, ctrl} },
+		})
+	}()
+	var addrs [2]string
+	select {
+	case addrs = <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not become ready")
+	}
+	conn, err := relayDialTLS(addrs[1], fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := fmt.Fprintf(conn, "HELLO stream %s %s\n", strings.Repeat("ab", 16), strings.Repeat("0", 64)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("stream with bad MAC was accepted (read succeeded)")
 	}
 }
 

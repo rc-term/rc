@@ -224,6 +224,11 @@ func TestValidateConfigDirectListen(t *testing.T) {
 		{"with tls_listen", func(c *Config) { c.TLSListen = "127.0.0.1:8788" }},
 		{"with reverse_proxy", func(c *Config) { c.ReverseProxy = true }},
 		{"without cert", func(c *Config) { c.TLSCert = "" }},
+		{"http public_url", func(c *Config) { c.PublicURL = "http://rc.example.com:8443" }},
+		{"loopback public_url", func(c *Config) {
+			c.PublicURL = "https://127.0.0.1:8443"
+			c.PublicHosts = []string{"127.0.0.1"}
+		}},
 	}
 	for _, tc := range bad {
 		c := mk()

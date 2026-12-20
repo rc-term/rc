@@ -798,6 +798,63 @@ func TestDaemonPairMaxDevicesReplace(t *testing.T) {
 	}
 }
 
+func TestDaemonPairReplaceExcessDevices(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cfg.MaxDevices = 0 // enroll two devices before tightening the limit
+	d := startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	enroll := func(pairURL string) string {
+		t.Helper()
+		capability := pairURL[strings.LastIndex(pairURL, "/pair/")+len("/pair/") : strings.LastIndex(pairURL, "#")]
+		code := strings.SplitN(pairURL[strings.LastIndex(pairURL, "#")+1:], ".", 2)[0]
+		body, _ := json.Marshal(map[string]string{"code": code, "name": "Excess Phone"})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-RC-CSRF", "1")
+		req.Header.Set("Origin", baseURL)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("enroll status=%d", resp.StatusCode)
+		}
+		return resp.Header.Get("X-RC-Device-Id")
+	}
+	pairEnroll := func() string {
+		var pr AdminPairResponse
+		if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pr); err != nil {
+			t.Fatal(err)
+		}
+		return enroll(pr.URL)
+	}
+	devA := pairEnroll()
+	devB := pairEnroll()
+	// Owner lowers the limit to 1 without revoking anyone (as after a
+	// config edit + restart); --replace must free a real slot.
+	d.store.SetMaxDevices(1)
+	d.cfg.MaxDevices = 1
+	var pairR AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct {
+		Replace bool `json:"replace"`
+	}{Replace: true}, &pairR); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pairR.ReplacedDevice, devA) || !strings.Contains(pairR.ReplacedDevice, devB) {
+		t.Fatalf("replaced=%q want both %q and %q", pairR.ReplacedDevice, devA, devB)
+	}
+	_ = enroll(pairR.URL) // must succeed now that both slots were freed
+}
+
 func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, http.Header, []byte) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
@@ -877,6 +934,30 @@ func TestDaemonDirectListenExposeGate(t *testing.T) {
 	if _, err := v4client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/sessions", directPort)); err == nil {
 		t.Fatal("IPv4 dial to [::] direct listener succeeded; want IPv6-only bind")
 	}
+	// Keep-alive connections must also die the moment exposure turns
+	// off (tracked connections), not survive until idle timeout.
+	kaClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", fmt.Sprintf("[::1]:%d", directPort))
+			},
+		},
+	}
+	kaGet := func() error {
+		resp, err := kaClient.Get(directURL + "/api/sessions")
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if err := kaGet(); err != nil {
+		t.Fatalf("keep-alive pre-off request: %v", err)
+	}
 	// CLI toggle off closes it again.
 	var outBuf, errBuf bytes.Buffer
 	if code := cmdExpose(paths, []string{"off"}, &outBuf, &errBuf); code != 0 {
@@ -884,5 +965,8 @@ func TestDaemonDirectListenExposeGate(t *testing.T) {
 	}
 	if st, err := getSessions(); err == nil {
 		t.Fatalf("re-disabled expose: status=%d err=nil, want connection failure", st)
+	}
+	if err := kaGet(); err == nil {
+		t.Fatal("keep-alive connection survived rc expose off")
 	}
 }
