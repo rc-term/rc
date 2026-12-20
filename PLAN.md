@@ -406,3 +406,54 @@ script-writable eviction; Home Screen Web App exemption), MDN Web Crypto
 compatibility (Safari 17+ X25519/Ed25519), Cloudflare Spectrum/Tunnel
 protocol docs (passthrough limits and plan gating), Go `crypto/hpke` and
 `crypto/tls` package docs.
+
+## Zero-cost networking (branch `feat/direct-ipv6-relay`)
+
+Implemented: gated `direct_listen` (IPv6-direct or LAN-IPv4 behind a manual
+router forward such as MAP-E inbound; starts disabled, `rc expose on|off`),
+foreground `rc ddns` (Cloudflare/deSEC/DuckDNS/webhook, stable-address
+selection via `rc net`), self-hosted opaque `rc relay` (signal-and-dial,
+fingerprint-pinned control TLS + HMAC auth, token from environment), and
+single-owner `max_devices` with Mac-only replacement (`rc pair --replace`).
+Explicitly not built (both independent research reviews concurred): PCP /
+NAT-PMP / UPnP auto-mapping (no benefit behind MAP-E/CGNAT; unauthenticated
+LAN trust), WebRTC/ICE hole punching for a browser client (needs a
+non-stdlib WebRTC stack + signaling; no traversal guarantee), WireGuard as
+browser transport (requires a VPN app on iOS). An IPv4-only client network
+cannot reach an IPv6-only server without a relay/translator — documented
+impossibility, not a roadmap item. Home-network acceptance (prefix
+stability, Iliadbox IPv6 firewall state, inbound reachability from cellular
+and external Wi-Fi) is pending the maintainer's on-site tests; see STATE.md.
+
+## Phase C2 — WebAuthn unlock lock (designed, not implemented)
+
+Goal: after pairing (PoP already proves the device key), require a
+platform-authenticator user-verification (Face ID / Touch ID) ceremony to
+unlock the UI on first load, on foreground return after inactivity, and
+before paste/keys mutations when locked. Design sketch, deliberately a
+separate reviewable change from networking:
+
+- Enrollment (Mac-authorized, with or without PoP key): pair page calls
+  `navigator.credentials.create` with `userVerification: "required"`,
+  `authenticatorSelection.userVerification` required, attestation
+  `none`; server stores credential ID + COSE public key on the device.
+- Unlock: server issues a single-use WebAuthn challenge bound to the
+  device; client `navigator.credentials.get` (UV required, timeout 60s);
+  server verifies authenticatorData (RP ID hash, UP/UV flags), parses the
+  COSE key (minimal self-written CBOR subset for EC2/OKP — the riskiest
+  new code, needs adversarial tests), checks signature counter
+  monotonicity when present, and marks the device session unlocked for a
+  bounded window (e.g. 10 minutes of inactivity, server-side clock).
+- Locked state gates mutations (and optionally snapshot reads) server-side:
+  PoP remains necessary but not sufficient while locked; there is no
+  fallback path around a failed/absent authenticator on a WebAuthn-enrolled
+  device. Devices that cannot do WebAuthn (probe via
+  `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`)
+  stay PoP-only and are labeled as such in `rc devices`.
+- iOS caveats to validate on device first: Safari vs Home Screen Web App vs
+  Brave (WebKit) platform-authenticator availability and RP-ID/origin
+  requirements (secure context, exact host), passkey sync confusion across
+  browsers, and behavior after storage eviction (new enrollment required).
+- Estimated size: ~250 lines Go (challenge store reuse, COSE parsing,
+  verification) + ~150 lines JS + tests. Do not implement until the iOS
+  availability spike passes on the maintainer's phone.

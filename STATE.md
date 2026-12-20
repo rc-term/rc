@@ -2,6 +2,21 @@
 
 ## Status
 
+- **Zero-cost networking on local branch `feat/direct-ipv6-relay`** (stacked on
+  `impl/relay-confidentiality`; V1 `main` still preserved, nothing merged,
+  pushed, tagged or published): gated `direct_listen` (starts disabled at
+  every daemon start; `rc expose on|off`; requires TLS + `require_pop`),
+  foreground `rc ddns` (Cloudflare/deSEC/DuckDNS/webhook, stable-address
+  selection, change-only updates), opaque signal-and-dial `rc relay`
+  (fingerprint-pinned control TLS, HMAC auth, env-only token),
+  single-owner `max_devices` with Mac-only `rc pair --replace`, and
+  `rc net` diagnostics. Two independent research reviews (Ember Max fresh
+  subagent + Neon High via `agy`, no shared conclusions) concurred against
+  PCP/NAT-PMP/UPnP auto-mapping and WebRTC hole punching for this shape;
+  their one substantive disagreement (IPv6-direct first vs MAP-E IPv4
+  inbound first on Iliad Fibra) is covered by supporting both direct
+  sub-cases. WebAuthn unlock is designed in PLAN.md (Phase C2), not
+  implemented. Home-network acceptance pending (see final report checklist).
 - **P0 relay-confidentiality implementation on local branch
   `impl/relay-confidentiality` (V1 `main` baseline preserved; nothing
   merged, pushed, tagged or published):** device-bound proof of possession

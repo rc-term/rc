@@ -92,7 +92,12 @@ updates exist.
    server's Ed25519 enrollment signature against the pinned Mac identity
    in the fragment before accepting the session; the device record then
    stores the public key. In `require_pop` mode an enrollment without a
-   valid public key is rejected (fail closed, generic 404).
+   valid public key is rejected (fail closed, generic 404). With
+   `max_devices` set (single-owner mode), enrollment at the active-device
+   cap is rejected with the same generic 404 without consuming the
+   capability; device replacement is authorized only locally (`rc revoke`,
+   or `rc pair --replace` which revokes the oldest device and closes its
+   streams). There is no web-side device management.
    New device gets `dev-<random>` ID and 32-byte session token; only SHA-256
    token hash persists; cookie `rc_session` Value=raw token, Path=/,
    HttpOnly, SameSite=Strict, Secure iff request TLS (or explicit
@@ -256,6 +261,28 @@ history. Machine-specific configuration and credentials live outside the repo.
   supervisor/config/status/doctor code and tests were
   removed after external review to reduce lifecycle/shutdown/argument surface;
   `rc` does not supervise or kill external `ssh`/`cloudflared`.
+- **Direct listener (`direct_listen`, opt-in; zero infrastructure)**:
+  a non-loopback TLS 1.3 listener (IPv6 wildcard/global literal, or a LAN
+  IPv4 literal behind a manual router forward such as MAP-E inbound) that
+  **starts gated off at every daemon start** and accepts connections only
+  after `rc expose on` via the local admin socket; `rc expose off`
+  immediately refuses new connections. Config validation requires TLS
+  cert/key, matching public hosts, and `require_pop`; Host/Origin/PoP
+  checks are identical to other listeners. Router firewall/forwarding
+  remains the owner's boundary (rc creates no PCP/UPnP mappings); the
+  gate protects against accidental auto-exposure after reboot. Optional
+  foreground `rc ddns` publishes the stable (non-temporary) IPv6 (and
+  optionally egress IPv4) via a least-privilege provider token stored in
+  the 0600 config; token theft permits DNS hijack of the owner's name
+  (phishing/DoS) but not rc access (TLS + PoP + pair-time pinning).
+- **Self-hosted opaque relay (`rc relay`, opt-in)**: the Mac dials out to
+  a user-hosted relay over a fingerprint-pinned TLS control channel with
+  HMAC challenge-response (token from the environment only); the relay
+  signals per-connection openings and splices raw TCP bytes to fresh
+  dial-back streams that the connector splices to the Mac loopback TLS
+  listener. The relay terminates no phone TLS and logs no payloads; it is
+  trusted for availability and connection metadata only. Bounded
+  pending/streams, idle deadlines, half-close propagation.
 - **Rejected/other options**: custom transparent TLS relay (more code/relay trust
   and TLS-termination risk), WireGuard (mature but system app/endpoint and
   NAT/relay requirements; optional deployment, not built in), Web Crypto
@@ -328,7 +355,11 @@ history. Machine-specific configuration and credentials live outside the repo.
 | XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+tmux end to end |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
-| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
+| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPChallengeExemptFromGlobalAPILimiter`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
+| Single-owner cap (`max_devices`), Mac-authorized replacement pairing | `TestStoreMaxDevices`, `TestValidateConfigMaxDevices`, `TestDaemonPairMaxDevicesReplace` |
+| Direct listener validation + exposure gate (default off, admin toggle) | `TestValidateConfigDirectListen`, `TestDaemonDirectListenExposeGate` |
+| DDNS provider updates (auth headers, proxied=false, preserve-A, webhook) + change-only loop | `TestCloudflareProviderUpdate`, `TestDesecProviderUpdate`, `TestDuckDNSProviderPreservesA`, `TestWebhookProviderUpdate`, `TestDDNSLoopUpdatesOnlyOnChange`, `TestValidateConfigDDNS` |
+| Opaque relay signal-and-dial (e2e TLS through relay, fingerprint pin, wrong-token rejection) | `TestOpaqueRelaySignalDial` |
 | TLS cert/key/host coverage/key perms, TLS1.3 minimum, verification failures, Secure cookie/HSTS, plain-HTTP public Host rejection | `TestLoadTLSValidation`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonTLSRepeatedShutdown`, `TestPublicHostNotAcceptedOnPlainHTTP` |
 | Install/lifecycle/plist/doctor/perms/purge-safety | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdPrintErrorFailsClosed`, `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestUninstallPurgePreflightPreservesInstall`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestWaitForDaemonGoneStaleSocket`, `TestWaitHelpersBoundedWithHangingSocket`, `TestDocsDoNotClaimRemovedSSHIntegration`, `TestDoctorBaselineAndProblems`, `TestDoctorTLSValidation`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
 | Run env/cwd/args/helper/reuse/PID ancestry/nested attach | `TestStartOrReuseSessionPreservesEnvCwdArgs`, `TestExecHelper`, `TestEncodeDecodeEnv`, `TestResolveSessionNameAndPID`, `TestTmuxRunHelpersAndCleanup`, `TestAttachArgsNestedTmux`, `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
@@ -337,6 +368,18 @@ history. Machine-specific configuration and credentials live outside the repo.
 
 ## Known limitations, remaining risks and unresolved questions
 
+- An IPv4-only client network cannot reach an IPv6-only Mac directly
+  (NAT64/DNS64/464XLAT translate only outbound from the IPv6 side); that
+  combination requires the forwarded-IPv4, SSH-relay, or `rc relay`
+  deployments. `rc` creates no PCP/UPnP/NAT-PMP router mappings.
+- Direct IPv6 reachability usually requires relaxing the router's IPv6
+  firewall, which on some CPEs (including reported Iliadbox behavior) is a
+  single LAN-wide toggle rather than a per-host pinhole — understand and
+  scope that exposure before enabling it; the rc exposure gate default-off
+  protects the Mac side but cannot scope the router side.
+- WebAuthn user-presence/verification lock (Face ID at unlock/foreground
+  return) is designed in PLAN.md but **not implemented**; current
+  protection is device PoP + short-lived challenges + revocation.
 - Independent adversarial reviews (multiple cycles, including a final dual
   review at feature freeze with isolated canary/privacy probes) and manual
   Mac + Cloudflare Tunnel + iPhone acceptance are complete; publication is

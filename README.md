@@ -605,7 +605,140 @@ the external `ssh` process; monitor your own LaunchAgent/SSH logs.
   opt-in `reverse_proxy` mode explicitly allows the configured public hosts
   behind a same-machine loopback proxy. Never forward it through a tunnel or
   bind it to a LAN interface. Remote patterns target the loopback HTTPS
-  listener, or the plain listener only in that explicit proxy mode.
+  listener, the opt-in gated `direct_listen` TLS listener (section C below),
+  or the plain listener only in that explicit proxy mode.
+
+### C. Direct to the Mac (zero infrastructure): IPv6 or forwarded IPv4
+
+No relay at all: TLS terminates on the Mac and the phone connects straight
+to it. Two sub-cases, same gated listener mechanism:
+
+- **IPv6-direct:** `direct_listen` binds `[::]` (all IPv6 interfaces) or one
+  global IPv6 address. Works from IPv6-capable client networks (including
+  NAT64/DNS64 mobile networks, where AAAA names resolve natively). An
+  IPv4-only client network can **never** reach an IPv6-only server directly
+  — that case needs a relay (pattern B or section D).
+- **Forwarded IPv4 (e.g. MAP-E):** `direct_listen` binds the Mac's LAN IPv4
+  address, and the router forwards one WAN port from your assigned block to
+  it. Configure the forward manually in the router UI (rc never creates
+  router mappings; UPnP/PCP auto-mapping is intentionally not used).
+
+`direct_listen` requires `tls_cert`/`tls_key`, an `https` `public_url` whose
+host is in `public_hosts`, and `require_pop: true`, and it is mutually
+exclusive with `tls_listen`/`reverse_proxy`. Crucially, the listener is
+**gated off at every daemon start**: it accepts no connections until you run
+`rc expose on`, and `rc expose off` immediately refuses new connections
+(existing streams end naturally or via `rc revoke`/`rc off`). Nothing is
+exposed automatically after a reboot.
+
+Example `~/.rc/config.json` additions (IPv6-direct):
+
+```json
+{
+  "listen": "127.0.0.1:8787",
+  "direct_listen": "[::]:8443",
+  "tls_cert": "/path/to/fullchain.pem",
+  "tls_key": "/path/to/key.pem",
+  "public_url": "https://rc.example.com:8443",
+  "public_hosts": ["rc.example.com"],
+  "require_pop": true,
+  "max_devices": 1
+}
+```
+
+For the forwarded-IPv4 variant use `"direct_listen": "192.168.1.50:8443"`
+(the Mac's LAN address) and put the router's WAN port in `public_url`.
+
+Then:
+
+```sh
+rc restart
+rc doctor
+rc net
+rc expose on
+rc pair --qr
+```
+
+`rc net` shows which of your IPv6 addresses is stable (non-temporary) —
+publish that one. macOS privacy (temporary) addresses rotate; rc's DDNS
+updater only publishes stable global addresses. If your home IPv6 prefix
+rotates, keep the updater running (next paragraph) or update DNS manually.
+
+**Dynamic DNS (foreground):** while you want remote access, run `rc ddns`
+in its own terminal. It watches the stable address every
+`ddns.poll_interval` (default 30s) and updates only on change, with
+backoff on failure. Ctrl-C stops it; nothing runs in the background.
+Providers: `cloudflare` (token scoped to one zone, `Zone:DNS:Edit`),
+`desec`, `duckdns`, or a generic HTTPS `webhook`. The token lives in the
+0600 config file and is never printed. Add `"publish_ipv4": true` to also
+publish the egress-discovered IPv4 as the A record (forwarded-IPv4 case).
+
+Example addition:
+
+```json
+{
+  "ddns": {
+    "provider": "cloudflare",
+    "hostname": "rc.example.com",
+    "token": "your-zone-scoped-token",
+    "zone_id": "your-zone-id",
+    "publish_ipv4": false,
+    "poll_interval": "30s"
+  }
+}
+```
+
+```sh
+rc ddns
+```
+
+Router cooperation is yours to configure: for IPv6-direct the router's IPv6
+firewall must allow inbound to the Mac (on some routers this is a single
+global toggle for the whole LAN — understand the exposure before flipping
+it); for forwarded IPv4 create exactly one manual forward inside your
+assigned port block. The macOS firewall, if enabled, must allow rc inbound
+on the chosen port.
+
+### D. Self-hosted opaque relay (`rc relay`)
+
+When neither direct path reaches your client (e.g. IPv4-only client network
++ IPv6-only Mac), a minimal relay you host yourself forwards raw TCP bytes:
+the phone's TLS still terminates end-to-end on the Mac. The Mac dials
+**out** to the relay (no inbound ports needed at home); the relay signals
+each new phone connection over an authenticated, fingerprint-pinned TLS
+control channel, and the Mac dials back per-connection streams. This is
+the same binary as rc; no other software is required on the relay host
+besides a public port. `ssh -R` (pattern B) remains a perfectly good
+alternative if you already run it.
+
+On the relay host (once; token in the environment, never in argv/logs):
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout relay-key.pem -out relay-cert.pem -days 3650 -subj "/CN=relay.example.com"
+export RC_RELAY_TOKEN="choose-a-long-random-token"
+rc relay serve --public-listen 0.0.0.0:8443 --control-listen 0.0.0.0:9443 --tls-cert relay-cert.pem --tls-key relay-key.pem
+```
+
+Get the relay certificate fingerprint (pin this on the Mac):
+
+```sh
+openssl x509 -in relay-cert.pem -outform DER | shasum -a 256
+```
+
+On the Mac (foreground; Ctrl-C stops remote access, the daemon and tmux
+sessions keep running):
+
+```sh
+export RC_RELAY_TOKEN="choose-a-long-random-token"
+rc relay connect --relay relay.example.com:9443 --fingerprint 0123abcdef0123abcdef0123abcdef0123abcdef0123abcdef0123abcdef0123 --target 127.0.0.1:8788
+```
+
+Point the rc hostname's DNS (A/AAAA) at the relay host and use the public
+port in `public_url` (e.g. `https://rc.example.com:8443`) with the usual
+loopback TLS listener config from pattern B plus `"require_pop": true`.
+The relay sees only ciphertext and connection metadata; it terminates no
+TLS and logs no payloads. Rotate the token by changing the environment on
+both sides and restarting both foreground processes.
 
 ## Daily-use cheat sheet
 
@@ -616,6 +749,11 @@ rc attach myapp
 rc list
 rc run --name myapp -- opencode
 rc pair --qr
+rc pair --replace
+rc expose on
+rc expose off
+rc net
+rc ddns
 rc devices
 rc revoke <device-id-prefix>
 rc unshare myapp
@@ -676,6 +814,13 @@ Key points:
 `require_pop` (`false`; when true, every device must register a WebCrypto
 public key at enrollment and sign every API request — no cookie-only
 fallback; devices paired before enabling it must be revoked and re-paired),
+`max_devices` (`0` = unlimited; `1` selects single-owner mode: enrollment is
+rejected at the cap, `rc pair --replace` revokes the oldest device),
+`direct_listen` (empty; gated non-loopback TLS listener for direct
+IPv6/forwarded-IPv4 deployments — requires TLS cert/key, `require_pop`,
+and explicit `rc expose on` after every daemon start; see section C),
+`ddns` (null; foreground `rc ddns` updater settings: provider, hostname,
+token, `zone_id`/`webhook_url`, `publish_ipv4`, `poll_interval`),
 `poll_interval` (`350ms`, min 50ms), `max_lines` (`2000`, 1–10000), `max_bytes`
 (`262144`, 4 KiB–1 MiB), `max_clients` (`8`, 1–64), `device_ttl_days` (`10`,
 1–3650), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
@@ -710,6 +855,20 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
   browser data** — the paired device key lives in the browser's IndexedDB;
   if it was cleared there is intentionally no recovery: run `rc devices`,
   `rc revoke <device>` on the Mac, then `rc pair --qr` and enroll again.
+- **Direct URL unreachable from outside but works on LAN** — check `rc doctor`
+  (direct exposure state and TLS coverage), `rc status` (`exposed=true`?),
+  `rc net` (stable IPv6 present?), then the router side: IPv6 firewall/
+  pinhole for IPv6-direct, or the manual WAN→LAN forward inside your
+  assigned port block for forwarded IPv4. `rc expose off` refuses new
+  connections immediately by design.
+- **DDNS name stale after a network change** — `rc ddns` updates only while
+  it runs in the foreground and only when the stable address changes; check
+  its output and the token scope (Cloudflare needs Zone:DNS:Edit on the
+  zone). Temporary (privacy) IPv6 addresses are never published.
+- **Relay connect authentication rejected** — token mismatch between the
+  two sides' environments, or fingerprint mismatch (`openssl x509 ...
+  | shasum -a 256` on the relay host vs `--fingerprint` on the Mac).
+  The Mac connector logs only the outcome, never the token.
 - **Phone cannot connect remotely** — verify `rc doctor` passes TLS checks,
   your external tunnel (`cloudflared` or `ssh`) is running, the relay firewall
   exposes only the chosen port, `cloudflared` targets `https://127.0.0.1:8788`
