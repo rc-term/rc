@@ -254,6 +254,10 @@ func setSecurityHeaders(w http.ResponseWriter, tlsConn bool) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	// Refresh the write deadline at response time: handlers may
+	// have spent most of the ServeHTTP budget queued on input
+	// locks or in tmux calls before writing.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -1249,6 +1253,9 @@ func (s *WebServer) writeSSEEvent(w http.ResponseWriter, rc *http.ResponseContro
 	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
 	}
+	// Clear the per-write deadline so a clean handler return
+	// between events cannot fail writing the final chunk.
+	_ = rc.SetWriteDeadline(time.Time{})
 	return nil
 }
 
@@ -1260,5 +1267,6 @@ func (s *WebServer) writeSSEComment(w http.ResponseWriter, rc *http.ResponseCont
 	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
 	}
+	_ = rc.SetWriteDeadline(time.Time{})
 	return nil
 }
