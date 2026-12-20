@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -8,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,6 +127,112 @@ func TestOpaqueRelaySignalDial(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // let the bad connector attempt auth
 	if _, err := getViaRelay(); err == nil {
 		t.Fatal("phone request via relay with only a wrong-token connector succeeded")
+	}
+}
+
+type countingReader struct {
+	data []byte
+	pos  int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if c.pos >= len(c.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data[c.pos:])
+	c.pos += n
+	return n, nil
+}
+
+func TestReadRelayLineBounded(t *testing.T) {
+	// 1 MiB without newline: must error after consuming only slightly
+	// more than the limit, not the whole stream.
+	big := make([]byte, 1<<20)
+	for i := range big {
+		big[i] = 'x'
+	}
+	cr := &countingReader{data: big}
+	r := bufio.NewReader(cr)
+	_, err := readRelayLine(r)
+	if err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("err=%v want too-long", err)
+	}
+	if cr.pos > relayLineLimit+8192 {
+		t.Fatalf("consumed %d bytes before rejecting, want bounded near %d", cr.pos, relayLineLimit)
+	}
+	// Normal line still parses.
+	r2 := bufio.NewReader(strings.NewReader("OPEN abc\n"))
+	line, err := readRelayLine(r2)
+	if err != nil || line != "OPEN abc" {
+		t.Fatalf("line=%q err=%v", line, err)
+	}
+}
+
+func TestSpliceHalfClose(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	go func() {
+		c, err := backendLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 64)
+		n, _ := c.Read(buf) // reads until client half-close EOF (may need loop)
+		got := string(buf[:n])
+		for {
+			nn, rerr := c.Read(buf)
+			if nn > 0 {
+				got += string(buf[:nn])
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond) // respond AFTER client half-close
+		_, _ = c.Write([]byte("PONG:" + got))
+	}()
+	backendConn, err := net.Dial("tcp", backendLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frontLn.Close()
+	go func() {
+		c, err := frontLn.Accept()
+		if err != nil {
+			return
+		}
+		spliceRelays(c, backendConn, 5*time.Second)
+	}()
+	client, err := net.Dial("tcp", frontLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("PING")); err != nil {
+		t.Fatal(err)
+	}
+	if cw, ok := client.(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); err != nil {
+			t.Skipf("CloseWrite unsupported: %v", err)
+		}
+	} else {
+		t.Skip("CloseWrite unsupported")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	resp, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if string(resp) != "PONG:PING" {
+		t.Fatalf("half-close response=%q want PONG:PING (response lost after CloseWrite)", resp)
 	}
 }
 

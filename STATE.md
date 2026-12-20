@@ -14,7 +14,7 @@
   subagent + Neon High via `agy`, no shared conclusions) concurred against
   PCP/NAT-PMP/UPnP auto-mapping and WebRTC hole punching for this shape;
   their one substantive disagreement (IPv6-direct first vs MAP-E IPv4
-  inbound first on Iliad Fibra) is covered by supporting both direct
+  inbound first on MAP-E fiber) is covered by supporting both direct
   sub-cases. WebAuthn unlock is designed in PLAN.md (Phase C2), not
   implemented. Home-network acceptance pending (see final report checklist).
 - **P0 relay-confidentiality implementation on local branch

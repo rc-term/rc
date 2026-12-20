@@ -422,7 +422,7 @@ non-stdlib WebRTC stack + signaling; no traversal guarantee), WireGuard as
 browser transport (requires a VPN app on iOS). An IPv4-only client network
 cannot reach an IPv6-only server without a relay/translator — documented
 impossibility, not a roadmap item. Home-network acceptance (prefix
-stability, Iliadbox IPv6 firewall state, inbound reachability from cellular
+stability, CPE IPv6 firewall state, inbound reachability from cellular
 and external Wi-Fi) is pending the maintainer's on-site tests; see STATE.md.
 
 ## Phase C2 — WebAuthn unlock lock (designed, not implemented)

@@ -872,6 +872,11 @@ func TestDaemonDirectListenExposeGate(t *testing.T) {
 	if st, err := getSessions(); err != nil || st != 401 {
 		t.Fatalf("enabled expose: status=%d err=%v, want 401", st, err)
 	}
+	// [::] bind must be IPv6-only (V6ONLY): IPv4 dial to the same port fails.
+	v4client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	if _, err := v4client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/sessions", directPort)); err == nil {
+		t.Fatal("IPv4 dial to [::] direct listener succeeded; want IPv6-only bind")
+	}
 	// CLI toggle off closes it again.
 	var outBuf, errBuf bytes.Buffer
 	if code := cmdExpose(paths, []string{"off"}, &outBuf, &errBuf); code != 0 {

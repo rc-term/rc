@@ -122,25 +122,75 @@ func TestDuckDNSProviderPreservesA(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := &duckdnsProvider{base: srv.URL, token: "dtok", client: srv.Client()}
-	// v6-only update must preserve the existing A (127.0.0.1 for localhost).
+	// Seed the A record explicitly (remembered by this provider instance).
+	if err := p.update(context.Background(), "localhost", "203.0.113.3", ""); err != nil {
+		t.Fatal(err)
+	}
+	if gotQuery.Get("ip") != "203.0.113.3" {
+		t.Fatalf("explicit ip=%q", gotQuery.Get("ip"))
+	}
+	// v6-only update preserves the last published A instead of letting
+	// DuckDNS auto-detect/clobber it.
 	if err := p.update(context.Background(), "localhost", "", "2001:db8::7"); err != nil {
 		t.Fatal(err)
 	}
 	if gotQuery.Get("ipv6") != "2001:db8::7" {
 		t.Fatalf("ipv6 param=%q", gotQuery.Get("ipv6"))
 	}
-	if gotQuery.Get("ip") != "127.0.0.1" {
-		t.Fatalf("ip preserve param=%q want 127.0.0.1", gotQuery.Get("ip"))
+	if gotQuery.Get("ip") != "203.0.113.3" {
+		t.Fatalf("ip preserve param=%q want seeded 203.0.113.3", gotQuery.Get("ip"))
 	}
 	if gotQuery.Get("token") != "dtok" {
 		t.Fatal("token param missing")
 	}
-	// Explicit v4 publish wins.
-	if err := p.update(context.Background(), "localhost", "203.0.113.3", ""); err != nil {
+	// Fresh provider + v6-only + no global A in resolver (localhost is
+	// loopback) must refuse rather than publish a private address.
+	p2 := &duckdnsProvider{base: srv.URL, token: "dtok", client: srv.Client()}
+	if err := p2.update(context.Background(), "localhost", "", "2001:db8::7"); err == nil {
+		t.Fatal("v6-only update without seed/global-A succeeded, want refusal")
+	}
+}
+
+func TestDuckDNSTokenNeverInError(t *testing.T) {
+	p := &duckdnsProvider{base: "http://127.0.0.1:1", token: "SECRETZZZTOKEN", client: &http.Client{Timeout: 2 * time.Second}}
+	err := p.update(context.Background(), "localhost", "203.0.113.9", "2001:db8::9")
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if strings.Contains(err.Error(), "SECRETZZZTOKEN") {
+		t.Fatalf("token leaked into error: %v", err)
+	}
+}
+
+func TestCloudflareProviderMultiRecord(t *testing.T) {
+	var puts, deletes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": []map[string]any{
+					{"id": "rec1", "content": "2001:db8::1"},
+					{"id": "rec2", "content": "2001:db8::stale"},
+				},
+			})
+		case http.MethodPut:
+			puts++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case http.MethodDelete:
+			deletes++
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	p := &cloudflareProvider{base: srv.URL, token: "t", zoneID: "z1", client: srv.Client()}
+	if err := p.update(context.Background(), "rc.example.com", "", "2001:db8::2"); err != nil {
 		t.Fatal(err)
 	}
-	if gotQuery.Get("ip") != "203.0.113.3" {
-		t.Fatalf("explicit ip=%q", gotQuery.Get("ip"))
+	if puts != 1 || deletes != 1 {
+		t.Fatalf("puts=%d deletes=%d want 1/1 (update first, delete stale extra)", puts, deletes)
 	}
 }
 

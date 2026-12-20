@@ -23,7 +23,7 @@ type AdminStatus struct {
 	ReverseProxy   bool      `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool      `json:"require_pop,omitempty"`
 	DirectListen   string    `json:"direct_listen,omitempty"`
-	Exposed        bool      `json:"exposed,omitempty"`
+	Exposed        bool      `json:"exposed"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -331,12 +331,20 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
+			atLimit := d.cfg.MaxDevices > 0 && d.store.ActiveDeviceCount() >= d.cfg.MaxDevices
+			if atLimit && !req.Replace {
+				writeAdminError(w, &adminError{http.StatusConflict, fmt.Sprintf("device limit reached (max_devices=%d); revoke a device first (rc revoke) or pair with --replace", d.cfg.MaxDevices)})
+				return
+			}
+			// Create the enrollment first: a replace must never revoke a
+			// device and then fail to issue a link.
+			capability, secret, exp, err := d.store.CreateEnrollment()
+			if err != nil {
+				writeAdminError(w, &adminError{http.StatusConflict, err.Error()})
+				return
+			}
 			replaced := ""
-			if d.cfg.MaxDevices > 0 && d.store.ActiveDeviceCount() >= d.cfg.MaxDevices {
-				if !req.Replace {
-					writeAdminError(w, &adminError{http.StatusConflict, fmt.Sprintf("device limit reached (max_devices=%d); revoke a device first (rc revoke) or pair with --replace", d.cfg.MaxDevices)})
-					return
-				}
+			if atLimit && req.Replace {
 				if oldest, ok := d.store.OldestActiveDevice(); ok && d.web != nil {
 					if _, rerr := d.web.RevokeDevice(oldest.ID); rerr != nil {
 						writeAdminError(w, rerr)
@@ -345,11 +353,6 @@ func (d *Daemon) adminHandler() http.Handler {
 					replaced = oldest.ID
 					d.logger.Printf("device replaced for pairing: %s", oldest.ID)
 				}
-			}
-			capability, secret, exp, err := d.store.CreateEnrollment()
-			if err != nil {
-				writeAdminError(w, &adminError{http.StatusConflict, err.Error()})
-				return
 			}
 			base := strings.TrimRight(d.cfg.PublicURL, "/")
 			// The Mac public identity key rides in the URL fragment next to

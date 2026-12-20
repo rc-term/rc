@@ -51,14 +51,24 @@ func relayHexMAC(token, msg string) string {
 }
 
 func readRelayLine(r *bufio.Reader) (string, error) {
-	line, err := r.ReadString('\n')
-	if len(line) > relayLineLimit {
-		return "", errors.New("relay line too long")
+	// Bounded: error as soon as the limit is exceeded, without
+	// accumulating an unbounded line (ReadString would buffer until
+	// newline/EOF — a memory-exhaustion vector for unauthenticated peers).
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > relayLineLimit+1 {
+			return "", errors.New("relay line too long")
+		}
+		buf = append(buf, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(buf), "\r\n"), nil
 	}
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimRight(line, "\r\n"), nil
 }
 
 func writeRelayLine(w io.Writer, mu *sync.Mutex, line string) error {
@@ -68,12 +78,15 @@ func writeRelayLine(w io.Writer, mu *sync.Mutex, line string) error {
 	return err
 }
 
-// spliceRelays copies bidirectionally with idle deadlines and half-close
-// propagation; both conns are closed when either direction ends.
+// spliceRelays copies bidirectionally with idle deadlines and true
+// half-close propagation: EOF in one direction CloseWrites the peer and
+// the other direction keeps flowing until its own EOF/idle; both conns
+// are closed only after both directions finish.
 func spliceRelays(a, b net.Conn, idle time.Duration) {
-	done := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	copyDir := func(dst, src net.Conn) {
-		defer func() { done <- struct{}{} }()
+		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		for {
 			_ = src.SetReadDeadline(time.Now().Add(idle))
@@ -81,23 +94,22 @@ func spliceRelays(a, b net.Conn, idle time.Duration) {
 			if n > 0 {
 				_ = dst.SetWriteDeadline(time.Now().Add(idle))
 				if _, werr := dst.Write(buf[:n]); werr != nil {
-					return
+					break
 				}
 			}
 			if err != nil {
-				if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-					_ = cw.CloseWrite()
-				}
-				return
+				break
 			}
+		}
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 	}
 	go copyDir(a, b)
 	go copyDir(b, a)
-	<-done
+	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
-	<-done
 }
 
 // --- Relay server ---------------------------------------------------------
@@ -163,13 +175,23 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 		_ = controlLn.Close()
 		_ = publicLn.Close()
 	}()
+	controlSem := make(chan struct{}, 128)
 	go func() {
 		for {
 			conn, err := controlLn.Accept()
 			if err != nil {
 				return
 			}
-			go s.handleControl(conn)
+			// Bound concurrent (pre-auth) control connections.
+			select {
+			case controlSem <- struct{}{}:
+				go func() {
+					defer func() { <-controlSem }()
+					s.handleControl(conn)
+				}()
+			default:
+				_ = conn.Close()
+			}
 		}
 	}()
 	for {
@@ -410,6 +432,7 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 			authed = true
 			_ = conn.SetDeadline(time.Time{})
 			logf("relay connect: authenticated to %s, forwarding to %s", opts.relayAddr, opts.target)
+			streamSem := make(chan struct{}, relayMaxStreams)
 			for {
 				line, err := readRelayLine(r)
 				if err != nil {
@@ -417,7 +440,15 @@ func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 				}
 				if strings.HasPrefix(line, "OPEN ") {
 					id := strings.TrimSpace(strings.TrimPrefix(line, "OPEN "))
-					go opts.handleOpen(id)
+					select {
+					case streamSem <- struct{}{}:
+						go func() {
+							defer func() { <-streamSem }()
+							opts.handleOpen(id)
+						}()
+					default:
+						logf("relay connect: dropping stream %s (at capacity)", id)
+					}
 				}
 			}
 		}()

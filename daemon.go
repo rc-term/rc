@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -196,11 +197,11 @@ func verifyDirectListener(ln net.Listener) error {
 	if ip == nil {
 		return fmt.Errorf("refusing direct listener without IP %s", ln.Addr())
 	}
-	if ip.IsUnspecified() {
-		return nil // [::] wildcard (validation only permits this form)
+	if ip.IsUnspecified() && ip.To4() == nil {
+		return nil // [::] IPv6 wildcard (validation only permits this form)
 	}
 	if ip.To4() != nil {
-		if ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+		if ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
 			return fmt.Errorf("refusing non-routable direct listener %s", ln.Addr())
 		}
 		return nil
@@ -315,7 +316,23 @@ func (d *Daemon) Start() error {
 		tlsListenAddr = d.cfg.DirectListen
 	}
 	if tlsListenAddr != "" {
-		tlsRawLn, err := net.Listen("tcp", tlsListenAddr)
+		lc := net.ListenConfig{}
+		if directMode {
+			if host, _, herr := net.SplitHostPort(tlsListenAddr); herr == nil && host == "::" {
+				// [::] must be IPv6-only, not Go's dual-stack default.
+				lc.Control = func(network, address string, c syscall.RawConn) error {
+					var serr error
+					cerr := c.Control(func(fd uintptr) {
+						serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 1)
+					})
+					if serr != nil {
+						return serr
+					}
+					return cerr
+				}
+			}
+		}
+		tlsRawLn, err := lc.Listen(context.Background(), "tcp", tlsListenAddr)
 		if err != nil {
 			cleanup()
 			return fmt.Errorf("listen TLS %s: %w", tlsListenAddr, err)

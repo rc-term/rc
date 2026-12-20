@@ -19,22 +19,34 @@ import (
 type ifaceAddr struct {
 	Iface   string
 	IP      net.IP
+	Up      bool // interface administratively up (darwin parser; fallback skips down ifaces)
 	Temp    bool // temporary/privacy address (macOS flags, when known)
 	Stable  bool // known non-temporary
 	Unknown bool // classification unavailable (non-darwin fallback)
 }
 
 func classifyIP(ip net.IP) string {
+	if ip4 := ip.To4(); ip4 != nil {
+		switch {
+		case ip.IsLoopback():
+			return "loopback"
+		case ip.IsLinkLocalUnicast():
+			return "link-local"
+		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127:
+			return "shared-IPv4"
+		case ip.IsPrivate():
+			return "private-IPv4"
+		default:
+			return "global-IPv4"
+		}
+	}
 	switch {
 	case ip.IsLoopback():
 		return "loopback"
 	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
 		return "link-local"
-	case ip.To4() != nil:
-		if ip.IsPrivate() {
-			return "private-IPv4"
-		}
-		return "global-IPv4"
+	case inPrefix(ip, "2001:db8::/32"):
+		return "documentation-IPv6"
 	case ip.IsGlobalUnicast() && !ip.IsPrivate():
 		return "global-IPv6"
 	case ip.IsPrivate():
@@ -42,6 +54,14 @@ func classifyIP(ip net.IP) string {
 	default:
 		return "other"
 	}
+}
+
+func inPrefix(ip net.IP, cidr string) bool {
+	_, n, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return false
+	}
+	return n.Contains(ip)
 }
 
 // enumerateAddrs returns interface addresses with macOS temporary/stable
@@ -75,7 +95,7 @@ func enumerateAddrs(ctx context.Context) []ifaceAddr {
 			if ip == nil {
 				continue
 			}
-			out = append(out, ifaceAddr{Iface: iface.Name, IP: ip, Unknown: true})
+			out = append(out, ifaceAddr{Iface: iface.Name, IP: ip, Up: true, Unknown: true})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -94,14 +114,27 @@ func darwinIfconfigAddrs(ctx context.Context) ([]ifaceAddr, bool) {
 	if err != nil {
 		return nil, false
 	}
+	res := parseIfconfigOutput(string(out))
+	if len(res) == 0 {
+		return nil, false
+	}
+	return res, true
+}
+
+// parseIfconfigOutput parses darwin `ifconfig` text, recording interface
+// UP state from the flags header so down interfaces can be excluded.
+func parseIfconfigOutput(out string) []ifaceAddr {
 	var res []ifaceAddr
 	iface := ""
-	for _, line := range strings.Split(string(out), "\n") {
+	ifaceUp := true
+	for _, line := range strings.Split(out, "\n") {
 		if line != "" && line[0] != '\t' && line[0] != ' ' {
-			// "en0: flags=..."
+			// "en0: flags=8863<UP,BROADCAST,...>"
 			if i := strings.Index(line, ":"); i > 0 {
 				iface = line[:i]
 			}
+			ifaceUp = strings.Contains(line, "<UP,") || strings.Contains(line, "<UP>") ||
+				strings.Contains(line, ",UP,") || strings.Contains(line, "<UP")
 			continue
 		}
 		fields := strings.Fields(line)
@@ -116,7 +149,7 @@ func darwinIfconfigAddrs(ctx context.Context) ([]ifaceAddr, bool) {
 		if ip == nil {
 			continue
 		}
-		a := ifaceAddr{Iface: iface, IP: ip}
+		a := ifaceAddr{Iface: iface, IP: ip, Up: ifaceUp}
 		for _, f := range fields[2:] {
 			switch f {
 			case "temporary":
@@ -127,16 +160,13 @@ func darwinIfconfigAddrs(ctx context.Context) ([]ifaceAddr, bool) {
 		}
 		res = append(res, a)
 	}
-	if len(res) == 0 {
-		return nil, false
-	}
 	sort.Slice(res, func(i, j int) bool {
 		if res[i].Iface != res[j].Iface {
 			return res[i].Iface < res[j].Iface
 		}
 		return res[i].IP.String() < res[j].IP.String()
 	})
-	return res, true
+	return res
 }
 
 // stableGlobalIPv6 returns globally routable IPv6 addresses suitable as a
@@ -144,7 +174,7 @@ func darwinIfconfigAddrs(ctx context.Context) ([]ifaceAddr, bool) {
 func stableGlobalIPv6(addrs []ifaceAddr) []net.IP {
 	var out []net.IP
 	for _, a := range addrs {
-		if a.IP.To4() != nil || !isGlobalIPv6(a.IP) || a.Temp {
+		if !a.Up || a.IP.To4() != nil || !isGlobalIPv6(a.IP) || a.Temp {
 			continue
 		}
 		out = append(out, a.IP)
@@ -195,6 +225,9 @@ func discoverEgress(ctx context.Context, url string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", fmt.Errorf("egress probe HTTP %s", resp.Status)
+	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 256))
 	if err != nil {
 		return "", err

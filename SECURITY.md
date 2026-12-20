@@ -266,7 +266,8 @@ history. Machine-specific configuration and credentials live outside the repo.
   IPv4 literal behind a manual router forward such as MAP-E inbound) that
   **starts gated off at every daemon start** and accepts connections only
   after `rc expose on` via the local admin socket; `rc expose off`
-  immediately refuses new connections. Config validation requires TLS
+  immediately refuses new connections (already-established streams end
+  naturally or via `rc revoke`/`rc off`). Config validation requires TLS
   cert/key, matching public hosts, and `require_pop`; Host/Origin/PoP
   checks are identical to other listeners. Router firewall/forwarding
   remains the owner's boundary (rc creates no PCP/UPnP mappings); the
@@ -373,7 +374,7 @@ history. Machine-specific configuration and credentials live outside the repo.
   combination requires the forwarded-IPv4, SSH-relay, or `rc relay`
   deployments. `rc` creates no PCP/UPnP/NAT-PMP router mappings.
 - Direct IPv6 reachability usually requires relaxing the router's IPv6
-  firewall, which on some CPEs (including reported Iliadbox behavior) is a
+  firewall, which on some CPEs is a
   single LAN-wide toggle rather than a per-host pinhole — understand and
   scope that exposure before enabling it; the rc exposure gate default-off
   protects the Mac side but cannot scope the router side.

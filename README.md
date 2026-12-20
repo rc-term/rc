@@ -672,6 +672,10 @@ Providers: `cloudflare` (token scoped to one zone, `Zone:DNS:Edit`),
 `desec`, `duckdns`, or a generic HTTPS `webhook`. The token lives in the
 0600 config file and is never printed. Add `"publish_ipv4": true` to also
 publish the egress-discovered IPv4 as the A record (forwarded-IPv4 case).
+The webhook receives JSON
+`{"hostname": "...", "ipv4": "...", "ipv6": "..."}` containing only the
+families being published on that update (omitted = unchanged), plus an
+`Authorization: Bearer <token>` header when a token is configured.
 
 Example addition:
 

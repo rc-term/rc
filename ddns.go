@@ -29,8 +29,20 @@ type ddnsProvider interface {
 	update(ctx context.Context, hostname, ipv4, ipv6 string) error
 }
 
+// scrubURLError strips *url.Error wrapping (which embeds the full request
+// URL — fatal for DuckDNS, whose API puts the token in the query string).
+func scrubURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err
+	}
+	return err
+}
+
 func newDDNSProvider(d DDNSConfig) (ddnsProvider, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("ddns: redirects disabled")
+	}}
 	switch d.Provider {
 	case "cloudflare":
 		return &cloudflareProvider{base: "https://api.cloudflare.com/client/v4", token: d.Token, zoneID: d.ZoneID, client: client}, nil
@@ -79,7 +91,7 @@ func (p *cloudflareProvider) upsert(ctx context.Context, hostname, rtype, conten
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("cloudflare list records: %w", err)
+		return fmt.Errorf("cloudflare list records: %w", scrubURLError(err))
 	}
 	var env struct {
 		Success bool `json:"success"`
@@ -102,10 +114,19 @@ func (p *cloudflareProvider) upsert(ctx context.Context, hostname, rtype, conten
 	body := map[string]any{"type": rtype, "name": hostname, "content": content, "ttl": 60, "proxied": false}
 	payload, _ := json.Marshal(body)
 	if len(env.Result) > 0 {
-		if env.Result[0].Content == content {
-			return nil // already correct
+		// Normalize duplicates: update the first record, delete extras so
+		// no stale address lingers in resolver answers.
+		if env.Result[0].Content != content {
+			if err := p.write(ctx, http.MethodPut, p.base+"/zones/"+url.PathEscape(p.zoneID)+"/dns_records/"+url.PathEscape(env.Result[0].ID), payload); err != nil {
+				return err
+			}
 		}
-		return p.write(ctx, http.MethodPut, p.base+"/zones/"+url.PathEscape(p.zoneID)+"/dns_records/"+url.PathEscape(env.Result[0].ID), payload)
+		for _, extra := range env.Result[1:] {
+			if err := p.write(ctx, http.MethodDelete, p.base+"/zones/"+url.PathEscape(p.zoneID)+"/dns_records/"+url.PathEscape(extra.ID), nil); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	return p.write(ctx, http.MethodPost, p.base+"/zones/"+url.PathEscape(p.zoneID)+"/dns_records", payload)
 }
@@ -116,7 +137,7 @@ func (p *cloudflareProvider) write(ctx context.Context, method, u string, payloa
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("cloudflare write record: %w", err)
+		return fmt.Errorf("cloudflare write record: %w", scrubURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -162,7 +183,7 @@ func (p *desecProvider) update(ctx context.Context, hostname, ipv4, ipv6 string)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := p.client.Do(req)
 		if err != nil {
-			return fmt.Errorf("desec update %s: %w", rtype, err)
+			return fmt.Errorf("desec update %s: %w", rtype, scrubURLError(err))
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -181,6 +202,7 @@ func (p *desecProvider) update(ctx context.Context, hostname, ipv4, ipv6 string)
 type duckdnsProvider struct {
 	base, token string
 	client      *http.Client
+	lastIPv4    string // last A value this updater published (in-memory)
 }
 
 func (p *duckdnsProvider) name() string { return "duckdns" }
@@ -199,30 +221,41 @@ func (p *duckdnsProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 	if ipv4 != "" {
 		q.Set("ip", ipv4)
 	} else if ipv6 != "" {
-		// DuckDNS auto-detects and overwrites A when ip is omitted;
-		// preserve the currently published A record instead.
-		if ips, err := net.LookupIP(hostname); err == nil {
-			for _, ip := range ips {
-				if ip.To4() != nil {
-					q.Set("ip", ip.String())
-					break
+		// DuckDNS auto-detects and overwrites A when ip is omitted.
+		// Preserve the last A this updater published; failing that, a
+		// currently published *global* A from the resolver (never a
+		// private/loopback split-DNS answer). A fresh name with neither
+		// is refused rather than clobbered — enable publish_ipv4 once to
+		// seed the A record.
+		preserve := p.lastIPv4
+		if preserve == "" {
+			if ips, err := net.LookupIP(hostname); err == nil {
+				for _, ip := range ips {
+					if ip.To4() != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+						preserve = ip.String()
+						break
+					}
 				}
 			}
 		}
-		if !q.Has("ip") {
-			return errors.New("duckdns: ipv4 not published and no existing A record to preserve; refusing update")
+		if preserve == "" {
+			return errors.New("duckdns: ipv4 not published and no existing global A record to preserve; refusing update (enable publish_ipv4 once)")
 		}
+		q.Set("ip", preserve)
 	}
 	u := p.base + "/update?" + q.Encode()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("duckdns update: %w", err)
+		return fmt.Errorf("duckdns update: %w", scrubURLError(err))
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
 	if resp.StatusCode != 200 || strings.TrimSpace(string(b)) != "OK" {
 		return fmt.Errorf("duckdns update failed (HTTP %s)", resp.Status)
+	}
+	if q.Has("ip") {
+		p.lastIPv4 = q.Get("ip")
 	}
 	return nil
 }
@@ -256,7 +289,7 @@ func (p *webhookProvider) update(ctx context.Context, hostname, ipv4, ipv6 strin
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook update: %w", err)
+		return fmt.Errorf("webhook update: %w", scrubURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -357,6 +390,11 @@ func cmdDDNS(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
+	hostname, err := normalizeHostname(cfg.DDNS.Hostname)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: invalid ddns.hostname: %v\n", err)
+		return 1
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	addrs := func(ctx context.Context) (string, string) {
@@ -365,16 +403,16 @@ func cmdDDNS(paths Paths, args []string, stdout, stderr io.Writer) int {
 			v6 = stable[0].String()
 		}
 		if cfg.DDNS.PublishIPv4 {
-			if ip, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil {
+			if ip, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil && net.ParseIP(ip).To4() != nil {
 				v4 = ip
 			}
 		}
 		return v4, v6
 	}
-	fmt.Fprintf(stdout, "rc ddns: publishing %s via %s every %s (Ctrl-C to stop)\n", cfg.DDNS.Hostname, provider.name(), interval)
+	fmt.Fprintf(stdout, "rc ddns: publishing %s via %s every %s (Ctrl-C to stop)\n", hostname, provider.name(), interval)
 	ddnsLoop(ctx, ddnsDeps{
 		provider: provider,
-		hostname: cfg.DDNS.Hostname,
+		hostname: hostname,
 		interval: interval,
 		addrs:    addrs,
 		logf:     func(format string, a ...any) { fmt.Fprintf(stdout, format+"\n", a...) },

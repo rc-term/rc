@@ -385,6 +385,9 @@ func isGlobalIPv6(ip net.IP) bool {
 	if ip.To4() != nil || ip.IsUnspecified() {
 		return false
 	}
+	if inPrefix(ip, "2001:db8::/32") {
+		return false // documentation range, never globally routable
+	}
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() &&
 		!ip.IsLinkLocalMulticast() && !ip.IsLoopback() && !ip.IsMulticast()
 }
