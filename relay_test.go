@@ -76,7 +76,7 @@ func TestOpaqueRelaySignalDial(t *testing.T) {
 	}()
 
 	phone := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
-		DisableKeepAlives: true, // fresh relay stream per request
+		DisableKeepAlives: true,                                  // fresh relay stream per request
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // test target cert; product path verifies via rc TLS config
 	}}
 	getViaRelay := func() (string, error) {
