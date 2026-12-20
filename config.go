@@ -685,10 +685,14 @@ type certReloader struct {
 	hosts    []string // normalized hostnames the leaf must cover
 	logf     func(format string, args ...any)
 
-	mu      sync.Mutex
-	cur     *tls.Certificate
-	certMod time.Time
-	keyMod  time.Time
+	mu        sync.Mutex
+	cur       *tls.Certificate
+	certMod   time.Time
+	keyMod    time.Time
+	certSize  int64
+	keySize   int64
+	nextRetry time.Time // negative-cache: earliest next failed-reload retry
+	lastErr   string
 }
 
 func (r *certReloader) load() (*tls.Certificate, error) {
@@ -719,33 +723,57 @@ func (r *certReloader) load() (*tls.Certificate, error) {
 	return &cert, nil
 }
 
+func (r *certReloader) recordStats(ci, ki os.FileInfo) {
+	r.certMod = ci.ModTime()
+	r.certSize = ci.Size()
+	r.keyMod = ki.ModTime()
+	r.keySize = ki.Size()
+}
+
 func (r *certReloader) noteMods() {
-	if fi, err := os.Stat(r.certFile); err == nil {
-		r.certMod = fi.ModTime()
-	}
-	if fi, err := os.Stat(r.keyFile); err == nil {
-		r.keyMod = fi.ModTime()
+	ci, cerr := os.Stat(r.certFile)
+	ki, kerr := os.Stat(r.keyFile)
+	if cerr == nil && kerr == nil {
+		r.recordStats(ci, ki)
 	}
 }
 
 func (r *certReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stale := true
-	if ci, err := os.Stat(r.certFile); err == nil {
-		if ki, err := os.Stat(r.keyFile); err == nil {
-			stale = !ci.ModTime().Equal(r.certMod) || !ki.ModTime().Equal(r.keyMod)
-		}
-	}
-	if stale {
+	now := time.Now()
+	ci, cerr := os.Stat(r.certFile)
+	ki, kerr := os.Stat(r.keyFile)
+	stale := cerr != nil || kerr != nil ||
+		!ci.ModTime().Equal(r.certMod) || !ki.ModTime().Equal(r.keyMod) ||
+		ci.Size() != r.certSize || ki.Size() != r.keySize
+	// Negative cache: while files are broken, retry the expensive
+	// load at most every 5s and log each distinct failure once, so
+	// a handshake storm on an exposed listener cannot amplify
+	// into unbounded log/CPU churn.
+	if stale && (r.nextRetry.IsZero() || !now.Before(r.nextRetry)) {
 		if nc, err := r.load(); err == nil {
 			r.cur = nc
-			r.noteMods()
-			if r.logf != nil {
-				r.logf("rc: tls certificate reloaded (expires %s)", nc.Leaf.NotAfter.Format(time.RFC3339))
+			if cerr == nil && kerr == nil {
+				// Record the pre-load stats: a renewal landing
+				// mid-load differs from them and reloads again.
+				r.recordStats(ci, ki)
 			}
-		} else if r.logf != nil {
-			r.logf("rc: tls certificate reload failed: %v (keeping previous certificate)", err)
+			r.nextRetry = time.Time{}
+			if r.logf != nil {
+				if r.lastErr != "" {
+					r.logf("rc: tls certificate reload recovered (expires %s)", nc.Leaf.NotAfter.Format(time.RFC3339))
+				} else {
+					r.logf("rc: tls certificate reloaded (expires %s)", nc.Leaf.NotAfter.Format(time.RFC3339))
+				}
+			}
+			r.lastErr = ""
+		} else {
+			r.nextRetry = now.Add(5 * time.Second)
+			if r.logf != nil && err.Error() != r.lastErr {
+				r.logf("rc: tls certificate reload failed: %v (keeping previous certificate)", err)
+			}
+			r.lastErr = err.Error()
 		}
 	}
 	if r.cur == nil {

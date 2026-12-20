@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -533,5 +534,96 @@ func TestCertReloaderReloadsAndFailsClosed(t *testing.T) {
 	// expired current cert must not be served.
 	if _, err := r.GetCertificate(nil); err == nil {
 		t.Fatal("expired certificate was served; want fail-closed error")
+	}
+}
+
+// While the key file is broken, repeated handshakes must not
+// re-attempt the load or re-log on every call: one log per
+// distinct failure, then recovery is logged once.
+func TestCertReloaderFailureRateLimited(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	bump := time.Now().Add(time.Hour)
+	writePair := func() {
+		t.Helper()
+		c := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+		for _, p := range []struct{ from, to string }{{c.certPath, certPath}, {c.keyPath, keyPath}} {
+			b, err := os.ReadFile(p.from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p.to, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bump = bump.Add(time.Second)
+		if err := os.Chtimes(certPath, bump, bump); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(keyPath, bump, bump); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePair()
+	var logMu sync.Mutex
+	var logText strings.Builder
+	r := &certReloader{
+		certFile: certPath,
+		keyFile:  keyPath,
+		logf: func(f string, a ...any) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			logText.WriteString(fmt.Sprintf(f, a...))
+			logText.WriteString("\n")
+		},
+	}
+	cur, err := r.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cur = cur
+	r.noteMods()
+	count := func(sub string) int {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return strings.Count(logText.String(), sub)
+	}
+	// Break the key; five handshakes log the failure exactly once.
+	if err := os.WriteFile(keyPath, []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keyPath, bump.Add(time.Hour), bump.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		got, err := r.GetCertificate(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != cur {
+			t.Fatal("previous certificate not served while reload fails")
+		}
+	}
+	if n := count("reload failed"); n != 1 {
+		t.Fatalf("failure logged %d times, want 1", n)
+	}
+	// Simulate the negative-cache window elapsing, restore valid
+	// files: recovery is logged once and the new cert is served.
+	r.mu.Lock()
+	r.nextRetry = time.Time{}
+	r.mu.Unlock()
+	writePair()
+	if _, err := r.GetCertificate(nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := count("reload recovered"); n != 1 {
+		t.Fatalf("recovery logged %d times, want 1", n)
+	}
+	if _, err := r.GetCertificate(nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := count("reload recovered"); n != 1 {
+		t.Fatalf("steady-state call re-logged recovery (%d)", n)
 	}
 }
