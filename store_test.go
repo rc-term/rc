@@ -588,3 +588,54 @@ func TestAuthenticateLastSeenRollbackOnPersistenceFailure(t *testing.T) {
 		t.Fatalf("reloaded LastSeenAt mismatch: %+v", got)
 	}
 }
+
+func TestStoreMaxDevices(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewStore(filepath.Join(dir, "state.json"), 30*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetMaxDevices(1)
+	cap1, sec1, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev1, _, err := s.ConsumeEnrollment(cap1, sec1, "phone-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ActiveDeviceCount(); got != 1 {
+		t.Fatalf("active=%d want 1", got)
+	}
+	cap2, sec2, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConsumeEnrollment(cap2, sec2, "phone-two"); !errors.Is(err, errDeviceLimit) {
+		t.Fatalf("second enroll err=%v want errDeviceLimit", err)
+	}
+	// Not consumed: after revoking device one, the same link enrolls.
+	if _, err := s.Revoke(dev1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConsumeEnrollment(cap2, sec2, "phone-two"); err != nil {
+		t.Fatalf("enroll after revoke with same link: %v", err)
+	}
+	// OldestActiveDevice picks the remaining device.
+	oldest, ok := s.OldestActiveDevice()
+	if !ok || oldest.Name != "phone-two" {
+		t.Fatalf("oldest=%+v ok=%v", oldest, ok)
+	}
+	// Wrong secret at limit still yields the generic invalid error, not
+	// the limit error (no signal before secret verification).
+	cap3, _, _, err := s.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ConsumeEnrollment(cap3, "wrong-secret", "phone-three"); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("wrong secret at limit err=%v want errInvalidEnrollment", err)
+	}
+}

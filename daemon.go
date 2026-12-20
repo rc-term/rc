@@ -89,6 +89,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	store.SetMaxDevices(cfg.MaxDevices)
 	var macIdentity ed25519.PrivateKey
 	if paths.MacIdentity != "" {
 		macIdentity, err = loadOrCreateMacIdentity(paths.MacIdentity)

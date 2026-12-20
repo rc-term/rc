@@ -308,12 +308,17 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 
 func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 	qr := false
+	replace := false
 	for _, a := range args {
 		if a == "--qr" && !qr {
 			qr = true
 			continue
 		}
-		fmt.Fprintf(stderr, "rc: usage: rc pair [--qr]\n")
+		if a == "--replace" && !replace {
+			replace = true
+			continue
+		}
+		fmt.Fprintf(stderr, "rc: usage: rc pair [--qr] [--replace]\n")
 		return 2
 	}
 	client, err := newAdminClient(paths)
@@ -322,9 +327,14 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	var resp AdminPairResponse
-	if err := client.do(http.MethodPost, "/admin/pair", struct{}{}, &resp); err != nil {
+	if err := client.do(http.MethodPost, "/admin/pair", struct {
+		Replace bool `json:"replace,omitempty"`
+	}{Replace: replace}, &resp); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
+	}
+	if resp.ReplacedDevice != "" {
+		fmt.Fprintf(stdout, "Replaced device %s (revoked; its streams were closed).\n\n", resp.ReplacedDevice)
 	}
 	fmt.Fprintf(stdout, "Open this single-use enrollment link on your iPhone (expires %s):\n\n%s\n\n", resp.ExpiresAt.Local().Format(time.RFC3339), resp.URL)
 	if resp.Fingerprint != "" {

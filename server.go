@@ -755,7 +755,7 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 	}
 	device, rawToken, err := s.store.ConsumeEnrollmentWithPubkey(capability, req.Code, req.Name, req.Pubkey)
 	if err != nil {
-		if errors.Is(err, errInvalidEnrollment) {
+		if errors.Is(err, errInvalidEnrollment) || errors.Is(err, errDeviceLimit) {
 			writeGenericNotFound(w)
 			return
 		}

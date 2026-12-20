@@ -94,6 +94,7 @@ type Config struct {
 	PublicHosts    []string `json:"public_hosts,omitempty"`
 	ReverseProxy   bool     `json:"reverse_proxy,omitempty"`
 	RequirePoP     bool     `json:"require_pop,omitempty"`
+	MaxDevices     int      `json:"max_devices,omitempty"`
 	PollInterval   string   `json:"poll_interval,omitempty"`
 	MaxLines       int      `json:"max_lines,omitempty"`
 	MaxBytes       int      `json:"max_bytes,omitempty"`
@@ -401,6 +402,9 @@ func ValidateConfig(cfg Config) error {
 	}
 	if cfg.MaxConnections < cfg.MaxClients || cfg.MaxConnections > 4096 {
 		return fmt.Errorf("max_connections must be between max_clients (%d) and 4096", cfg.MaxClients)
+	}
+	if cfg.MaxDevices < 0 || cfg.MaxDevices > 1000 {
+		return errors.New("max_devices must be between 0 (unlimited) and 1000")
 	}
 	return nil
 }

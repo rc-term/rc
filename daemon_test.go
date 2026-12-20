@@ -711,3 +711,101 @@ func TestAdminErrorDetailNotOpaque(t *testing.T) {
 		t.Fatalf("opaque error: %q", s)
 	}
 }
+
+func TestDaemonPairMaxDevicesReplace(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	cfg.MaxDevices = 1
+	_ = startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	enroll := func(pairURL string) (string, string) {
+		t.Helper()
+		capability := pairURL[strings.LastIndex(pairURL, "/pair/")+len("/pair/") : strings.LastIndex(pairURL, "#")]
+		code := strings.SplitN(pairURL[strings.LastIndex(pairURL, "#")+1:], ".", 2)[0]
+		body, _ := json.Marshal(map[string]string{"code": code, "name": "Limit Phone"})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-RC-CSRF", "1")
+		req.Header.Set("Origin", baseURL)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("enroll status=%d", resp.StatusCode)
+		}
+		var token string
+		for _, c := range resp.Cookies() {
+			if c.Name == sessionCookieName {
+				token = c.Value
+			}
+		}
+		if token == "" || resp.Header.Get("X-RC-Device-Id") == "" {
+			t.Fatal("enroll missing token/device")
+		}
+		return token, resp.Header.Get("X-RC-Device-Id")
+	}
+
+	var pair1 AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pair1); err != nil {
+		t.Fatal(err)
+	}
+	tok1, dev1 := enroll(pair1.URL)
+
+	// At limit: plain pair is refused locally with an actionable message.
+	var pairX AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pairX); err == nil || !strings.Contains(err.Error(), "device limit") {
+		t.Fatalf("pair at limit err=%v want device limit refusal", err)
+	}
+	// CLI without --replace also refuses (exit 1).
+	var outBuf, errBuf bytes.Buffer
+	if code := cmdPair(paths, nil, &outBuf, &errBuf); code != 1 {
+		t.Fatalf("cmdPair at limit code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+
+	// --replace revokes the existing device (closing its access) and pairs anew.
+	var pair3 AdminPairResponse
+	if err := admin.do(http.MethodPost, "/admin/pair", struct {
+		Replace bool `json:"replace"`
+	}{Replace: true}, &pair3); err != nil {
+		t.Fatal(err)
+	}
+	if pair3.ReplacedDevice != dev1 {
+		t.Fatalf("replaced=%q want %q", pair3.ReplacedDevice, dev1)
+	}
+	tok3, _ := enroll(pair3.URL)
+	if st, _, _ := testGet(t, client, baseURL, tok1); st != 401 {
+		t.Fatalf("replaced device token status=%d want 401", st)
+	}
+	if st, _, _ := testGet(t, client, baseURL, tok3); st != 200 {
+		t.Fatalf("replacement device token status=%d want 200", st)
+	}
+
+	// CLI --replace works end to end.
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdPair(paths, []string{"--replace"}, &outBuf, &errBuf); code != 0 || !strings.Contains(outBuf.String(), "Replaced device") {
+		t.Fatalf("cmdPair --replace code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+}
+
+func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, http.Header, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, body
+}

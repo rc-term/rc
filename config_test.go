@@ -195,6 +195,23 @@ func TestValidateConfigReverseProxy(t *testing.T) {
 	}
 }
 
+func TestValidateConfigMaxDevices(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 1000} {
+		cfg := DefaultConfig()
+		cfg.MaxDevices = n
+		if err := ValidateConfig(cfg); err != nil {
+			t.Errorf("max_devices=%d rejected: %v", n, err)
+		}
+	}
+	for _, n := range []int{-1, 1001} {
+		cfg := DefaultConfig()
+		cfg.MaxDevices = n
+		if err := ValidateConfig(cfg); err == nil {
+			t.Errorf("max_devices=%d accepted, want error", n)
+		}
+	}
+}
+
 func TestDefaultDeviceTTL(t *testing.T) {
 	if got := DefaultConfig().DeviceTTLDays; got != 10 {
 		t.Fatalf("default device TTL = %d days, want 10", got)

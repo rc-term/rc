@@ -40,10 +40,11 @@ type AdminSession struct {
 }
 
 type AdminPairResponse struct {
-	URL         string    `json:"url"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	MacPubkey   string    `json:"mac_pubkey,omitempty"`
-	Fingerprint string    `json:"fingerprint,omitempty"`
+	URL            string    `json:"url"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	MacPubkey      string    `json:"mac_pubkey,omitempty"`
+	Fingerprint    string    `json:"fingerprint,omitempty"`
+	ReplacedDevice string    `json:"replaced_device,omitempty"`
 }
 
 type AdminShareResponse struct {
@@ -318,10 +319,27 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
 				return
 			}
-			var req struct{}
+			var req struct {
+				Replace bool `json:"replace,omitempty"`
+			}
 			if err := decodeAdminBody(r, &req); err != nil {
 				writeAdminError(w, err)
 				return
+			}
+			replaced := ""
+			if d.cfg.MaxDevices > 0 && d.store.ActiveDeviceCount() >= d.cfg.MaxDevices {
+				if !req.Replace {
+					writeAdminError(w, &adminError{http.StatusConflict, fmt.Sprintf("device limit reached (max_devices=%d); revoke a device first (rc revoke) or pair with --replace", d.cfg.MaxDevices)})
+					return
+				}
+				if oldest, ok := d.store.OldestActiveDevice(); ok && d.web != nil {
+					if _, rerr := d.web.RevokeDevice(oldest.ID); rerr != nil {
+						writeAdminError(w, rerr)
+						return
+					}
+					replaced = oldest.ID
+					d.logger.Printf("device replaced for pairing: %s", oldest.ID)
+				}
 			}
 			capability, secret, exp, err := d.store.CreateEnrollment()
 			if err != nil {
@@ -341,10 +359,11 @@ func (d *Daemon) adminHandler() http.Handler {
 				fragment += "." + macPub
 			}
 			writeJSON(w, http.StatusOK, AdminPairResponse{
-				URL:         base + "/pair/" + capability + "#" + fragment,
-				ExpiresAt:   exp,
-				MacPubkey:   macPub,
-				Fingerprint: macFingerprint(macPub),
+				URL:            base + "/pair/" + capability + "#" + fragment,
+				ExpiresAt:      exp,
+				MacPubkey:      macPub,
+				Fingerprint:    macFingerprint(macPub),
+				ReplacedDevice: replaced,
 			})
 		case "/admin/devices":
 			if r.Method != http.MethodGet {

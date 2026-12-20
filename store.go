@@ -86,6 +86,59 @@ type Store struct {
 	now         func() time.Time
 	dirty       bool
 	lastPersist time.Time
+	maxDevices  int // 0 = unlimited; enforced at enrollment (single-owner mode: 1)
+}
+
+var errDeviceLimit = errors.New("device limit reached")
+
+// SetMaxDevices sets the enrollment cap (0 = unlimited). Called by the
+// daemon from config at startup; tests set it directly.
+func (s *Store) SetMaxDevices(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxDevices = n
+}
+
+// ActiveDeviceCount reports non-expired devices (the enrollment budget).
+func (s *Store) ActiveDeviceCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	n := 0
+	for _, d := range s.state.Devices {
+		if now.Before(d.ExpiresAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// OldestActiveDevice returns the oldest non-expired device, for
+// Mac-authorized replacement pairing (rc pair --replace).
+func (s *Store) OldestActiveDevice() (DeviceView, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var best *Device
+	for i := range s.state.Devices {
+		d := &s.state.Devices[i]
+		if !now.Before(d.ExpiresAt) {
+			continue
+		}
+		if best == nil || d.CreatedAt.Before(best.CreatedAt) {
+			best = d
+		}
+	}
+	if best == nil {
+		return DeviceView{}, false
+	}
+	return DeviceView{
+		ID:        best.ID,
+		Name:      best.Name,
+		CreatedAt: best.CreatedAt,
+		ExpiresAt: best.ExpiresAt,
+		HasKey:    best.PublicKey != "",
+	}, true
 }
 
 func NewStore(path string, deviceTTL time.Duration) (*Store, error) {
@@ -414,6 +467,21 @@ func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u
 	codeHash := hashTokenBytes(secret)
 	if subtle.ConstantTimeCompare(codeHash[:], e.codeHash[:]) != 1 {
 		return Device{}, "", errInvalidEnrollment
+	}
+	// Single-owner cap: reject (without consuming) at the device limit.
+	// Checked only after the secret matches, under the same lock, so the
+	// generic web 404 carries no extra signal. The capability stays
+	// redeemable after a Mac-side revoke within its TTL.
+	if s.maxDevices > 0 {
+		active := 0
+		for _, d := range s.state.Devices {
+			if now.Before(d.ExpiresAt) {
+				active++
+			}
+		}
+		if active >= s.maxDevices {
+			return Device{}, "", errDeviceLimit
+		}
 	}
 	// Single-use: consume before any further work, restoring on any failure.
 	delete(s.enrollments, h)
