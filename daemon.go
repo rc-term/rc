@@ -346,6 +346,9 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
 	if d.exposeGate == nil {
 		return errors.New("direct_listen is not configured")
 	}
+	if ttl < 0 {
+		return fmt.Errorf("expose ttl %s must not be negative", ttl)
+	}
 	if enabled && ttl > maxExposeTTL {
 		return fmt.Errorf("expose ttl %s exceeds maximum %s", ttl, maxExposeTTL)
 	}
@@ -510,6 +513,12 @@ func (d *Daemon) Start() error {
 			_ = d.tlsLnV4.Close()
 			d.tlsLnV4 = nil
 		}
+		d.adminSrv = nil
+		d.httpSrv = nil
+		d.tlsSrv = nil
+		d.tlsSrvV4 = nil
+		d.exposeGate = nil
+		d.exposeGateV4 = nil
 	}
 
 	adminLn, err := net.Listen("unix", d.paths.Socket)
@@ -739,14 +748,15 @@ func shutdownHTTPServer(s *http.Server, ctx context.Context) {
 func (d *Daemon) Stop(ctx context.Context) error {
 	d.stopOnce.Do(func() {
 		d.cancel()
-		if d.pcp != nil {
-			d.pcp.Stop()
-			d.pcp.Wait(3 * time.Second)
-		}
 		servers := []*http.Server{}
+		var adminSrv *http.Server
 		d.mu.Lock()
+		if d.exposeTimer != nil {
+			d.exposeTimer.Stop()
+			d.exposeTimer = nil
+		}
 		if d.adminSrv != nil {
-			servers = append(servers, d.adminSrv)
+			adminSrv = d.adminSrv
 		}
 		if d.httpSrv != nil {
 			servers = append(servers, d.httpSrv)
@@ -759,6 +769,17 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		}
 		socket := d.paths.Socket
 		d.mu.Unlock()
+
+		// Shut the admin server down before touching PCP, so an
+		// in-flight expose request cannot race pcp.Start against
+		// pcp.Wait or spawn a mapping loop after shutdown.
+		if adminSrv != nil {
+			shutdownHTTPServer(adminSrv, ctx)
+		}
+		if d.pcp != nil {
+			d.pcp.Stop()
+			d.pcp.Wait(3 * time.Second)
+		}
 
 		errCh := make(chan error, len(servers)+4)
 		var shutdownWG sync.WaitGroup

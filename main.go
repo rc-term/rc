@@ -322,6 +322,9 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	if st.ExposedUntil != "" {
 		fmt.Fprintf(stdout, "exposed until: %s (auto-off)\n", st.ExposedUntil)
 	}
+	if st.PCPStatus != "" {
+		fmt.Fprintf(stdout, "pcp:      %s\n", st.PCPStatus)
+	}
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)

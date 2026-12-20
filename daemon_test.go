@@ -1225,3 +1225,13 @@ func TestDisableIfGenGenerationGuard(t *testing.T) {
 		t.Fatalf("exposeGen=%d want 8 after disable", d.exposeGen)
 	}
 }
+
+func TestSetExposureNegativeTTL(t *testing.T) {
+	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}}
+	if err := d.setExposure(true, -time.Second); err == nil {
+		t.Fatal("negative ttl accepted by setExposure")
+	}
+	if d.exposeGate.Enabled() {
+		t.Fatal("exposure enabled despite rejected negative ttl")
+	}
+}
