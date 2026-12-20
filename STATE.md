@@ -61,6 +61,27 @@
   freeze in effect** until home-network (Iliad Fibra) and iPhone
   acceptance — the maintainer probed from tethering only, which is not
   representative; no merge/push/tag/publication without approval.
+- **Whole-system audit on local branch `audit/whole-system`** (stacked on
+  `feat/auto-net-hardening` @ `046ed37`; nothing merged/pushed/tagged):
+  independent research (Ember + Neon High via `agy`) on IP certificates/
+  ACME, CertMagic/Caddy, private-CA iOS trust scope and mTLS (all
+  deferred/rejected with evidence — see PLAN.md), independent whole-system
+  adversarial review (Ember inline + Neon High) reconciled — 3 HIGH
+  (revocation starvation behind queued inputs, `rc off` not disabling
+  exposure, non-atomic enrollment clearing in `Off`), 6 MEDIUM and 3 LOW
+  groups verified against code and fixed with discriminating tests
+  (lock ordering, per-IP relay promotion cap + single-lookup pinning,
+  listener budget split, pair-replace pending clearing, CA hostname
+  requirement, browser auth-state erasure, PCP/DDNS/file-metadata
+  hardening) plus dead-wrapper subtraction (`RevokeAll`/`ClearShares`/
+  `ConsumeEnrollment`). Footprint vs V1 `main`: Go non-test 6,345→11,038
+  LOC, test 6,607→10,611, binary 11.96→12.61 MB, idle RSS ~14.6→14.7 MB,
+  FDs 12 both, goroutines 13 idle/flood both (21 after soak cycles),
+  PoP sign ~40µs/verify ~58µs, paste→visible median ~49ms isolated,
+  stream ~557 KB/s under synthetic flood, 150s soak RSS plateau ~21 MB
+  with flat FDs. `make check` + `make browser-test` green at
+  `85b10d3` (plus docs). **Freeze remains in effect**; home+iPhone
+  acceptance (incl. the iOS CA name-constraint negative test) pending.
 - **P0 relay-confidentiality implementation on local branch
   `impl/relay-confidentiality` (V1 `main` baseline preserved; nothing
   merged, pushed, tagged or published):** device-bound proof of possession

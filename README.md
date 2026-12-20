@@ -225,7 +225,8 @@ Multiple independent devices are supported. `rc devices` shows paired devices,
 last-seen time and expiry; `rc revoke <id-or-prefix>` removes one device and
 **immediately closes its active SSE streams** so no further output or input is
 accepted. `rc off` revokes all devices, clears shared sessions and pending
-enrollment codes; running tmux sessions are never touched.
+enrollment codes, and disables direct exposure (gate, live direct
+connections and PCP mappings); running tmux sessions are never touched.
 
 **Face ID / Touch ID / passkeys:** WebAuthn/passkeys were evaluated but are not
 implemented in this release. Implementing WebAuthn correctly without adding a
@@ -813,7 +814,7 @@ cloudflared tunnel --config ~/.cloudflared/config.yml run
 Notes: `tmux -CC new-session -s myapp` inside iTerm2 is the control-mode
 variant of the first line. `rc run --name myapp -- opencode` creates, shares
 and attaches in one step. `rc off` is the emergency stop (revokes all devices
-and shares; tmux sessions keep running). The last line is your external
+and shares and disables direct exposure; tmux sessions keep running). The last line is your external
 tunnel, only if you use one.
 
 ## Security and trust model

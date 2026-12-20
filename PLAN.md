@@ -445,8 +445,9 @@ to the gate (`pcp_enabled`; <=30m lifetimes, persisted nonces, epoch
 divergence recreation, sanity-checked replies, `rc net --pcp` read-only
 probe), cert hot-reload for operator-run ACME (lego/certbot files picked
 up at handshakes; corrupt replacement keeps previous, expired fails
-closed), local private CA (`rc ca init [hostname]` with single-hostname
-name constraints, `rc ca issue`, iOS profile), relay hardening
+closed), local private CA (`rc ca init <hostname>` required, or the
+explicit `--unconstrained` opt-in; single-hostname name constraints),
+`rc ca issue`, iOS profile), relay hardening
 (loopback-only connector target unless `--allow-nonloopback-target`,
 per-source-IP pending cap), non-SSE write deadlines, ctx-aware splice
 cancellation, DNS evidence-class reporting in `rc net`/`rc doctor`, and
@@ -467,6 +468,22 @@ reconciled at `7c49b9a` — confirmed findings fixed with regression
 tests (PCP wire encoding/nonce/lifecycle races, TTL enforcement,
 CA constraints and key checks, cert-reload and relay hardening,
 write deadlines); `make check` + `make browser-test` green.
+Whole-system audit on `audit/whole-system` (dual independent research
+Ember+Neon + dual adversarial review, reconciled): Let's Encrypt IP
+certificates are GA (160h `shortlived`, HTTP-01/TLS-ALPN-01 only) but
+rejected for dynamic IPv6 + sleeping Macs (~110 validations/yr, open
+80/443, origin churn breaks stored credentials); CertMagic and Caddy
+remain deferred (dependency/supervision surface buys nothing over
+stdlib TLS + external lego for DDNS-hostname ACME); mTLS rejected
+(Brave/iOS cannot reach profile identity keys); private CA stays, but
+`rc ca init` now requires a hostname constraint by default and iOS
+name-constraint enforcement for root-carried constraints remains
+empirically unverified — the on-device negative test (out-of-scope
+leaf must fail in Safari) is part of home acceptance. Confirmed
+review defects (revocation/exposure/enrollment races, listener
+budgets, relay pinning/caps, browser state clearing, PCP/DDNS/file
+metadata) fixed with regression tests; footprint measured (binary
+12.6 MB vs 12.0 MB V1, idle RSS ~15 MB both) with no new dependencies.
 Feature freeze after this milestone until home-network + iPhone
 acceptance.
 
