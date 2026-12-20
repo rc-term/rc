@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -204,8 +205,9 @@ type relayPending struct {
 }
 
 type relayServer struct {
-	opts relayOptions
-	ctx  context.Context // serve lifetime; cancels splices on shutdown
+	opts  relayOptions
+	ctx   context.Context // serve lifetime; cancels splices on shutdown
+	fails *relayFailLimiter
 
 	mu            sync.Mutex
 	pending       map[string]*relayPending
@@ -245,7 +247,7 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 		return fmt.Errorf("relay public listen: %w", err)
 	}
 	defer publicLn.Close()
-	s := &relayServer{opts: opts, ctx: ctx, pending: make(map[string]*relayPending), pendingIPs: make(map[string]int), activeIPs: make(map[string]int)}
+	s := &relayServer{opts: opts, ctx: ctx, fails: newRelayFailLimiter(), pending: make(map[string]*relayPending), pendingIPs: make(map[string]int), activeIPs: make(map[string]int)}
 	if opts.ready != nil {
 		opts.ready(publicLn.Addr().String(), controlLn.Addr().String())
 	}
@@ -446,6 +448,10 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	if first != "HELLO control v1" {
 		return
 	}
+	srcIP := relayRemoteIP(conn)
+	if s.fails != nil && s.fails.blocked(srcIP) {
+		return
+	}
 	nonceBytes := make([]byte, 16)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return
@@ -460,11 +466,20 @@ func (s *relayServer) handleControl(conn net.Conn, releasePreAuth func()) {
 	}
 	parts := strings.Fields(line)
 	if len(parts) != 2 || parts[0] != "AUTH" {
+		if s.fails != nil {
+			s.fails.fail(srcIP)
+		}
 		return
 	}
 	got, err := hex.DecodeString(parts[1])
 	if err != nil || !hmac.Equal(got, relayMAC(s.opts.token, "rc-relay-v1\n"+nonce)) {
+		if s.fails != nil {
+			s.fails.fail(srcIP)
+		}
 		return
+	}
+	if s.fails != nil {
+		s.fails.succeed(srcIP)
 	}
 	if _, err := io.WriteString(conn, "OK\n"); err != nil {
 		return
@@ -507,9 +522,6 @@ type relayConnectOptions struct {
 	token       string
 	fingerprint string // lowercase hex SHA-256 of relay cert DER
 	target      string
-	// allowNonLoopbackTarget permits a LAN target; default false
-	// keeps the connector a loopback-only splice (no LAN pivot).
-	allowNonLoopbackTarget bool
 	// targetAddrs are the startup-pinned IP:port dial addresses
 	// (resolved once, so per-stream dials cannot be rebound by DNS
 	// to a different host). Computed by runRelayConnect when nil.
@@ -525,16 +537,18 @@ var relayLookupHost = net.LookupHost
 // pinRelayTarget validates and resolves the target in a SINGLE
 // lookup to literal IP:port addresses. Per-stream dials use only
 // these pinned addresses, closing the validate-now/dial-by-name
-// DNS rebinding window. When allowNonLoopback is false every
-// resolved address (including for "localhost") must be loopback.
-func pinRelayTarget(target string, allowNonLoopback bool) ([]string, error) {
+// DNS rebinding window. Every resolved address (including for
+// "localhost") must be loopback: the connector is a loopback-only
+// splice and must never become a LAN pivot. There is deliberately
+// no override flag.
+func pinRelayTarget(target string) ([]string, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, fmt.Errorf("invalid relay target %q: %w", target, err)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if !allowNonLoopback && !ip.IsLoopback() {
-			return nil, fmt.Errorf("relay target %q is not loopback (pass --allow-nonloopback-target to override)", target)
+		if !ip.IsLoopback() {
+			return nil, fmt.Errorf("relay target %q is not loopback", target)
 		}
 		return []string{net.JoinHostPort(ip.String(), port)}, nil
 	}
@@ -548,8 +562,8 @@ func pinRelayTarget(target string, allowNonLoopback bool) ([]string, error) {
 		if ip == nil {
 			continue
 		}
-		if !allowNonLoopback && !ip.IsLoopback() {
-			return nil, fmt.Errorf("relay target %q does not resolve only to loopback (pass --allow-nonloopback-target to override)", target)
+		if !ip.IsLoopback() {
+			return nil, fmt.Errorf("relay target %q does not resolve only to loopback", target)
 		}
 		out = append(out, net.JoinHostPort(ip.String(), port))
 	}
@@ -559,23 +573,20 @@ func pinRelayTarget(target string, allowNonLoopback bool) ([]string, error) {
 	return out, nil
 }
 
-// validateRelayTarget refuses non-loopback connector targets unless
-// explicitly allowed: with a LAN target the relay would become a
-// pivot to that one service. Hostnames must resolve entirely to
-// loopback addresses.
-func validateRelayTarget(target string, allowNonLoopback bool) error {
+// validateRelayTarget refuses non-loopback connector targets: with a
+// LAN target the relay would become a pivot to that one service.
+// Hostnames must resolve entirely to loopback addresses. There is
+// deliberately no override.
+func validateRelayTarget(target string) error {
 	host, _, err := net.SplitHostPort(target)
 	if err != nil {
 		return fmt.Errorf("invalid relay target %q: %w", target, err)
-	}
-	if allowNonLoopback {
-		return nil
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			return nil
 		}
-		return fmt.Errorf("relay target %q is not loopback (pass --allow-nonloopback-target to override)", target)
+		return fmt.Errorf("relay target %q is not loopback", target)
 	}
 	ips, err := relayLookupHost(host)
 	if err != nil {
@@ -584,7 +595,7 @@ func validateRelayTarget(target string, allowNonLoopback bool) error {
 	for _, s := range ips {
 		ip := net.ParseIP(s)
 		if ip == nil || !ip.IsLoopback() {
-			return fmt.Errorf("relay target %q does not resolve only to loopback (pass --allow-nonloopback-target to override)", target)
+			return fmt.Errorf("relay target %q does not resolve only to loopback", target)
 		}
 	}
 	return nil
@@ -624,7 +635,7 @@ func relayDialTLS(addr, fingerprint string) (*tls.Conn, error) {
 
 func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
 	if opts.targetAddrs == nil {
-		pinned, err := pinRelayTarget(opts.target, opts.allowNonLoopbackTarget)
+		pinned, err := pinRelayTarget(opts.target)
 		if err != nil {
 			return err
 		}
@@ -796,6 +807,23 @@ func parseRelayFlags(args []string, allowed map[string]bool) (map[string]string,
 	return out, nil
 }
 
+// relayTokenStrongEnough enforces a minimum-entropy floor: the token
+// is an HMAC key an online attacker can guess against the control
+// port, so it must carry at least 32 bytes of material. Hex or
+// base64 encodings are decoded first; anything else must simply be
+// at least 32 bytes long.
+func relayTokenStrongEnough(tok string) bool {
+	if b, err := hex.DecodeString(tok); err == nil && len(b) >= 32 {
+		return true
+	}
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(tok); err == nil && len(b) >= 32 {
+			return true
+		}
+	}
+	return len(tok) >= 32
+}
+
 func relayTokenFromEnv(name string) (string, error) {
 	if name == "" {
 		name = "RC_RELAY_TOKEN"
@@ -804,7 +832,105 @@ func relayTokenFromEnv(name string) (string, error) {
 	if tok == "" {
 		return "", fmt.Errorf("relay token environment variable %s is not set", name)
 	}
+	if !relayTokenStrongEnough(tok) {
+		return "", fmt.Errorf("relay token in %s is too weak: generate 32 random bytes (e.g. openssl rand -base64 32)", name)
+	}
 	return tok, nil
+}
+
+// relayFailLimiter rate-limits control-port authentication failures
+// per source IP: after relayFailMax failures inside the window the
+// IP is blocked for relayFailBlock. The map is hard-capped; expired
+// entries are swept before evicting live ones.
+type relayFailLimiter struct {
+	mu sync.Mutex
+	m  map[string]*relayFailEnt
+}
+
+type relayFailEnt struct {
+	count        int
+	first        time.Time
+	blockedUntil time.Time
+}
+
+const (
+	relayFailMax        = 5
+	relayFailWindow     = time.Minute
+	relayFailBlock      = time.Minute
+	relayFailMaxEntries = 4096
+)
+
+func newRelayFailLimiter() *relayFailLimiter {
+	return &relayFailLimiter{m: make(map[string]*relayFailEnt)}
+}
+
+func (l *relayFailLimiter) blocked(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.m[ip]
+	return ok && time.Now().Before(e.blockedUntil)
+}
+
+func (l *relayFailLimiter) fail(ip string) {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.m[ip]
+	if !ok {
+		if len(l.m) >= relayFailMaxEntries {
+			l.sweepLocked(now)
+		}
+		e = &relayFailEnt{first: now}
+		l.m[ip] = e
+	}
+	if now.After(e.blockedUntil) && now.Sub(e.first) > relayFailWindow {
+		e.count = 0
+		e.first = now
+		e.blockedUntil = time.Time{}
+	}
+	e.count++
+	if e.count >= relayFailMax {
+		e.blockedUntil = now.Add(relayFailBlock)
+	}
+}
+
+func (l *relayFailLimiter) succeed(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.m, ip)
+}
+
+func (l *relayFailLimiter) sweepLocked(now time.Time) {
+	for ip, e := range l.m {
+		if !now.Before(e.blockedUntil) && now.Sub(e.first) > relayFailWindow {
+			delete(l.m, ip)
+		}
+	}
+	// Still full of live entries: evict the oldest first-seen.
+	for len(l.m) >= relayFailMaxEntries {
+		var oldestIP string
+		var oldest time.Time
+		for ip, e := range l.m {
+			if oldestIP == "" || e.first.Before(oldest) {
+				oldestIP, oldest = ip, e.first
+			}
+		}
+		if oldestIP == "" {
+			return
+		}
+		delete(l.m, oldestIP)
+	}
+}
+
+func relayRemoteIP(conn net.Conn) string {
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return ""
+	}
+	if ta, ok := addr.(*net.TCPAddr); ok {
+		return ta.IP.String()
+	}
+	return addr.String()
 }
 
 func cmdRelayServe(args []string, stdout, stderr io.Writer) int {
@@ -835,10 +961,10 @@ func cmdRelayServe(args []string, stdout, stderr io.Writer) int {
 
 func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	flags, err := parseRelayFlags(args, map[string]bool{
-		"relay": true, "target": true, "token-env": true, "fingerprint": true, "allow-nonloopback-target": true,
+		"relay": true, "target": true, "token-env": true, "fingerprint": true,
 	})
 	if err != nil || flags["relay"] == "" || flags["fingerprint"] == "" {
-		fmt.Fprintf(stderr, "rc: usage: rc relay connect --relay HOST:PORT --fingerprint HEX [--target 127.0.0.1:8788] [--token-env NAME] [--allow-nonloopback-target]\n")
+		fmt.Fprintf(stderr, "rc: usage: rc relay connect --relay HOST:PORT --fingerprint HEX [--target 127.0.0.1:8788] [--token-env NAME]\n")
 		return 2
 	}
 	if fb, err := hex.DecodeString(flags["fingerprint"]); err != nil || len(fb) != 32 {
@@ -854,21 +980,7 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	if target == "" {
 		target = "127.0.0.1:8788"
 	}
-	// Strict boolean: presence alone must not enable the override,
-	// or a wrapper passing =false silently opens the LAN pivot.
-	allowNonLoopback := false
-	if v, present := flags["allow-nonloopback-target"]; present {
-		switch v {
-		case "", "true":
-			allowNonLoopback = true
-		case "false":
-			allowNonLoopback = false
-		default:
-			fmt.Fprintf(stderr, "rc: --allow-nonloopback-target must be a boolean (got %q)\n", v)
-			return 2
-		}
-	}
-	if err := validateRelayTarget(target, allowNonLoopback); err != nil {
+	if err := validateRelayTarget(target); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 2
 	}
@@ -877,7 +989,7 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "rc relay: connecting to %s, target %s (Ctrl-C to stop)\n", flags["relay"], target)
 	if err := runRelayConnect(ctx, relayConnectOptions{
 		relayAddr: flags["relay"], token: token,
-		fingerprint: strings.ToLower(flags["fingerprint"]), target: target, allowNonLoopbackTarget: allowNonLoopback,
+		fingerprint: strings.ToLower(flags["fingerprint"]), target: target,
 		logf: func(format string, a ...any) { fmt.Fprintf(stdout, format+"\n", a...) },
 	}); err != nil {
 		fmt.Fprintf(stderr, "rc: relay connect: %v\n", err)

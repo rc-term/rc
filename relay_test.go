@@ -55,7 +55,7 @@ func TestOpaqueRelaySignalDial(t *testing.T) {
 		serveErr <- runRelayServe(ctx, relayOptions{
 			publicListen: "127.0.0.1:0", controlListen: "127.0.0.1:0",
 			certFile: cert.certPath, keyFile: cert.keyPath,
-			token: "test-relay-token", pendingTimeout: 3 * time.Second, idleTimeout: 10 * time.Second,
+			token: strings.Repeat("ab", 32), pendingTimeout: 3 * time.Second, idleTimeout: 10 * time.Second,
 			ready: func(pub, ctrl string) { readyCh <- [2]string{pub, ctrl} },
 		})
 	}()
@@ -76,7 +76,7 @@ func TestOpaqueRelaySignalDial(t *testing.T) {
 	defer ccancel()
 	go func() {
 		_ = runRelayConnect(cctx, relayConnectOptions{
-			relayAddr: controlAddr, token: "test-relay-token", fingerprint: fp,
+			relayAddr: controlAddr, token: strings.Repeat("ab", 32), fingerprint: fp,
 			target: targetAddr, idleTimeout: 10 * time.Second,
 		})
 	}()
@@ -345,7 +345,7 @@ func TestRelayRejectsBadStreamMAC(t *testing.T) {
 		_ = runRelayServe(ctx, relayOptions{
 			publicListen: "127.0.0.1:0", controlListen: "127.0.0.1:0",
 			certFile: cert.certPath, keyFile: cert.keyPath,
-			token: "test-relay-token", pendingTimeout: 3 * time.Second, idleTimeout: 10 * time.Second,
+			token: strings.Repeat("ab", 32), pendingTimeout: 3 * time.Second, idleTimeout: 10 * time.Second,
 			ready: func(pub, ctrl string) { readyCh <- [2]string{pub, ctrl} },
 		})
 	}()
@@ -549,20 +549,17 @@ func TestRelayPendingPerIPCap(t *testing.T) {
 
 func TestValidateRelayTarget(t *testing.T) {
 	for _, tg := range []string{"127.0.0.1:8788", "[::1]:8788", "localhost:8788"} {
-		if err := validateRelayTarget(tg, false); err != nil {
-			t.Errorf("%s rejected without override: %v", tg, err)
+		if err := validateRelayTarget(tg); err != nil {
+			t.Errorf("%s rejected: %v", tg, err)
 		}
 	}
-	if err := validateRelayTarget("192.168.1.10:8788", false); err == nil {
-		t.Error("LAN IPv4 target accepted without override")
+	if err := validateRelayTarget("192.168.1.10:8788"); err == nil {
+		t.Error("LAN IPv4 target accepted; connector must stay loopback-only")
 	}
-	if err := validateRelayTarget("192.168.1.10:8788", true); err != nil {
-		t.Errorf("LAN target with override rejected: %v", err)
-	}
-	if err := validateRelayTarget("not-a-host.invalid:8788", false); err == nil {
+	if err := validateRelayTarget("not-a-host.invalid:8788"); err == nil {
 		t.Error("unresolvable hostname target accepted")
 	}
-	if err := validateRelayTarget("missing-port", false); err == nil {
+	if err := validateRelayTarget("missing-port"); err == nil {
 		t.Error("target without port accepted")
 	}
 }
@@ -638,14 +635,14 @@ func (e *relayStatusError) Error() string { return fmt.Sprintf("status %d", e.co
 
 // Pinned relay targets are literal IPs resolved once at startup.
 func TestPinRelayTarget(t *testing.T) {
-	addrs, err := pinRelayTarget("127.0.0.1:8787", false)
+	addrs, err := pinRelayTarget("127.0.0.1:8787")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(addrs) != 1 || addrs[0] != "127.0.0.1:8787" {
 		t.Fatalf("pinned=%v", addrs)
 	}
-	addrs, err = pinRelayTarget("localhost:8787", false)
+	addrs, err = pinRelayTarget("localhost:8787")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -662,8 +659,8 @@ func TestPinRelayTarget(t *testing.T) {
 			t.Fatalf("pinned addr %q not a loopback IP:port", a)
 		}
 	}
-	if _, err := pinRelayTarget("example.com:8787", false); err == nil {
-		t.Fatal("non-loopback target pinned without opt-in")
+	if _, err := pinRelayTarget("example.com:8787"); err == nil {
+		t.Fatal("non-loopback target pinned")
 	}
 }
 
@@ -709,40 +706,91 @@ func TestPinRelayTargetSingleLookupEnforcesLoopback(t *testing.T) {
 		return []string{"192.168.1.10"}, nil
 	}
 	defer func() { relayLookupHost = orig }()
-	if _, err := pinRelayTarget("localhost:8788", false); err == nil {
-		t.Fatal("localhost resolving to a LAN IP was pinned without opt-in")
+	if _, err := pinRelayTarget("localhost:8788"); err == nil {
+		t.Fatal("localhost resolving to a LAN IP was pinned")
 	}
 	if calls != 1 {
 		t.Fatalf("pin made %d lookups, want exactly 1", calls)
 	}
-	addrs, err := pinRelayTarget("localhost:8788", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(addrs) != 1 || addrs[0] != "192.168.1.10:8788" {
-		t.Fatalf("pinned=%v", addrs)
-	}
-	if calls != 2 {
-		t.Fatalf("pin made %d lookups total, want 2 (one per pin)", calls)
-	}
 }
 
-// The non-loopback override is a strict boolean: =false must not
-// enable it, and junk values are usage errors.
-func TestRelayConnectAllowFlagStrictBoolean(t *testing.T) {
-	t.Setenv("RC_RELAY_TOKEN", "test-token")
+// There is no non-loopback target override: LAN targets are refused
+// and the removed flag is now an unknown-flag usage error.
+func TestRelayConnectRejectsNonLoopbackTarget(t *testing.T) {
+	t.Setenv("RC_RELAY_TOKEN", strings.Repeat("ab", 32))
 	fp := strings.Repeat("0", 64)
 	base := []string{"--relay", "127.0.0.1:1", "--fingerprint", fp, "--target", "192.168.1.10:8788"}
 	var errBuf bytes.Buffer
-	if rc := cmdRelayConnect(append(append([]string{}, base...), "--allow-nonloopback-target=false"), io.Discard, &errBuf); rc != 2 {
-		t.Fatalf("=false rc=%d want 2 (stderr=%q)", rc, errBuf.String())
+	if rc := cmdRelayConnect(base, io.Discard, &errBuf); rc != 2 {
+		t.Fatalf("LAN target rc=%d want 2 (stderr=%q)", rc, errBuf.String())
 	}
 	if !strings.Contains(errBuf.String(), "not loopback") {
-		t.Fatalf("=false stderr=%q want loopback refusal", errBuf.String())
+		t.Fatalf("LAN target stderr=%q want loopback refusal", errBuf.String())
 	}
 	errBuf.Reset()
-	if rc := cmdRelayConnect(append(append([]string{}, base...), "--allow-nonloopback-target=bogus"), io.Discard, &errBuf); rc != 2 {
-		t.Fatalf("=bogus rc=%d want 2 (stderr=%q)", rc, errBuf.String())
+	if rc := cmdRelayConnect(append(append([]string{}, base...), "--allow-nonloopback-target=true"), io.Discard, &errBuf); rc != 2 {
+		t.Fatalf("removed flag rc=%d want 2 (stderr=%q)", rc, errBuf.String())
+	}
+}
+
+func TestRelayTokenStrengthFloor(t *testing.T) {
+	weak := []string{"", "short", "test-token", strings.Repeat("a", 31), strings.Repeat("ab", 15)}
+	for _, tok := range weak {
+		if relayTokenStrongEnough(tok) {
+			t.Errorf("weak token %q accepted", tok)
+		}
+	}
+	strong := []string{
+		strings.Repeat("ab", 32),                 // 32 bytes hex
+		opensslRandB64Fixture,                    // 32 bytes base64
+		"raw-passphrase-material-of-32+-bytes!!", // >=32 raw bytes
+	}
+	for _, tok := range strong {
+		if !relayTokenStrongEnough(tok) {
+			t.Errorf("strong token %q rejected", tok)
+		}
+	}
+	t.Setenv("RC_RELAY_TOKEN", "test-token")
+	if _, err := relayTokenFromEnv(""); err == nil {
+		t.Fatal("weak env token accepted")
+	}
+	t.Setenv("RC_RELAY_TOKEN", strings.Repeat("ab", 32))
+	if _, err := relayTokenFromEnv(""); err != nil {
+		t.Fatalf("strong env token rejected: %v", err)
+	}
+}
+
+const opensslRandB64Fixture = "dGVzdC1yZWxheS10b2tlbi1tYXRlcmlhbC1mb3ItdGVzdHM="
+
+func TestRelayFailLimiter(t *testing.T) {
+	l := newRelayFailLimiter()
+	ip := "203.0.113.7"
+	for i := 0; i < relayFailMax-1; i++ {
+		l.fail(ip)
+		if l.blocked(ip) {
+			t.Fatalf("blocked after %d failures, want threshold %d", i+1, relayFailMax)
+		}
+	}
+	l.fail(ip)
+	if !l.blocked(ip) {
+		t.Fatalf("not blocked after %d failures", relayFailMax)
+	}
+	if l.blocked("203.0.113.8") {
+		t.Fatal("unrelated IP blocked")
+	}
+	l.succeed(ip)
+	if l.blocked(ip) {
+		t.Fatal("still blocked after success reset")
+	}
+	// Entries stay bounded under a spray of distinct IPs.
+	for i := 0; i < relayFailMaxEntries+100; i++ {
+		l.fail(strings.Repeat("x", 1) + string(rune(i%250)) + string(rune(i/250)))
+	}
+	l.mu.Lock()
+	n := len(l.m)
+	l.mu.Unlock()
+	if n > relayFailMaxEntries {
+		t.Fatalf("limiter entries=%d exceeds cap %d", n, relayFailMaxEntries)
 	}
 }
 
