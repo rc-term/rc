@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -441,6 +443,130 @@ func TestBufferedConnCloseWrite(t *testing.T) {
 	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("client read err=%v want EOF after CloseWrite through wrapper", err)
 	}
+}
+
+func TestRelayPendingPerIPCap(t *testing.T) {
+	ctrlLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlLn.Close()
+	ctrlClient, err := net.Dial("tcp", ctrlLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlClient.Close()
+	ctrlServer, err := ctrlLn.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlServer.Close()
+	go func() { _, _ = io.Copy(io.Discard, ctrlClient) }()
+	s := &relayServer{
+		opts:          relayOptions{pendingTimeout: 30 * time.Second},
+		pending:       make(map[string]*relayPending),
+		pendingIPs:    make(map[string]int),
+		controlConn:   ctrlServer,
+		controlWriter: ctrlServer,
+		controlMu:     &sync.Mutex{},
+	}
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubLn.Close()
+	go func() {
+		for {
+			c, err := pubLn.Accept()
+			if err != nil {
+				return
+			}
+			go s.handlePublic(c)
+		}
+	}()
+	clients := make([]net.Conn, 0, 5)
+	for i := 0; i < 5; i++ {
+		c, err := net.Dial("tcp", pubLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		clients = append(clients, c)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		n := len(s.pending)
+		s.mu.Unlock()
+		if n == relayMaxPendingPerIP {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	s.mu.Lock()
+	n := len(s.pending)
+	s.mu.Unlock()
+	if n != relayMaxPendingPerIP {
+		t.Fatalf("pending=%d want per-IP cap %d", n, relayMaxPendingPerIP)
+	}
+	// The excess connection from the same source IP must be refused.
+	last := clients[len(clients)-1]
+	_ = last.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := last.Read(make([]byte, 1)); err == nil {
+		t.Fatal("excess pending connection from same IP was not refused")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("excess pending connection still open (read timed out)")
+	}
+	// A kept pending connection stays open (read times out, no EOF).
+	first := clients[0]
+	_ = first.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := first.Read(make([]byte, 1)); err == nil {
+		t.Fatal("kept pending connection unexpectedly readable")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("kept pending connection err=%v want timeout", err)
+	}
+}
+
+func TestValidateRelayTarget(t *testing.T) {
+	for _, tg := range []string{"127.0.0.1:8788", "[::1]:8788", "localhost:8788"} {
+		if err := validateRelayTarget(tg, false); err != nil {
+			t.Errorf("%s rejected without override: %v", tg, err)
+		}
+	}
+	if err := validateRelayTarget("192.168.1.10:8788", false); err == nil {
+		t.Error("LAN IPv4 target accepted without override")
+	}
+	if err := validateRelayTarget("192.168.1.10:8788", true); err != nil {
+		t.Errorf("LAN target with override rejected: %v", err)
+	}
+	if err := validateRelayTarget("not-a-host.invalid:8788", false); err == nil {
+		t.Error("unresolvable hostname target accepted")
+	}
+	if err := validateRelayTarget("missing-port", false); err == nil {
+		t.Error("target without port accepted")
+	}
+}
+
+func FuzzReadRelayLine(f *testing.F) {
+	f.Add("HELLO control\n")
+	f.Add("OPEN abc\n")
+	f.Add("\n")
+	f.Add("no-newline-at-all")
+	f.Add(strings.Repeat("x", 600))
+	f.Add(strings.Repeat("x", 600) + "\n")
+	f.Fuzz(func(t *testing.T, s string) {
+		r := bufio.NewReader(strings.NewReader(s))
+		line, err := readRelayLine(r)
+		if err == nil {
+			if len(line) > relayLineLimit {
+				t.Fatalf("accepted line of %d bytes > limit %d", len(line), relayLineLimit)
+			}
+			return
+		}
+		if err.Error() != "relay line too long" && !errors.Is(err, io.EOF) {
+			t.Fatalf("unexpected error %v for input %q", err, s)
+		}
+	})
 }
 
 type relayStatusError struct{ code int }

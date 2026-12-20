@@ -35,10 +35,11 @@ import (
 // (pre-shared token from the environment, never argv/logs).
 
 const (
-	relayMaxPending  = 64
-	relayMaxStreams  = 64
-	relayLineLimit   = 512
-	relayDialTimeout = 10 * time.Second
+	relayMaxPending      = 64
+	relayMaxStreams      = 64
+	relayMaxPendingPerIP = 4 // one source cannot pin every pending slot
+	relayLineLimit       = 512
+	relayDialTimeout     = 10 * time.Second
 )
 
 func relayMAC(token, msg string) []byte {
@@ -193,6 +194,7 @@ type relayServer struct {
 
 	mu            sync.Mutex
 	pending       map[string]*relayPending
+	pendingIPs    map[string]int
 	streams       int
 	controlConn   net.Conn
 	controlWriter net.Conn
@@ -227,7 +229,7 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 		return fmt.Errorf("relay public listen: %w", err)
 	}
 	defer publicLn.Close()
-	s := &relayServer{opts: opts, pending: make(map[string]*relayPending)}
+	s := &relayServer{opts: opts, pending: make(map[string]*relayPending), pendingIPs: make(map[string]int)}
 	if opts.ready != nil {
 		opts.ready(publicLn.Addr().String(), controlLn.Addr().String())
 	}
@@ -267,9 +269,36 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 	}
 }
 
+func connSourceIP(c net.Conn) string {
+	if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
+		return ta.IP.String()
+	}
+	host, _, err := net.SplitHostPort(c.RemoteAddr().String())
+	if err == nil {
+		return host
+	}
+	return ""
+}
+
+// deletePendingLocked removes id and its per-IP pending count;
+// caller must hold s.mu. Returns the removed entry, or nil.
+func (s *relayServer) deletePendingLocked(id string) *relayPending {
+	p, ok := s.pending[id]
+	if !ok {
+		return nil
+	}
+	delete(s.pending, id)
+	if ip := connSourceIP(p.conn); ip != "" && s.pendingIPs[ip] > 0 {
+		s.pendingIPs[ip]--
+	}
+	return p
+}
+
 func (s *relayServer) handlePublic(conn net.Conn) {
 	s.mu.Lock()
-	if s.controlConn == nil || s.streams+len(s.pending) >= relayMaxStreams {
+	srcIP := connSourceIP(conn)
+	if s.controlConn == nil || s.streams+len(s.pending) >= relayMaxStreams ||
+		(srcIP != "" && s.pendingIPs[srcIP] >= relayMaxPendingPerIP) {
 		s.mu.Unlock()
 		_ = conn.Close()
 		return
@@ -284,8 +313,7 @@ func (s *relayServer) handlePublic(conn net.Conn) {
 	p := &relayPending{conn: conn}
 	p.timer = time.AfterFunc(s.opts.pendingTimeout, func() {
 		s.mu.Lock()
-		if cur, ok := s.pending[id]; ok && cur == p {
-			delete(s.pending, id)
+		if cur := s.deletePendingLocked(id); cur == p {
 			s.mu.Unlock()
 			_ = conn.Close()
 			return
@@ -293,6 +321,12 @@ func (s *relayServer) handlePublic(conn net.Conn) {
 		s.mu.Unlock()
 	})
 	s.pending[id] = p
+	if s.pendingIPs == nil {
+		s.pendingIPs = make(map[string]int)
+	}
+	if srcIP != "" {
+		s.pendingIPs[srcIP]++
+	}
 	writer, wmu := s.controlWriter, s.controlMu
 	s.mu.Unlock()
 
@@ -301,11 +335,7 @@ func (s *relayServer) handlePublic(conn net.Conn) {
 		// that raced ahead; only fail the phone side if it is still
 		// pending (same ownership check as the expiry timer).
 		s.mu.Lock()
-		stillPending := false
-		if cur, ok := s.pending[id]; ok && cur == p {
-			delete(s.pending, id)
-			stillPending = true
-		}
+		stillPending := s.deletePendingLocked(id) == p
 		s.mu.Unlock()
 		p.timer.Stop()
 		if stillPending {
@@ -342,7 +372,7 @@ func (s *relayServer) handleControl(conn net.Conn) {
 			ok = false // leave pending; its timer expires it
 		}
 		if ok {
-			delete(s.pending, id)
+			s.deletePendingLocked(id)
 			s.streams++
 		}
 		s.mu.Unlock()
@@ -420,8 +450,45 @@ type relayConnectOptions struct {
 	token       string
 	fingerprint string // lowercase hex SHA-256 of relay cert DER
 	target      string
-	idleTimeout time.Duration
-	logf        func(format string, args ...any)
+	// allowNonLoopbackTarget permits a LAN target; default false
+	// keeps the connector a loopback-only splice (no LAN pivot).
+	allowNonLoopbackTarget bool
+	idleTimeout            time.Duration
+	logf                   func(format string, args ...any)
+}
+
+// validateRelayTarget refuses non-loopback connector targets unless
+// explicitly allowed: with a LAN target the relay would become a
+// pivot to that one service. Hostnames must resolve entirely to
+// loopback addresses.
+func validateRelayTarget(target string, allowNonLoopback bool) error {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return fmt.Errorf("invalid relay target %q: %w", target, err)
+	}
+	if allowNonLoopback {
+		return nil
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("relay target %q is not loopback (pass --allow-nonloopback-target to override)", target)
+	}
+	ips, err := net.LookupHost(host)
+	if err != nil {
+		return fmt.Errorf("relay target %q: %w", target, err)
+	}
+	for _, s := range ips {
+		ip := net.ParseIP(s)
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("relay target %q does not resolve only to loopback (pass --allow-nonloopback-target to override)", target)
+		}
+	}
+	return nil
 }
 
 func relayDialTLS(addr, fingerprint string) (*tls.Conn, error) {
@@ -457,6 +524,9 @@ func relayDialTLS(addr, fingerprint string) (*tls.Conn, error) {
 }
 
 func runRelayConnect(ctx context.Context, opts relayConnectOptions) error {
+	if err := validateRelayTarget(opts.target, opts.allowNonLoopbackTarget); err != nil {
+		return err
+	}
 	if opts.token == "" {
 		return errors.New("relay token is empty")
 	}
@@ -653,10 +723,10 @@ func cmdRelayServe(args []string, stdout, stderr io.Writer) int {
 
 func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	flags, err := parseRelayFlags(args, map[string]bool{
-		"relay": true, "target": true, "token-env": true, "fingerprint": true,
+		"relay": true, "target": true, "token-env": true, "fingerprint": true, "allow-nonloopback-target": true,
 	})
 	if err != nil || flags["relay"] == "" || flags["fingerprint"] == "" {
-		fmt.Fprintf(stderr, "rc: usage: rc relay connect --relay HOST:PORT --fingerprint HEX [--target 127.0.0.1:8788] [--token-env NAME]\n")
+		fmt.Fprintf(stderr, "rc: usage: rc relay connect --relay HOST:PORT --fingerprint HEX [--target 127.0.0.1:8788] [--token-env NAME] [--allow-nonloopback-target]\n")
 		return 2
 	}
 	if fb, err := hex.DecodeString(flags["fingerprint"]); err != nil || len(fb) != 32 {
@@ -672,12 +742,17 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	if target == "" {
 		target = "127.0.0.1:8788"
 	}
+	_, allowNonLoopback := flags["allow-nonloopback-target"]
+	if err := validateRelayTarget(target, allowNonLoopback); err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stdout, "rc relay: connecting to %s, target %s (Ctrl-C to stop)\n", flags["relay"], target)
 	if err := runRelayConnect(ctx, relayConnectOptions{
 		relayAddr: flags["relay"], token: token,
-		fingerprint: strings.ToLower(flags["fingerprint"]), target: target,
+		fingerprint: strings.ToLower(flags["fingerprint"]), target: target, allowNonLoopbackTarget: allowNonLoopback,
 		logf: func(format string, a ...any) { fmt.Fprintf(stdout, format+"\n", a...) },
 	}); err != nil {
 		fmt.Fprintf(stderr, "rc: relay connect: %v\n", err)
