@@ -236,7 +236,7 @@ func TestCmdCA(t *testing.T) {
 	}
 	outBuf.Reset()
 	errBuf.Reset()
-	if code := cmdCA(paths, []string{"init"}, &outBuf, &errBuf); code != 0 {
+	if code := cmdCA(paths, []string{"init", "rc.example.com"}, &outBuf, &errBuf); code != 0 {
 		t.Fatalf("init code=%d err=%q", code, errBuf.String())
 	}
 	if !strings.Contains(outBuf.String(), "ca fingerprint") {
@@ -323,5 +323,54 @@ func TestLocalCAKeyAndInitGuards(t *testing.T) {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("refused leaf wrote %s (stat err=%v)", p, err)
 		}
+	}
+}
+
+func TestCmdCARequiresHostnameConstraintByDefault(t *testing.T) {
+	mkPaths := func() Paths {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return Paths{DataDir: dir}
+	}
+	var outBuf, errBuf bytes.Buffer
+	paths := mkPaths()
+	if code := cmdCA(paths, []string{"init"}, &outBuf, &errBuf); code != 2 {
+		t.Fatalf("bare init code=%d want 2 (err=%q)", code, errBuf.String())
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdCA(paths, []string{"init", "rc.example.com"}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("init with hostname code=%d err=%q", code, errBuf.String())
+	}
+	prof, err := os.ReadFile(filepath.Join(paths.DataDir, "rc-ca.mobileconfig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prof), "single hostname") || strings.Contains(string(prof), "UNCONSTRAINED") {
+		t.Fatalf("constrained profile description wrong:\n%s", prof)
+	}
+	// Explicit opt-in path warns loudly and labels the profile.
+	paths2 := mkPaths()
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := cmdCA(paths2, []string{"init", "--unconstrained"}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("unconstrained init code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "UNCONSTRAINED") {
+		t.Fatalf("unconstrained init missing warning: %q", errBuf.String())
+	}
+	prof2, err := os.ReadFile(filepath.Join(paths2.DataDir, "rc-ca.mobileconfig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prof2), "WARNING: trusts an UNCONSTRAINED") {
+		t.Fatalf("unconstrained profile description wrong:\n%s", prof2)
+	}
+	// Hostname and --unconstrained together are contradictory.
+	paths3 := mkPaths()
+	if code := cmdCA(paths3, []string{"init", "rc.example.com", "--unconstrained"}, &outBuf, &errBuf); code != 2 {
+		t.Fatalf("host+unconstrained code=%d want 2", code)
 	}
 }

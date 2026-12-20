@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1315,4 +1316,65 @@ func TestTLSListenFloodDoesNotStarveLoopbackHTTP(t *testing.T) {
 		t.Fatalf("loopback HTTP starved by tls_listen flood: %v", err)
 	}
 	resp.Body.Close()
+}
+
+// pair --replace must invalidate earlier pending enrollments so
+// they cannot seize the freed single-owner slot.
+func TestPairReplaceClearsPriorPendingEnrollments(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.MaxDevices = 1
+	d := startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsePairURL := func(url string) (string, string) {
+		t.Helper()
+		hash := strings.Index(url, "#")
+		if hash < 0 {
+			t.Fatalf("pair URL lacks fragment: %q", url)
+		}
+		secret := strings.SplitN(url[hash+1:], ".", 2)[0]
+		rest := url[:hash]
+		return rest[strings.LastIndex(rest, "/")+1:], secret
+	}
+	pair := func(replace bool) AdminPairResponse {
+		t.Helper()
+		var resp AdminPairResponse
+		if err := admin.do(http.MethodPost, "/admin/pair", map[string]any{"replace": replace}, &resp); err != nil {
+			t.Fatalf("admin pair: %v", err)
+		}
+		return resp
+	}
+	cap0, sec0 := parsePairURL(pair(false).URL)
+	cap1, sec1 := parsePairURL(pair(false).URL)
+	devA, _, err := d.store.ConsumeEnrollmentWithPubkey(cap1, sec1, "A", "")
+	if err != nil {
+		t.Fatalf("enroll A: %v", err)
+	}
+	// At the cap: E0 is refused without being consumed.
+	if _, _, err := d.store.ConsumeEnrollmentWithPubkey(cap0, sec0, "squatter", ""); !errors.Is(err, errDeviceLimit) {
+		t.Fatalf("E0 at cap err=%v want errDeviceLimit", err)
+	}
+	resp2 := pair(true)
+	if resp2.ReplacedDevice == "" {
+		t.Fatal("replace pair reported no replaced device")
+	}
+	// E0 was cleared by the replace: it can no longer seize the slot.
+	if _, _, err := d.store.ConsumeEnrollmentWithPubkey(cap0, sec0, "squatter", ""); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("E0 after replace err=%v want errInvalidEnrollment", err)
+	}
+	cap2, sec2 := parsePairURL(resp2.URL)
+	devB, rawB, err := d.store.ConsumeEnrollmentWithPubkey(cap2, sec2, "B", "")
+	if err != nil {
+		t.Fatalf("enroll B via replacement link: %v", err)
+	}
+	if _, err := d.store.Authenticate(rawB); err != nil {
+		t.Fatalf("replacement device cannot authenticate: %v", err)
+	}
+	if devB.ID == devA.ID {
+		t.Fatal("replacement device reused replaced device ID")
+	}
 }

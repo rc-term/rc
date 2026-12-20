@@ -356,6 +356,13 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusConflict, fmt.Sprintf("device limit reached (max_devices=%d); revoke a device first (rc revoke) or pair with --replace", d.cfg.MaxDevices)})
 				return
 			}
+			if req.Replace {
+				// The replacement link must be the only live one:
+				// an earlier pending enrollment (refused at the
+				// device cap without being consumed) could
+				// otherwise seize the freed slot ahead of it.
+				d.store.ClearPendingEnrollments()
+			}
 			// Create the enrollment first: a replace must never revoke a
 			// device and then fail to issue a link.
 			capability, secret, exp, err := d.store.CreateEnrollment()
@@ -375,6 +382,7 @@ func (d *Daemon) adminHandler() http.Handler {
 						break
 					}
 					if _, rerr := d.web.RevokeDevice(oldest.ID); rerr != nil {
+						d.store.ClearPendingEnrollments()
 						writeAdminError(w, rerr)
 						return
 					}
@@ -383,6 +391,7 @@ func (d *Daemon) adminHandler() http.Handler {
 				}
 				replaced = strings.Join(ids, ",")
 				if d.store.ActiveDeviceCount() >= d.cfg.MaxDevices {
+					d.store.ClearPendingEnrollments()
 					writeAdminError(w, &adminError{http.StatusConflict, "device limit reached; revoke devices explicitly (rc revoke)"})
 					return
 				}

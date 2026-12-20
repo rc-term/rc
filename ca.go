@@ -179,7 +179,7 @@ func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err 
 			}
 		}
 		if _, serr := os.Stat(profilePath); serr != nil {
-			if werr := writeFileAtomic(profilePath, caProfile(ca.cert.Raw), 0o644); werr != nil {
+			if werr := writeFileAtomic(profilePath, caProfile(ca.cert), 0o644); werr != nil {
 				return nil, false, werr
 			}
 		}
@@ -263,7 +263,7 @@ func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err 
 	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return nil, false, err
 	}
-	if err := writeFileAtomic(profilePath, caProfile(der), 0o644); err != nil {
+	if err := writeFileAtomic(profilePath, caProfile(cert), 0o644); err != nil {
 		return nil, false, err
 	}
 	return &localCA{key: key, cert: cert}, true, nil
@@ -284,8 +284,12 @@ func randomUUID() string {
 	return fmt.Sprintf("%X-%X-%X-%X-%X", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func caProfile(caDER []byte) []byte {
-	b64 := base64.StdEncoding.EncodeToString(caDER)
+func caProfile(cert *x509.Certificate) []byte {
+	b64 := base64.StdEncoding.EncodeToString(cert.Raw)
+	desc := "Trusts the rc local CA on this Mac for its single hostname."
+	if len(cert.PermittedDNSDomains) == 0 && len(cert.PermittedIPRanges) == 0 {
+		desc = "WARNING: trusts an UNCONSTRAINED rc local CA on this Mac. Anyone with the CA key can mint certificates trusted by this device for any site until this profile is removed."
+	}
 	s := `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -301,7 +305,7 @@ func caProfile(caDER []byte) []byte {
 	<key>PayloadDisplayName</key>
 	<string>rc local CA</string>
 	<key>PayloadDescription</key>
-	<string>Trusts the rc local CA on this Mac for its single hostname.</string>
+	<string>` + desc + `</string>
 	<key>PayloadContent</key>
 	<array>
 		<dict>
@@ -391,7 +395,7 @@ func issueLeaf(ca *localCA, host, certOut, keyOut string) (fingerprint string, e
 
 func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintf(stderr, "rc: usage: rc ca init [hostname] | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
+		fmt.Fprintf(stderr, "rc: usage: rc ca init <hostname> [--unconstrained] | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
 		return 2
 	}
 	if len(args) == 0 {
@@ -400,12 +404,26 @@ func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 	_, caCertPath, profilePath := caPaths(paths.DataDir)
 	switch args[0] {
 	case "init":
-		if len(args) > 2 {
+		constrainHost := ""
+		unconstrained := false
+		bad := false
+		for _, a := range args[1:] {
+			switch {
+			case a == "--unconstrained" && !unconstrained:
+				unconstrained = true
+			case strings.HasPrefix(a, "-"):
+				bad = true
+			case constrainHost == "":
+				constrainHost = a
+			default:
+				bad = true
+			}
+		}
+		if bad || (constrainHost == "" && !unconstrained) || (constrainHost != "" && unconstrained) {
 			return usage()
 		}
-		constrainHost := ""
-		if len(args) == 2 {
-			constrainHost = args[1]
+		if unconstrained {
+			fmt.Fprintf(stderr, "warning: creating an UNCONSTRAINED rc CA: anyone with rc-ca.key can mint certificates trusted by your iPhone for any site until the profile is removed\n")
 		}
 		ca, created, err := initLocalCA(paths.DataDir, constrainHost)
 		if err != nil {
@@ -430,7 +448,7 @@ func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "rc: %v (run rc ca init first)\n", err)
 			return 1
 		}
-		if err := writeFileAtomic(profilePath, caProfile(ca.cert.Raw), 0o644); err != nil {
+		if err := writeFileAtomic(profilePath, caProfile(ca.cert), 0o644); err != nil {
 			fmt.Fprintf(stderr, "rc: %v\n", err)
 			return 1
 		}
