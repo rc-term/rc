@@ -168,9 +168,31 @@ func prepareSocket(path string) error {
 type gatedListener struct {
 	ln      net.Listener
 	enabled atomic.Bool
+	// wallDeadline is the TTL wall-clock expiry (unix nano, 0 = none).
+	// Monotonic timers freeze while macOS sleeps, so Accept also
+	// checks the wall deadline: no connection is admitted past it
+	// after wake.
+	wallDeadline atomic.Int64
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+}
+
+func (g *gatedListener) setWallDeadline(t time.Time) {
+	if t.IsZero() {
+		g.wallDeadline.Store(0)
+		return
+	}
+	g.wallDeadline.Store(t.UnixNano())
+}
+
+// snapshotLocked returns tracked conns; caller holds g.mu.
+func (g *gatedListener) snapshotLocked() []net.Conn {
+	live := make([]net.Conn, 0, len(g.conns))
+	for c := range g.conns {
+		live = append(live, c)
+	}
+	return live
 }
 
 // trackedConn unregisters itself from the gate on close so SetEnabled
@@ -214,6 +236,22 @@ func (g *gatedListener) Accept() (net.Conn, error) {
 		// the kill snapshot.
 		g.mu.Lock()
 		if g.enabled.Load() {
+			if dl := g.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+				// TTL wall deadline passed (e.g. the Mac slept
+				// through the monotonic timer): disable now and
+				// close every tracked connection.
+				g.enabled.Store(false)
+				g.wallDeadline.Store(0)
+				live := g.snapshotLocked()
+				g.mu.Unlock()
+				for _, c := range live {
+					_ = c.Close()
+				}
+				_ = c.Close()
+				continue
+			}
+		}
+		if g.enabled.Load() {
 			tc := &trackedConn{Conn: c, g: g}
 			g.registerLocked(tc)
 			g.mu.Unlock()
@@ -235,10 +273,8 @@ func (g *gatedListener) SetEnabled(on bool) {
 		// Exposure off is immediate: snapshot every tracked connection
 		// (keep-alive requests, SSE streams) under the same lock
 		// Accept uses, then close them outside it.
-		live = make([]net.Conn, 0, len(g.conns))
-		for c := range g.conns {
-			live = append(live, c)
-		}
+		g.wallDeadline.Store(0)
+		live = g.snapshotLocked()
 	}
 	g.mu.Unlock()
 	for _, c := range live {
@@ -270,7 +306,9 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration) error {
 		d.exposeTimer = nil
 	}
 	d.exposeUntil = time.Time{}
+	d.exposeGate.setWallDeadline(time.Time{})
 	if enabled && ttl > 0 {
+		d.exposeGate.setWallDeadline(time.Now().Add(ttl))
 		d.exposeUntil = time.Now().Add(ttl)
 		d.exposeTimer = time.AfterFunc(ttl, func() {
 			d.mu.Lock()

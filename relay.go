@@ -127,7 +127,19 @@ func validRelayStreamID(id string) bool {
 // deadline would kill a healthy stream whose request direction is idle
 // while output flows the other way. Reads poll in short slices and stop
 // only when neither direction has moved for the full idle window.
-func spliceRelays(a, b net.Conn, idle time.Duration) {
+func spliceRelays(a, b net.Conn, idle time.Duration, ctx context.Context) {
+	// Context cancellation (connector shutdown) closes both sides
+	// promptly instead of lingering until peer EOF or idle expiry.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = a.Close()
+			_ = b.Close()
+		case <-stopWatch:
+		}
+	}()
 	var lastActivity atomic.Int64 // unix nano of last successful read/write either way
 	lastActivity.Store(time.Now().UnixNano())
 	touch := func() { lastActivity.Store(time.Now().UnixNano()) }
@@ -191,6 +203,7 @@ type relayPending struct {
 
 type relayServer struct {
 	opts relayOptions
+	ctx  context.Context // serve lifetime; cancels splices on shutdown
 
 	mu            sync.Mutex
 	pending       map[string]*relayPending
@@ -229,7 +242,7 @@ func runRelayServe(ctx context.Context, opts relayOptions) error {
 		return fmt.Errorf("relay public listen: %w", err)
 	}
 	defer publicLn.Close()
-	s := &relayServer{opts: opts, pending: make(map[string]*relayPending), pendingIPs: make(map[string]int)}
+	s := &relayServer{opts: opts, ctx: ctx, pending: make(map[string]*relayPending), pendingIPs: make(map[string]int)}
 	if opts.ready != nil {
 		opts.ready(publicLn.Addr().String(), controlLn.Addr().String())
 	}
@@ -381,7 +394,7 @@ func (s *relayServer) handleControl(conn net.Conn) {
 		}
 		p.timer.Stop()
 		_ = conn.SetDeadline(time.Time{})
-		spliceRelays(p.conn, &bufferedConn{Conn: conn, r: r}, s.opts.idleTimeout)
+		spliceRelays(p.conn, &bufferedConn{Conn: conn, r: r}, s.opts.idleTimeout, s.ctx)
 		s.mu.Lock()
 		s.streams--
 		s.mu.Unlock()
@@ -655,7 +668,7 @@ func (o relayConnectOptions) handleOpen(ctx context.Context, id string) {
 		_ = targetConn.Close()
 		return
 	}
-	spliceRelays(streamConn, targetConn, o.idleTimeout)
+	spliceRelays(streamConn, targetConn, o.idleTimeout, ctx)
 }
 
 // --- CLI ------------------------------------------------------------------

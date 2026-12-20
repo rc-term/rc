@@ -227,7 +227,7 @@ func TestSpliceHalfClose(t *testing.T) {
 		if err != nil {
 			return
 		}
-		spliceRelays(c, backendConn, 5*time.Second)
+		spliceRelays(c, backendConn, 5*time.Second, context.Background())
 	}()
 	client, err := net.Dial("tcp", frontLn.Addr().String())
 	if err != nil {
@@ -307,7 +307,7 @@ func TestSpliceUnidirectionalSurvives(t *testing.T) {
 		if err != nil {
 			return
 		}
-		spliceRelays(c, backendConn, 300*time.Millisecond)
+		spliceRelays(c, backendConn, 300*time.Millisecond, context.Background())
 	}()
 	client, err := net.Dial("tcp", frontLn.Addr().String())
 	if err != nil {
@@ -392,7 +392,7 @@ func TestSpliceReapsIdle(t *testing.T) {
 		if err != nil {
 			return
 		}
-		spliceRelays(c, backendConn, 200*time.Millisecond)
+		spliceRelays(c, backendConn, 200*time.Millisecond, context.Background())
 	}()
 	client, err := net.Dial("tcp", frontLn.Addr().String())
 	if err != nil {
@@ -567,6 +567,49 @@ func FuzzReadRelayLine(f *testing.F) {
 			t.Fatalf("unexpected error %v for input %q", err, s)
 		}
 	})
+}
+
+func TestSpliceCtxCancel(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	backendConn, err := net.Dial("tcp", backendLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frontLn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := frontLn.Accept()
+		if err != nil {
+			return
+		}
+		spliceRelays(c, backendConn, time.Minute, ctx)
+	}()
+	client, err := net.Dial("tcp", frontLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("splice did not return after ctx cancel")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("client connection still open after ctx cancel")
+	}
 }
 
 type relayStatusError struct{ code int }

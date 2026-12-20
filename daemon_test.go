@@ -985,6 +985,45 @@ func TestCmdExposeTTLParsing(t *testing.T) {
 	}
 }
 
+func TestGatedListenerWallDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &gatedListener{ln: ln}
+	defer g.Close()
+	go func() {
+		for {
+			c, err := g.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	// Simulate waking after sleep past the TTL wall deadline: the
+	// next Accept must refuse and disable the gate.
+	g.setWallDeadline(time.Now().Add(-time.Second))
+	g.SetEnabled(true)
+	// Re-arm the already-past deadline (SetEnabled(true) keeps it;
+	// set again to be independent of call order).
+	g.setWallDeadline(time.Now().Add(-time.Second))
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("connection past wall deadline was admitted")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("connection past wall deadline still open (read timed out)")
+	}
+	if g.Enabled() {
+		t.Fatal("gate still enabled after wall deadline passed")
+	}
+}
+
 func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, http.Header, []byte) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)

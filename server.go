@@ -363,6 +363,10 @@ func (s *WebServer) validOrigin(r *http.Request) bool {
 }
 
 func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Bound slow-reader pinning on ordinary responses. The SSE
+	// handler refreshes its own per-write deadline before every
+	// write, so long-lived streams are unaffected.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	setSecurityHeaders(w, r.TLS != nil || s.viaPublicProxy(r))
 	if !s.validHost(r.Host, r.TLS != nil) {
 		writeError(w, http.StatusForbidden, "invalid host")
