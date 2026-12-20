@@ -290,7 +290,7 @@ func TestAuthEnrollmentAndSessions(t *testing.T) {
 
 	// Device expiration fails authentication.
 	cap4, code4, _, _ := f.store.CreateEnrollment()
-	_, raw4, err := f.store.ConsumeEnrollment(cap4, code4, "Expiring")
+	_, raw4, err := f.store.ConsumeEnrollmentWithPubkey(cap4, code4, "Expiring", "")
 	if err != nil {
 		t.Fatal(err)
 	}

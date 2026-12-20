@@ -30,7 +30,7 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	if s.ValidEnrollment(code) {
 		t.Fatal("secret must not be usable as the path capability")
 	}
-	device, raw, err := s.ConsumeEnrollment(capability, code, "  My iPhone  ")
+	device, raw, err := s.ConsumeEnrollmentWithPubkey(capability, code, "  My iPhone  ", "")
 	if err != nil {
 		t.Fatalf("ConsumeEnrollment: %v", err)
 	}
@@ -46,7 +46,7 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 		t.Fatal("raw token, enrollment secret or capability persisted in state")
 	}
 	// Enrollment replay fails.
-	if _, _, err := s.ConsumeEnrollment(capability, code, "Replay"); !errors.Is(err, errInvalidEnrollment) {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Replay", ""); !errors.Is(err, errInvalidEnrollment) {
 		t.Fatalf("replay error = %v", err)
 	}
 	// Device persists across store reload.
@@ -78,7 +78,7 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	if s2.ValidEnrollment(cap2) {
 		t.Fatal("expired capability still valid")
 	}
-	if _, _, err := s2.ConsumeEnrollment(cap2, code2, "Late"); !errors.Is(err, errInvalidEnrollment) {
+	if _, _, err := s2.ConsumeEnrollmentWithPubkey(cap2, code2, "Late", ""); !errors.Is(err, errInvalidEnrollment) {
 		t.Fatalf("expired enrollment error = %v", err)
 	}
 	// Expired device is listed as expired and rejected by Authenticate.
@@ -93,7 +93,7 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	// Revoke prefix (ambiguous/not found/unique).
 	s2.now = oldNow
 	cap3, code3, _, _ := s2.CreateEnrollment()
-	d2, raw2, err := s2.ConsumeEnrollment(cap3, code3, "Second")
+	d2, raw2, err := s2.ConsumeEnrollmentWithPubkey(cap3, code3, "Second", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,11 +109,11 @@ func TestStoreEnrollmentDeviceLifecycle(t *testing.T) {
 	if _, err := s2.Authenticate(raw); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("revoked device still authenticates")
 	}
-	if _, err := s2.RevokeAll(); err != nil {
+	if _, _, err := s2.Off(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s2.Authenticate(raw2); !errors.Is(err, errUnauthorized) {
-		t.Fatalf("revokeAll left device: %s", d2.ID)
+		t.Fatalf("off left device: %s", d2.ID)
 	}
 }
 
@@ -135,19 +135,19 @@ func TestStoreEnrollmentLimitsAndNames(t *testing.T) {
 	s.ClearPendingEnrollments()
 	capability, code, _, _ := s.CreateEnrollment()
 	for _, name := range []string{strings.Repeat("x", 65), "bad\x00name", "line\nbreak"} {
-		if _, _, err := s.ConsumeEnrollment(capability, code, name); err == nil {
+		if _, _, err := s.ConsumeEnrollmentWithPubkey(capability, code, name, ""); err == nil {
 			t.Errorf("name %q accepted", name)
 		}
 	}
 	// Wrong secret does not consume the enrollment.
-	if _, _, err := s.ConsumeEnrollment(capability, "wrong-secret", "Phone"); !errors.Is(err, errInvalidEnrollment) {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(capability, "wrong-secret", "Phone", ""); !errors.Is(err, errInvalidEnrollment) {
 		t.Fatalf("wrong secret error = %v", err)
 	}
 	if !s.ValidEnrollment(capability) {
 		t.Fatal("capability consumed by rejected attempts")
 	}
 	// Token wasn't consumed by invalid names; valid name works.
-	if _, _, err := s.ConsumeEnrollment(capability, code, ""); err != nil {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(capability, code, "", ""); err != nil {
 		t.Fatalf("consume with default name: %v", err)
 	}
 }
@@ -214,10 +214,8 @@ func TestStoreShareIdentityPin(t *testing.T) {
 	if _, err := s2.RemoveShare("missing"); !errors.Is(err, errShareNotFound) {
 		t.Fatalf("missing RemoveShare error = %v", err)
 	}
-	if n, err := s2.ClearShares(); err != nil {
-		t.Fatal(err)
-	} else if n != 0 {
-		t.Fatalf("ClearShares after removals n=%d", n)
+	if got := s2.ListShares(); len(got) != 0 {
+		t.Fatalf("shares remain after removals: %v", got)
 	}
 }
 
@@ -244,7 +242,7 @@ func TestStoreStateValidationAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	capability, code, _, _ := s.CreateEnrollment()
-	_, _, _ = s.ConsumeEnrollment(capability, code, "dev")
+	_, _, _ = s.ConsumeEnrollmentWithPubkey(capability, code, "dev", "")
 
 	// Open state permissions fail closed.
 	if err := os.Chmod(statePath, 0o644); err != nil {
@@ -371,7 +369,7 @@ func TestStoreDirSyncFailureCommitsVisibleState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
+	dev, raw, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Phone", "")
 	if err != nil {
 		t.Fatalf("ConsumeEnrollment with dir-sync failure: %v", err)
 	}
@@ -379,7 +377,7 @@ func TestStoreDirSyncFailureCommitsVisibleState(t *testing.T) {
 		t.Fatalf("committed device does not authenticate in memory: %+v err=%v", got, err)
 	}
 	// The consumed enrollment must not have been restored: replay fails.
-	if _, _, err := s.ConsumeEnrollment(capability, code, "Again"); err == nil {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Again", ""); err == nil {
 		t.Fatal("enrollment replay succeeded after dir-sync-failure commit")
 	}
 	if s.ValidEnrollment(capability) {
@@ -413,7 +411,7 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	capability, code, _, _ := s.CreateEnrollment()
-	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
+	dev, raw, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Phone", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,12 +431,6 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if got, err := s.Authenticate(raw); err != nil || got.ID != dev.ID {
 		t.Fatalf("failed Revoke changed live auth: %+v err=%v", got, err)
 	}
-	if _, err := s.RevokeAll(); err == nil {
-		t.Fatal("RevokeAll succeeded on unwritable state")
-	}
-	if _, err := s.Authenticate(raw); err != nil {
-		t.Fatalf("failed RevokeAll changed live auth: %v", err)
-	}
 	newMeta := SessionMeta{SessionID: "$1", Name: "new", Created: 101, ServerPID: 200}
 	if _, added, err := s.AddShare(newMeta); err == nil || added {
 		t.Fatalf("AddShare on unwritable state added=%v err=%v", added, err)
@@ -454,12 +446,6 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	}
 	if !s.MatchShare(meta) {
 		t.Fatal("failed RemoveShare removed the share in memory")
-	}
-	if _, err := s.ClearShares(); err == nil {
-		t.Fatal("ClearShares succeeded on unwritable state")
-	}
-	if !s.MatchShare(meta) {
-		t.Fatal("failed ClearShares removed the share in memory")
 	}
 	if _, _, err := s.Off(); err == nil {
 		t.Fatal("Off succeeded on unwritable state")
@@ -522,14 +508,14 @@ func TestConsumeEnrollmentRollbackOnPersistenceFailure(t *testing.T) {
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ConsumeEnrollment(capability, code, "Phone"); err == nil {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Phone", ""); err == nil {
 		_ = os.Chmod(dir, 0o700)
 		t.Fatal("ConsumeEnrollment succeeded on unwritable state")
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
+	dev, raw, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Phone", "")
 	if err != nil {
 		t.Fatalf("enrollment code was not restored after failed persistence: %v", err)
 	}
@@ -553,7 +539,7 @@ func TestAuthenticateLastSeenRollbackOnPersistenceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	capability, code, _, _ := s.CreateEnrollment()
-	dev, raw, err := s.ConsumeEnrollment(capability, code, "Phone")
+	dev, raw, err := s.ConsumeEnrollmentWithPubkey(capability, code, "Phone", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,7 +589,7 @@ func TestStoreMaxDevices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev1, _, err := s.ConsumeEnrollment(cap1, sec1, "phone-one")
+	dev1, _, err := s.ConsumeEnrollmentWithPubkey(cap1, sec1, "phone-one", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,14 +600,14 @@ func TestStoreMaxDevices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ConsumeEnrollment(cap2, sec2, "phone-two"); !errors.Is(err, errDeviceLimit) {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(cap2, sec2, "phone-two", ""); !errors.Is(err, errDeviceLimit) {
 		t.Fatalf("second enroll err=%v want errDeviceLimit", err)
 	}
 	// Not consumed: after revoking device one, the same link enrolls.
 	if _, err := s.Revoke(dev1.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ConsumeEnrollment(cap2, sec2, "phone-two"); err != nil {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(cap2, sec2, "phone-two", ""); err != nil {
 		t.Fatalf("enroll after revoke with same link: %v", err)
 	}
 	// OldestActiveDevice picks the remaining device.
@@ -635,7 +621,7 @@ func TestStoreMaxDevices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ConsumeEnrollment(cap3, "wrong-secret", "phone-three"); !errors.Is(err, errInvalidEnrollment) {
+	if _, _, err := s.ConsumeEnrollmentWithPubkey(cap3, "wrong-secret", "phone-three", ""); !errors.Is(err, errInvalidEnrollment) {
 		t.Fatalf("wrong secret at limit err=%v want errInvalidEnrollment", err)
 	}
 }

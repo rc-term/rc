@@ -434,14 +434,11 @@ func (s *Store) ValidEnrollment(capability string) bool {
 // token. Only hashes are stored. A mismatched secret does not consume the
 // enrollment; a correct pair is deleted atomically under the store lock,
 // and restored only if device persistence fails.
-func (s *Store) ConsumeEnrollment(capability, secret, name string) (Device, string, error) {
-	return s.ConsumeEnrollmentWithPubkey(capability, secret, name, "")
-}
-
-// ConsumeEnrollmentWithPubkey is ConsumeEnrollment plus binding an optional
-// device proof-of-possession public key (SPKI, base64url, ECDSA P-256) to
-// the new device. A malformed public key is rejected as an invalid
-// enrollment before consumption, so it never burns a legitimate link.
+// ConsumeEnrollmentWithPubkey atomically redeems an enrollment,
+// optionally binding a device proof-of-possession public key (SPKI,
+// base64url, ECDSA P-256) to the new device. A malformed public key
+// is rejected as an invalid enrollment before consumption, so it
+// never burns a legitimate link.
 func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u string) (Device, string, error) {
 	name, err := validateDeviceName(name)
 	if err != nil {
@@ -635,23 +632,6 @@ func (s *Store) Revoke(idOrPrefix string) (DeviceView, error) {
 	}, nil
 }
 
-func (s *Store) RevokeAll() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := len(s.state.Devices)
-	if n == 0 {
-		return 0, nil
-	}
-	old := clonePersistedState(s.state)
-	oldDirty := s.dirty
-	s.state.Devices = []Device{}
-	s.dirty = true
-	if err := s.commitMutation(old, oldDirty); err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
 // Off atomically revokes all devices and clears all shared sessions in one
 // state-file update. On failure nothing changes.
 func (s *Store) Off() (devices int, shares int, err error) {
@@ -765,21 +745,4 @@ func (s *Store) RemoveShare(query string) (int, error) {
 		return 0, err
 	}
 	return removed, nil
-}
-
-func (s *Store) ClearShares() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := len(s.state.Shares)
-	if n == 0 {
-		return 0, nil
-	}
-	old := clonePersistedState(s.state)
-	oldDirty := s.dirty
-	s.state.Shares = []Share{}
-	s.dirty = true
-	if err := s.commitMutation(old, oldDirty); err != nil {
-		return 0, err
-	}
-	return n, nil
 }

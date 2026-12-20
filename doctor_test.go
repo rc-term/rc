@@ -48,7 +48,7 @@ func TestDoctorBaselineAndProblems(t *testing.T) {
 		t.Fatal(err)
 	}
 	enrollCap, enrollSecret, _, _ := st.CreateEnrollment()
-	_, _, err = st.ConsumeEnrollment(enrollCap, enrollSecret, "doctor-device")
+	_, _, err = st.ConsumeEnrollmentWithPubkey(enrollCap, enrollSecret, "doctor-device", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func doctorWithDevices(t *testing.T, mutate func(*Config), legacy, withKey bool)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := st.ConsumeEnrollment(capability, secret, "legacy-phone"); err != nil {
+		if _, _, err := st.ConsumeEnrollmentWithPubkey(capability, secret, "legacy-phone", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -285,7 +285,7 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := st.ConsumeEnrollment(capability, secret, "expired-phone"); err != nil {
+		if _, _, err := st.ConsumeEnrollmentWithPubkey(capability, secret, "expired-phone", ""); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
