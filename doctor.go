@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -202,6 +205,25 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			}
 			if st.PCPStatus != "" {
 				r.line("OK", "pcp", "active mappings: "+st.PCPStatus)
+			}
+			if cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
+				if u, err := parsePublicURL(cfg.PublicURL); err == nil {
+					if host := hostFromURL(u); !isLoopbackHostname(host) {
+						ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+						var localV6 net.IP
+						if stable := stableGlobalIPv6(enumerateAddrs(ctx2)); len(stable) > 0 {
+							localV6 = stable[0]
+						}
+						for _, ln := range dnsReachability(ctx2, host, localV6, nil) {
+							lvl := "WARN"
+							if strings.Contains(ln, "matches this Mac") {
+								lvl = "OK"
+							}
+							r.line(lvl, "dns", ln)
+						}
+						cancel2()
+					}
+				}
 			}
 		}
 	}

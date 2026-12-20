@@ -101,8 +101,11 @@ func loadLocalCA(dataDir string) (*localCA, error) {
 
 // initLocalCA creates the CA key/cert/profile on first use. If a CA
 // already exists it is loaded and reported, never overwritten:
-// regenerating would silently invalidate the phone's trust.
-func initLocalCA(dataDir string) (ca *localCA, created bool, err error) {
+// regenerating would silently invalidate the phone's trust. When
+// constrainHost is non-empty the new CA carries critical DNS name
+// constraints for that single hostname, so a leaked CA key cannot
+// mint trusted certificates for any other name on the phone.
+func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err error) {
 	keyPath, certPath, profilePath := caPaths(dataDir)
 	if _, err := os.Stat(keyPath); err == nil {
 		ca, err := loadLocalCA(dataDir)
@@ -141,6 +144,14 @@ func initLocalCA(dataDir string) (ca *localCA, created bool, err error) {
 		IsCA:                  true,
 		MaxPathLenZero:        true,
 		SubjectKeyId:          caSubjectKeyID(&key.PublicKey),
+	}
+	if constrainHost != "" {
+		host, herr := normalizeHostname(constrainHost)
+		if herr != nil {
+			return nil, false, fmt.Errorf("invalid constraint hostname: %w", herr)
+		}
+		tmpl.PermittedDNSDomainsCritical = true
+		tmpl.PermittedDNSDomains = []string{host}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -279,7 +290,7 @@ func issueLeaf(ca *localCA, host, certOut, keyOut string) (fingerprint string, e
 
 func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintf(stderr, "rc: usage: rc ca init | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
+		fmt.Fprintf(stderr, "rc: usage: rc ca init [hostname] | rc ca issue <hostname> [--cert FILE] [--key FILE] | rc ca profile\n")
 		return 2
 	}
 	if len(args) == 0 {
@@ -288,10 +299,14 @@ func cmdCA(paths Paths, args []string, stdout, stderr io.Writer) int {
 	_, caCertPath, profilePath := caPaths(paths.DataDir)
 	switch args[0] {
 	case "init":
-		if len(args) != 1 {
+		if len(args) > 2 {
 			return usage()
 		}
-		ca, created, err := initLocalCA(paths.DataDir)
+		constrainHost := ""
+		if len(args) == 2 {
+			constrainHost = args[1]
+		}
+		ca, created, err := initLocalCA(paths.DataDir, constrainHost)
 		if err != nil {
 			fmt.Fprintf(stderr, "rc: %v\n", err)
 			return 1

@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"runtime"
 	"sort"
@@ -253,6 +255,62 @@ func discoverEgress(ctx context.Context, url string) (string, error) {
 	return s, nil
 }
 
+// ipLookup is indirected for tests.
+var ipLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// dnsReachability resolves hostname A/AAAA and labels each family
+// by evidence class. It never claims external reachability: the
+// strongest statement available from inside the LAN is that the
+// published record matches this Mac's stable address (inferred).
+func dnsReachability(ctx context.Context, hostname string, localV6, localV4 net.IP) []string {
+	addrs, err := ipLookup(ctx, hostname)
+	if err != nil {
+		return []string{fmt.Sprintf("dns %s: resolution failed (%v)", hostname, err)}
+	}
+	var v4s, v6s []net.IP
+	for _, a := range addrs {
+		if a.IP.To4() != nil {
+			v4s = append(v4s, a.IP)
+		} else {
+			v6s = append(v6s, a.IP)
+		}
+	}
+	line := func(fam string, ips []net.IP, local net.IP, famName string) string {
+		if len(ips) == 0 {
+			return fmt.Sprintf("dns %s: no %s record", hostname, famName)
+		}
+		for _, ip := range ips {
+			if local != nil && ip.Equal(local) {
+				return fmt.Sprintf("dns %s: %s -> %s (matches this Mac; inferred, not externally verified)", hostname, fam, ip)
+			}
+		}
+		if local != nil {
+			return fmt.Sprintf("dns %s: %s -> %s (does not point at this Mac's %s address)", hostname, fam, ips[0], famName)
+		}
+		return fmt.Sprintf("dns %s: %s -> %s (no local candidate to compare)", hostname, fam, ips[0])
+	}
+	return []string{
+		line("AAAA", v6s, localV6, "stable IPv6"),
+		line("A", v4s, localV4, "IPv4"),
+	}
+}
+
+// loadConfigIfExists reads the config without creating defaults:
+// rc net is a read-only diagnostic and must not create files.
+func loadConfigIfExists(paths Paths) (*Config, error) {
+	data, err := os.ReadFile(paths.Config)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
 func cmdNet(paths Paths, args []string, stdout, stderr io.Writer) int {
 	egress := false
 	probePCPFlag := false
@@ -309,9 +367,11 @@ func cmdNet(paths Paths, args []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stdout, "default IPv4 route: none\n")
 	}
+	var egressV4 net.IP
 	if egress {
 		if ip, err := discoverEgress(ctx, "https://api.ipify.org"); err == nil {
 			fmt.Fprintf(stdout, "egress IPv4 (api.ipify.org): %s\n", ip)
+			egressV4 = net.ParseIP(ip)
 		} else {
 			fmt.Fprintf(stdout, "egress IPv4: unavailable (%v)\n", err)
 		}
@@ -336,6 +396,19 @@ func cmdNet(paths Paths, args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, "pcp v%d: no response in 3s (unsupported or UDP filtered)\n", fam)
 			default:
 				fmt.Fprintf(stdout, "pcp v%d: PCP supported (epoch %d)\n", fam, epoch)
+			}
+		}
+	}
+	if cfg, err := loadConfigIfExists(paths); err == nil {
+		if u, perr := parsePublicURL(cfg.PublicURL); perr == nil {
+			if host := hostFromURL(u); !isLoopbackHostname(host) {
+				var localV6 net.IP
+				if stable := stableGlobalIPv6(addrs); len(stable) > 0 {
+					localV6 = stable[0]
+				}
+				for _, ln := range dnsReachability(ctx, host, localV6, egressV4) {
+					fmt.Fprintln(stdout, ln)
+				}
 			}
 		}
 	}

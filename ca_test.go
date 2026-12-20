@@ -18,7 +18,7 @@ func TestLocalCAInitIssueVerify(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ca, created, err := initLocalCA(dir)
+	ca, created, err := initLocalCA(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestLocalCAInitIssueVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Second init must not regenerate anything.
-	ca2, created2, err := initLocalCA(dir)
+	ca2, created2, err := initLocalCA(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +125,45 @@ func TestLocalCAInitIssueVerify(t *testing.T) {
 	}
 	if _, err := loadLocalCA(dir2); err == nil {
 		t.Fatal("corrupt CA key accepted")
+	}
+}
+
+func TestLocalCANameConstraints(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ca, created, err := initLocalCA(dir, "rc.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("constrained init reported created=false")
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	verify := func(host string) error {
+		certOut := filepath.Join(dir, "leaf.pem")
+		keyOut := filepath.Join(dir, "leaf-key.pem")
+		if _, err := issueLeaf(ca, host, certOut, keyOut); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := tls.LoadX509KeyPair(certOut, keyOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+		return err
+	}
+	if err := verify("rc.example.com"); err != nil {
+		t.Fatalf("constrained host leaf rejected: %v", err)
+	}
+	if err := verify("evil.example.com"); err == nil {
+		t.Fatal("leaf outside name constraints verified")
 	}
 }
 

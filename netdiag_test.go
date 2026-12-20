@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -90,5 +93,36 @@ func TestParseIfconfigOutput(t *testing.T) {
 	got := stableGlobalIPv6(addrs)
 	if len(got) != 1 || got[0].String() != "2606:4700:4700::1111" {
 		t.Fatalf("stableGlobalIPv6(parsed)=%v want only ::1111", got)
+	}
+}
+
+func TestDNSReachability(t *testing.T) {
+	orig := ipLookup
+	defer func() { ipLookup = orig }()
+	local6 := net.ParseIP("2606:4700:4700::1111")
+	local4 := net.ParseIP("93.184.216.34")
+	ipLookup = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: local6}, {IP: local4}}, nil
+	}
+	lines := dnsReachability(context.Background(), "rc.example.com", local6, local4)
+	if len(lines) != 2 || !strings.Contains(lines[0], "matches this Mac") || !strings.Contains(lines[1], "matches this Mac") {
+		t.Fatalf("matching lines=%v", lines)
+	}
+	ipLookup = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("2606:4700:4700::9999")}}, nil
+	}
+	lines = dnsReachability(context.Background(), "rc.example.com", local6, nil)
+	if !strings.Contains(lines[0], "does not point at") {
+		t.Fatalf("mismatch line=%q", lines[0])
+	}
+	if !strings.Contains(lines[1], "no IPv4 record") {
+		t.Fatalf("absent A line=%q", lines[1])
+	}
+	ipLookup = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return nil, errors.New("nxdomain")
+	}
+	lines = dnsReachability(context.Background(), "rc.example.com", local6, local4)
+	if len(lines) != 1 || !strings.Contains(lines[0], "resolution failed") {
+		t.Fatalf("error lines=%v", lines)
 	}
 }
