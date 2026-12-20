@@ -509,21 +509,41 @@ func TestRelayPendingPerIPCap(t *testing.T) {
 	if n != relayMaxPendingPerIP {
 		t.Fatalf("pending=%d want per-IP cap %d", n, relayMaxPendingPerIP)
 	}
-	// The excess connection from the same source IP must be refused.
-	last := clients[len(clients)-1]
-	_ = last.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := last.Read(make([]byte, 1)); err == nil {
-		t.Fatal("excess pending connection from same IP was not refused")
-	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		t.Fatal("excess pending connection still open (read timed out)")
+	// Exactly one excess connection from the same source IP must
+	// be refused. Which client loses the admission race is not
+	// deterministic, so count outcomes instead of pinning one.
+	isTimeout := func(err error) bool {
+		ne, ok := err.(net.Error)
+		return ok && ne.Timeout()
 	}
-	// A kept pending connection stays open (read times out, no EOF).
-	first := clients[0]
-	_ = first.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	if _, err := first.Read(make([]byte, 1)); err == nil {
-		t.Fatal("kept pending connection unexpectedly readable")
-	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-		t.Fatalf("kept pending connection err=%v want timeout", err)
+	readErr := func(c net.Conn, d time.Duration) error {
+		_ = c.SetReadDeadline(time.Now().Add(d))
+		_, err := c.Read(make([]byte, 1))
+		return err
+	}
+	refused := 0
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && refused == 0 {
+		for _, c := range clients {
+			if err := readErr(c, 50*time.Millisecond); err != nil && !isTimeout(err) {
+				refused++
+			}
+		}
+		if refused == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if refused != 1 {
+		t.Fatalf("refused=%d want exactly 1 excess connection refused", refused)
+	}
+	kept := 0
+	for _, c := range clients {
+		if err := readErr(c, 150*time.Millisecond); err != nil && isTimeout(err) {
+			kept++
+		}
+	}
+	if kept != len(clients)-1 {
+		t.Fatalf("kept=%d want %d pending connections still open", kept, len(clients)-1)
 	}
 }
 
