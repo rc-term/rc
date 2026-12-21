@@ -796,6 +796,7 @@ rc run --name myapp -- opencode
 rc pair --qr
 rc pair --replace
 rc expose on --ttl 8h
+rc setup lan
 rc expose on --ttl 8h --read-only
 rc expose off
 rc net
@@ -909,6 +910,22 @@ rc pair --qr --replace   # scan with the iPhone (install the printed CA
                          # profile on the iPhone once, first)
 ```
 
+- **LAN-only acceptance (`rc setup lan`)** needs no DNS or router changes:
+  the Mac's Bonjour `.local` name resolves on the home Wi-Fi, the listener
+  binds only the Mac's private LAN address (never a routable one, so an
+  exposed window cannot be reached from the Internet), and the rc CA
+  (reissued under the same key to also permit the `.local` name) signs the
+  certificate — reinstall its profile on the iPhone if setup says it
+  changed. For final Internet use prefer a publicly trusted certificate
+  (e.g. ACME DNS-01 with a zone-scoped token) and skip the private CA
+  profile; the rc CA also works if its profile is installed.
+- **Direct IPv6 Internet deployment** (owner-operated DNS/router steps, rc
+  changes none of them): publish a DNS-only AAAA record for your hostname
+  with the Mac's stable IPv6 (`rc net` prints it; Iliad Fibra is
+  IPv6-native with MAP-E shared IPv4, and the iliadbox does not answer
+  PCP), allow inbound TCP 8788 to the Mac in the iliadbox IPv6 firewall
+  («Gestione delle porte» / «Configurazione IPv6»), run `rc setup`, then
+  `rc expose on`. TLS terminates on the Mac; no relay sees plaintext.
 - **There is no reverse-proxy mode any more.** Same-machine tunnels must
   target the verified HTTPS loopback origin (`https://127.0.0.1:8788`)
   with a real certificate; the plain `http://127.0.0.1:8787` web UI is not
