@@ -889,22 +889,34 @@ and prints remediation. It does not use sudo or modify system-wide files.
 
 ## Upgrading from earlier rc versions
 
-Older configs fail closed rather than silently weakening. Run `rc doctor`
-first — it names the exact problem — then:
+Upgrading is automatic and transactional; no manual JSON editing is
+required. On first load (including during `make install`) rc migrates a
+legacy config in place: the original bytes are preserved as
+`~/.rc/.rc-config-backup-<timestamp>`, the removed `reverse_proxy` key is
+dropped (its insecure behaviour is never reactivated), remote-listener
+invariants are repaired (`require_pop`, `max_devices: 1`,
+`device_ttl_days` ≤ 30), and a write failure rolls back to the original
+bytes. Unknown fields other than known legacy keys still fail closed
+untouched; `rc doctor` shows the result. Then prepare the secure
+LAN-first deployment:
 
-- **Remove `"reverse_proxy": true`** (the mode is gone; configs carrying the
-  key no longer load). Point any same-machine tunnel at the verified HTTPS
-  loopback origin (`https://127.0.0.1:8788`) with a real certificate
-  (`rc ca init <hostname>` + `caPool`, or a publicly trusted cert). A
-  terminating edge still sees plaintext — for confidential sessions use the
-  opaque transports (direct, `ssh -R`, or `rc relay`).
-- **Remote listeners now require** `"require_pop": true` and
-  `"max_devices": 1`, an `https` non-loopback `public_url`, and
-  `device_ttl_days` ≤ 30. Adjust or remove the listener otherwise.
-- **The plain `http://127.0.0.1:8787` web UI is not bound** while a remote
-  TLS listener is configured. Use the `https` public URL (it resolves
-  locally too), or remove the remote listener for local-only mode. Local
-  administration (`rc` CLI commands) is unaffected.
+```sh
+rc setup   # LAN-first: direct TLS listener + rc CA certificate for your
+           # public hostname (recovered from the migration backup);
+           # exposure stays OFF until you enable it
+rc expose on --ttl 8h
+rc pair --qr --replace   # scan with the iPhone (install the printed CA
+                         # profile on the iPhone once, first)
+```
+
+- **There is no reverse-proxy mode any more.** Same-machine tunnels must
+  target the verified HTTPS loopback origin (`https://127.0.0.1:8788`)
+  with a real certificate; the plain `http://127.0.0.1:8787` web UI is not
+  bound while a remote TLS listener is configured. A terminating edge
+  still sees plaintext — for confidential sessions use the opaque
+  transports (direct, `ssh -R`, or `rc relay`).
+- **CLI/daemon version mismatch** (including a pre-consolidation daemon)
+  fails with a clear `rc restart` instruction instead of opaque errors.
 - **Devices:** at startup with a remote listener, rc reconciles legacy
   state once: expiries are clamped to 30 days and, if more than one device
   is active, all but the newest are revoked (the daemon log says so).
