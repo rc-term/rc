@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -323,20 +324,289 @@ func loadOrCreateConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)
 	}
+	cfg, migrated, err := decodeConfigWithMigration(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	if err := ValidateConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if migrated {
+		if err := persistMigratedConfig(path, data, cfg); err != nil {
+			return Config{}, err
+		}
+	}
+	return cfg, nil
+}
+
+// legacyConfigKeys are fields from older rc versions that current
+// builds deliberately no longer accept. Their presence triggers the
+// transactional migration below instead of a hard load failure.
+var legacyConfigKeys = map[string]bool{"reverse_proxy": true}
+
+func configJSONKeys() map[string]bool {
+	keys := make(map[string]bool)
+	t := reflect.TypeOf(Config{})
+	for i := 0; i < t.NumField(); i++ {
+		tag := t.Field(i).Tag.Get("json")
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		keys[name] = true
+	}
+	return keys
+}
+
+func strictDecodeConfig(data []byte) (Config, error) {
+	cfg := DefaultConfig()
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
-	cfg = DefaultConfig()
 	if err := dec.Decode(&cfg); err != nil {
-		return Config{}, fmt.Errorf("parse config: %w", err)
+		return Config{}, err
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
 		return Config{}, errors.New("config file contains trailing data")
 	}
-	if err := ValidateConfig(cfg); err != nil {
-		return Config{}, err
-	}
 	return cfg, nil
+}
+
+// repairConfigInvariants applies security-strengthening repairs that
+// are always safe for upgraded installs: remote listeners gain
+// mandatory PoP and single-owner device limits, device TTL is clamped
+// to the supported range. Reports whether anything changed.
+func repairConfigInvariants(cfg *Config) bool {
+	changed := false
+	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
+	if remote && !cfg.RequirePoP {
+		cfg.RequirePoP = true
+		changed = true
+	}
+	if remote && cfg.MaxDevices != 1 {
+		cfg.MaxDevices = 1
+		changed = true
+	}
+	if cfg.DeviceTTLDays > 30 {
+		cfg.DeviceTTLDays = 30
+		changed = true
+	}
+	if cfg.DeviceTTLDays < 1 {
+		cfg.DeviceTTLDays = int(defaultDeviceTTL / (24 * time.Hour))
+		changed = true
+	}
+	return changed
+}
+
+// decodeConfigWithMigration decodes config data, transparently
+// migrating supported legacy shapes instead of failing:
+//   - the removed reverse_proxy key (insecure TLS-terminating proxy
+//     mode) is dropped and never reactivated; a legacy https
+//     public_url without any local TLS listener falls back to the
+//     loopback default (the original hostname stays recoverable from
+//     the automatic backup for `rc setup`),
+//   - single-owner invariants are repaired (see above).
+//
+// Unknown fields other than known legacy keys still fail closed.
+// The returned cfg is NOT yet validated or persisted.
+func decodeConfigWithMigration(data []byte) (Config, bool, error) {
+	cfg, err := strictDecodeConfig(data)
+	if err == nil {
+		return cfg, repairConfigInvariants(&cfg), nil
+	}
+	var raw map[string]json.RawMessage
+	if jerr := json.Unmarshal(data, &raw); jerr != nil {
+		return Config{}, false, err
+	}
+	known := configJSONKeys()
+	legacyFound := false
+	for k := range raw {
+		if known[k] {
+			continue
+		}
+		if legacyConfigKeys[k] {
+			legacyFound = true
+			continue
+		}
+		return Config{}, false, err
+	}
+	if !legacyFound {
+		return Config{}, false, err
+	}
+	delete(raw, "reverse_proxy")
+	reencoded, jerr := json.Marshal(raw)
+	if jerr != nil {
+		return Config{}, false, err
+	}
+	cfg, derr := strictDecodeConfig(reencoded)
+	if derr != nil {
+		return Config{}, false, derr
+	}
+	changed := true
+	if repairConfigInvariants(&cfg) {
+		changed = true
+	}
+	// A legacy https public_url without local TLS cannot validate in
+	// the current model (no proxy mode): fall back to the loopback
+	// default. The original host remains in the backup file and is
+	// recovered by `rc setup`.
+	if u, perr := parsePublicURL(cfg.PublicURL); perr == nil && u.Scheme == "https" &&
+		cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "" {
+		cfg.PublicURL = defaultPubURL
+	}
+	return cfg, changed, nil
+}
+
+// persistMigratedConfig transactionally replaces the on-disk config
+// with its migrated form: the original bytes are first preserved as
+// config.json.bak-<timestamp> (0600, exclusive create), then the new
+// config is atomically renamed over the original. A plain write
+// failure restores the original bytes; a post-rename directory-sync
+// failure (errSyncUncertain) commits, mirroring store semantics.
+func persistMigratedConfig(path string, original []byte, cfg Config) error {
+	dir := filepath.Dir(path)
+	backupPath := ""
+	for i := 0; i < 100; i++ {
+		suffix := ""
+		if i > 0 {
+			suffix = fmt.Sprintf("-%d", i)
+		}
+		candidate := filepath.Join(dir, ".rc-config-backup-"+time.Now().Format("20060102-150405")+suffix)
+		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return fmt.Errorf("backup config: %w", err)
+		}
+		if _, err := f.Write(original); err != nil {
+			f.Close()
+			return fmt.Errorf("backup config: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("backup config: %w", err)
+		}
+		backupPath = candidate
+		break
+	}
+	if backupPath == "" {
+		return errors.New("backup config: could not create a unique backup file")
+	}
+	if err := saveConfig(path, cfg); err != nil {
+		if errors.Is(err, errSyncUncertain) {
+			return nil
+		}
+		if rerr := writeFileAtomic(path, original, 0o600); rerr != nil {
+			return fmt.Errorf("migrate config: %v (rollback also failed: %v; original preserved at %s)", err, rerr, backupPath)
+		}
+		return fmt.Errorf("migrate config: %w (original config restored from %s)", err, backupPath)
+	}
+	return nil
+}
+
+func setupHostnameFromURL(raw string) (string, bool) {
+	u, err := parsePublicURL(raw)
+	if err != nil || u.Scheme != "https" {
+		return "", false
+	}
+	h := hostFromURL(u)
+	if h == "" || isLoopbackHostname(h) {
+		return "", false
+	}
+	if _, err := normalizeHostname(h); err != nil {
+		return "", false
+	}
+	return h, true
+}
+
+// setupPublicHostname picks the LAN HTTPS hostname for `rc setup`:
+// the configured https public host, else the host preserved in the
+// newest migration backup, else <mac-hostname>.local (mDNS on LAN).
+func setupPublicHostname(paths Paths, cfg Config) string {
+	if h, ok := setupHostnameFromURL(cfg.PublicURL); ok {
+		return h
+	}
+	matches, _ := filepath.Glob(filepath.Join(paths.DataDir, ".rc-config-backup-*"))
+	sort.Strings(matches)
+	for i := len(matches) - 1; i >= 0; i-- {
+		data, err := os.ReadFile(matches[i])
+		if err != nil {
+			continue
+		}
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(data, &raw) != nil {
+			continue
+		}
+		var pub string
+		if v, ok := raw["public_url"]; ok && json.Unmarshal(v, &pub) == nil {
+			if h, ok := setupHostnameFromURL(pub); ok {
+				return h
+			}
+		}
+	}
+	if hn, err := os.Hostname(); err == nil && hn != "" {
+		hn = strings.ToLower(strings.TrimSuffix(strings.ToLower(hn), ".local")) + ".local"
+		if _, err := normalizeHostname(hn); err == nil {
+			return hn
+		}
+	}
+	return "rc.local"
+}
+
+func pickFreeTCPPort() (int, error) {
+	for port := 8788; port <= 8797; port++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err == nil {
+			_ = ln.Close()
+			return port, nil
+		}
+	}
+	return 0, errors.New("no free port in 8788-8797 for rc setup")
+}
+
+// configureLANSetup prepares a secure LAN-first deployment: a direct
+// TLS listener with a locally issued certificate for the public
+// hostname, mandatory PoP and single-owner limits. Exposure stays
+// OFF (the gate starts disabled; nothing is published until the
+// owner runs `rc expose on`). Idempotent: an already-configured
+// remote listener only gets invariant repairs.
+func configureLANSetup(paths Paths, cfg Config) (Config, string, bool, bool, error) {
+	host := setupPublicHostname(paths, cfg)
+	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
+	if remote {
+		changed := repairConfigInvariants(&cfg)
+		if h, ok := setupHostnameFromURL(cfg.PublicURL); ok {
+			host = h
+		}
+		if err := ValidateConfig(cfg); err != nil {
+			return cfg, host, false, false, err
+		}
+		return cfg, host, false, changed, nil
+	}
+	port, err := pickFreeTCPPort()
+	if err != nil {
+		return cfg, host, false, false, err
+	}
+	ca, created, err := initLocalCA(paths.DataDir, host)
+	if err != nil {
+		return cfg, host, false, false, fmt.Errorf("rc CA: %w", err)
+	}
+	certPath := filepath.Join(paths.DataDir, "rc-tls.pem")
+	keyPath := filepath.Join(paths.DataDir, "rc-tls.key")
+	if _, err := issueLeaf(ca, host, certPath, keyPath); err != nil {
+		return cfg, host, created, false, fmt.Errorf("issue LAN certificate for %s: %w (an existing rc CA may be constrained to a different hostname; remove %s to recreate it, or choose that hostname)", host, err, filepath.Join(paths.DataDir, "rc-ca.key"))
+	}
+	cfg.DirectListen = fmt.Sprintf("[::]:%d", port)
+	cfg.TLSListen = ""
+	cfg.TLSCert = certPath
+	cfg.TLSKey = keyPath
+	cfg.PublicURL = fmt.Sprintf("https://%s:%d", host, port)
+	cfg.PublicHosts = []string{host}
+	repairConfigInvariants(&cfg)
+	if err := ValidateConfig(cfg); err != nil {
+		return cfg, host, created, false, err
+	}
+	return cfg, host, created, true, nil
 }
 
 func saveConfig(path string, cfg Config) error {

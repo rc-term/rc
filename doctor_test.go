@@ -233,7 +233,8 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		t.Fatalf("doctor missing require_pop OK line:\n%s", out)
 	}
 
-	// Remote TLS without require_pop warns.
+	// Remote TLS without require_pop is auto-repaired at load
+	// (migration): doctor passes with PoP on.
 	{
 		paths := doctorPaths(t)
 		cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
@@ -243,7 +244,8 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		cfg.TLSKey = cert.keyPath
 		cfg.PublicURL = "https://rc.test"
 		cfg.PublicHosts = []string{"rc.test"}
-		// Write the (now invalid) config directly: saveConfig validates.
+		// Write the config directly: saveConfig validates, and the
+		// loader repair is exactly what this exercises.
 		rawCfg, _ := json.Marshal(cfg)
 		if err := os.WriteFile(paths.Config, rawCfg, 0o600); err != nil {
 			t.Fatal(err)
@@ -252,8 +254,12 @@ func TestDoctorPoPMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		code, out, _ := runDoctorBuffers(paths)
-		if code == 0 || !strings.Contains(out, "FAIL config") || !strings.Contains(out, "require_pop=true") {
-			t.Fatalf("remote TLS no-pop doctor code=%d out=%s, want FAIL config naming require_pop=true", code, out)
+		if code != 0 || strings.Contains(out, "FAIL config") {
+			t.Fatalf("remote TLS no-pop doctor code=%d out=%s, want repaired config to pass", code, out)
+		}
+		repaired, err := loadOrCreateConfig(paths.Config)
+		if err != nil || !repaired.RequirePoP {
+			t.Fatalf("config after doctor load: require_pop=%v err=%v, want repaired true", repaired.RequirePoP, err)
 		}
 	}
 

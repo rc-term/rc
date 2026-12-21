@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,24 +165,163 @@ func TestConfigJSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLegacyReverseProxyKeyRejected(t *testing.T) {
-	// The reverse_proxy mode was removed: TLS always terminates on this
-	// machine. A legacy config carrying the key must fail closed at load
-	// (strict unknown-field decoding), never silently ignore it.
-	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","reverse_proxy":true}`)
+func TestLegacyConfigMigratesTransactionally(t *testing.T) {
+	// A pre-consolidation config (reverse_proxy mode, https public_url,
+	// no PoP/single-owner fields, oversized device TTL) must migrate
+	// automatically at load: backup preserved, insecure key dropped,
+	// invariants repaired, file valid afterwards, load idempotent.
+	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","reverse_proxy":true,"device_ttl_days":3650}`)
 	dir := shortTempDir(t)
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, legacy, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadOrCreateConfig(path); err == nil {
-		t.Fatal("legacy reverse_proxy config loaded without error; load must reject it")
+	cfg, err := loadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("legacy config load: %v", err)
+	}
+	if cfg.DeviceTTLDays != 30 {
+		t.Fatalf("device_ttl_days=%d, want clamped 30", cfg.DeviceTTLDays)
+	}
+	if cfg.PublicURL != defaultPubURL {
+		t.Fatalf("public_url=%q, want loopback default after legacy downgrade", cfg.PublicURL)
+	}
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(onDisk), "reverse_proxy") {
+		t.Fatal("migrated config still carries reverse_proxy")
+	}
+	backups, _ := filepath.Glob(filepath.Join(dir, ".rc-config-backup-*"))
+	if len(backups) != 1 {
+		t.Fatalf("backups=%v, want exactly 1", backups)
+	}
+	backupBytes, err := os.ReadFile(backups[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(backupBytes) != string(legacy) {
+		t.Fatal("backup does not preserve the original config bytes")
+	}
+	if info, _ := os.Stat(backups[0]); info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup perm=%o, want 0600", info.Mode().Perm())
+	}
+	// Idempotent: a second load writes no further backup.
+	if _, err := loadOrCreateConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	backups, _ = filepath.Glob(filepath.Join(dir, ".rc-config-backup-*"))
+	if len(backups) != 1 {
+		t.Fatalf("second load created backups=%v, want still 1", backups)
+	}
+	// Unknown fields other than known legacy keys still fail closed,
+	// and the file is left untouched.
+	badPath := filepath.Join(dir, "bad.json")
+	bad := []byte(`{"listen":"127.0.0.1:8787","bogus_key":true}`)
+	if err := os.WriteFile(badPath, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateConfig(badPath); err == nil {
+		t.Fatal("config with unknown field loaded without error")
+	}
+	if got, _ := os.ReadFile(badPath); string(got) != string(bad) {
+		t.Fatal("rejected config was modified")
 	}
 	// https without a local TLS listener stays invalid.
 	c := DefaultConfig()
 	c.PublicURL = "https://rc.example.com"
 	if err := ValidateConfig(c); err == nil {
 		t.Fatal("https public_url without local TLS listener accepted")
+	}
+}
+
+func TestMigratedConfigWriteFailureRestoresOriginal(t *testing.T) {
+	// persistMigratedConfig with a cfg saveConfig refuses must leave
+	// the original bytes in place (rollback) and keep the backup.
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "config.json")
+	original := []byte("{\"listen\":\"127.0.0.1:8787\",\"reverse_proxy\":true}\n")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := DefaultConfig()
+	bad.DeviceTTLDays = 99 // saveConfig validation must refuse
+	if err := persistMigratedConfig(path, original, bad); err == nil {
+		t.Fatal("persistMigratedConfig accepted invalid cfg")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(original) {
+		t.Fatalf("config after failed migration = %q, want original intact", got)
+	}
+	backups, _ := filepath.Glob(filepath.Join(dir, ".rc-config-backup-*"))
+	if len(backups) != 1 {
+		t.Fatalf("backups=%v, want 1 (preserved for recovery)", backups)
+	}
+}
+
+// Full upgrade path: legacy reverse_proxy config -> automatic
+// migration at load -> `rc setup` LAN configuration (hostname
+// recovered from the backup) -> daemon starts on the result with
+// exposure off. This is the scenario `make install` hit on a real
+// V1 installation (json: unknown field "reverse_proxy").
+func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","reverse_proxy":true,"device_ttl_days":3650,"max_lines":2000,"max_bytes":262144,"max_clients":8,"max_connections":64,"poll_interval":"350ms"}`)
+	if err := os.WriteFile(paths.Config, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatalf("migrated load: %v", err)
+	}
+	out, host, _, changed, err := configureLANSetup(paths, cfg)
+	if err != nil {
+		t.Fatalf("configureLANSetup: %v", err)
+	}
+	if !changed || host != "rc.example.com" {
+		t.Fatalf("setup host=%q changed=%v, want rc.example.com/true (hostname recovered from backup)", host, changed)
+	}
+	if out.DirectListen == "" || !out.RequirePoP || out.MaxDevices != 1 || out.DeviceTTLDays != 30 {
+		t.Fatalf("setup cfg=%+v", out)
+	}
+	if err := saveConfig(paths.Config, out); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{out.TLSCert, out.TLSKey} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("setup cert file %s: %v", f, err)
+		}
+	}
+	if info, _ := os.Stat(out.TLSKey); info.Mode().Perm() != 0o600 {
+		t.Fatalf("tls key perm=%o, want 0600", info.Mode().Perm())
+	}
+	// Idempotent second setup run.
+	out2, _, _, changed2, err := configureLANSetup(paths, out)
+	if err != nil || changed2 {
+		t.Fatalf("second setup changed=%v err=%v, want no-op", changed2, err)
+	}
+	_ = out2
+	// Daemon starts on the migrated+setup config; exposure is off.
+	d := startTestDaemon(t, e, paths, out)
+	if d.exposeGate == nil || d.exposeGate.Enabled() {
+		t.Fatal("exposure enabled after setup+start (must stay off until rc expose on)")
+	}
+	if d.TLSAddr() == "" {
+		t.Fatal("no TLS listener address after setup")
+	}
+	// And the CLI version check passes against this daemon.
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		t.Fatalf("admin status with version header: %v", err)
 	}
 }
 

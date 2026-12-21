@@ -239,6 +239,7 @@ func decodeAdminBody(r *http.Request, dst any) error {
 
 func (d *Daemon) adminHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RC-Version", Version)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		switch r.URL.Path {
@@ -550,6 +551,12 @@ func (c *adminClient) doContext(ctx context.Context, method, path string, in, ou
 		return fmt.Errorf("daemon unreachable: %w", err)
 	}
 	defer resp.Body.Close()
+	if hv := resp.Header.Get("X-RC-Version"); hv != Version {
+		if hv == "" {
+			return fmt.Errorf("daemon is running an older rc build that does not report its version (CLI is %s): run 'rc restart' (or 'make install') to update the daemon", Version)
+		}
+		return fmt.Errorf("rc version mismatch: daemon is %s, CLI is %s: run 'rc restart' (or 'make install')", hv, Version)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return err

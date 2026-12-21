@@ -35,6 +35,7 @@ DAILY USE
   rc unshare <session>
   rc list
   rc pair [--qr] [--replace]
+  rc setup
   rc expose on|off
   rc net [--egress]
   rc ddns
@@ -121,6 +122,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdNet(paths, args[1:], stdout, stderr)
 	case "ca":
 		return cmdCA(paths, args[1:], stdout, stderr)
+	case "setup":
+		return cmdSetup(paths, args[1:], stdout, stderr)
 	case "expose":
 		return cmdExpose(paths, args[1:], stdout, stderr)
 	case "pair":
@@ -326,6 +329,36 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)
 	fmt.Fprintf(stdout, "devices:  %d\n", st.Devices)
+	return 0
+}
+
+func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		fmt.Fprintf(stderr, "rc: usage: rc setup\n")
+		return 2
+	}
+	cfg, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	out, _, caCreated, changed, err := configureLANSetup(paths, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: setup: %v\n", err)
+		return 1
+	}
+	if changed {
+		if err := saveConfig(paths.Config, out); err != nil {
+			fmt.Fprintf(stderr, "rc: setup: save config: %v\n", err)
+			return 1
+		}
+	}
+	fmt.Fprintf(stdout, "rc LAN setup ready \u2014 remote exposure is OFF\n")
+	fmt.Fprintf(stdout, "  https:   %s\n", out.PublicURL)
+	if caCreated {
+		fmt.Fprintf(stdout, "  CA:      new rc CA created; install its profile on your iPhone once so it trusts rc:\n           %s\n", filepath.Join(paths.DataDir, "rc-ca.mobileconfig"))
+	}
+	fmt.Fprintf(stdout, "Next:\n  rc expose on --ttl 8h\n  rc pair --qr\n(Exposure stays off until you run rc expose on; no tunnel, DNS or router changes are made.)\n")
 	return 0
 }
 
