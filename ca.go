@@ -269,6 +269,134 @@ func initLocalCA(dataDir, constrainHost string) (ca *localCA, created bool, err 
 	return &localCA{key: key, cert: cert}, true, nil
 }
 
+// caPermitsHost reports whether cert's name constraints allow host
+// (DNS). An unconstrained cert (no permitted domains/ranges) permits
+// everything.
+func caPermitsHost(cert *x509.Certificate, host string) bool {
+	if len(cert.PermittedDNSDomains) == 0 && len(cert.PermittedIPRanges) == 0 {
+		return true
+	}
+	for _, d := range cert.PermittedDNSDomains {
+		if d == host {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureCAForHosts loads (or creates) the rc CA guaranteeing its
+// constraints permit every DNS host in hosts. An existing
+// DNS-constrained CA is reissued under the SAME key with the union
+// of old and new permitted names (trust anchor key unchanged; the
+// regenerated profile should be reinstalled on the phone). An
+// IP-constrained CA is never silently converted — that is an
+// explicit operator decision. created reports any anchor change.
+func ensureCAForHosts(dataDir string, hosts []string) (*localCA, bool, error) {
+	keyPath, certPath, profilePath := caPaths(dataDir)
+	var want []string
+	seen := make(map[string]bool)
+	for _, h := range hosts {
+		hn, err := normalizeHostname(h)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid CA host %q: %w", h, err)
+		}
+		if !seen[hn] {
+			seen[hn] = true
+			want = append(want, hn)
+		}
+	}
+	if len(want) == 0 {
+		return nil, false, errors.New("ensureCAForHosts: no hosts")
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, err
+		}
+		ca, created, err := initLocalCA(dataDir, want[0])
+		if err != nil || len(want) == 1 {
+			return ca, created, err
+		}
+		// Fall through to the expansion path with the fresh CA.
+		return expandCAConstraints(ca, certPath, profilePath, want)
+	}
+	ca, err := loadLocalCA(dataDir)
+	if err != nil {
+		return nil, false, err
+	}
+	missing := false
+	for _, h := range want {
+		if !caPermitsHost(ca.cert, h) {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		if _, serr := os.Stat(profilePath); serr != nil {
+			if werr := writeFileAtomic(profilePath, caProfile(ca.cert), 0o644); werr != nil {
+				return nil, false, werr
+			}
+		}
+		return ca, false, nil
+	}
+	return expandCAConstraints(ca, certPath, profilePath, want)
+}
+
+func expandCAConstraints(ca *localCA, certPath, profilePath string, want []string) (*localCA, bool, error) {
+	old := ca.cert
+	if len(old.PermittedIPRanges) > 0 {
+		return nil, false, fmt.Errorf("existing rc CA is IP-constrained; refusing to convert it to DNS names (remove the CA key/cert in %s to recreate it for %s)", filepath.Dir(certPath), strings.Join(want, ", "))
+	}
+	domains := append([]string{}, old.PermittedDNSDomains...)
+	have := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		have[d] = true
+	}
+	for _, h := range want {
+		if !have[h] {
+			domains = append(domains, h)
+		}
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, false, err
+	}
+	notAfter := old.NotAfter
+	if time.Until(notAfter) < 24*time.Hour {
+		notAfter = time.Now().Add(rcCAValidity)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               old.Subject,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              notAfter,
+		KeyUsage:              old.KeyUsage,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLenZero:        old.MaxPathLenZero,
+		SubjectKeyId:          old.SubjectKeyId,
+	}
+	if len(domains) > 0 {
+		tmpl.PermittedDNSDomainsCritical = true
+		tmpl.PermittedDNSDomains = domains
+		tmpl.ExcludedIPRanges = old.ExcludedIPRanges
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ca.key.PublicKey, ca.key)
+	if err != nil {
+		return nil, false, fmt.Errorf("reissue rc CA cert: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := writeFileAtomic(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		return nil, false, err
+	}
+	if err := writeFileAtomic(profilePath, caProfile(cert), 0o644); err != nil {
+		return nil, false, err
+	}
+	return &localCA{key: ca.key, cert: cert}, true, nil
+}
+
 func caFingerprint(der []byte) string {
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:])

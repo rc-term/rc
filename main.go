@@ -35,7 +35,7 @@ DAILY USE
   rc unshare <session>
   rc list
   rc pair [--qr] [--replace]
-  rc setup
+  rc setup [lan]
   rc expose on|off
   rc net [--egress]
   rc ddns
@@ -333,8 +333,11 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 }
 
 func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: usage: rc setup\n")
+	lan := false
+	if len(args) == 1 && args[0] == "lan" {
+		lan = true
+	} else if len(args) > 0 {
+		fmt.Fprintf(stderr, "rc: usage: rc setup [lan]\n")
 		return 2
 	}
 	cfg, err := loadOrCreateConfig(paths.Config)
@@ -342,7 +345,7 @@ func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	out, _, caCreated, changed, err := configureLANSetup(paths, cfg)
+	out, _, caCreated, changed, err := configureSetup(paths, cfg, lan)
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: setup: %v\n", err)
 		return 1
@@ -353,8 +356,14 @@ func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "rc LAN setup ready \u2014 remote exposure is OFF\n")
-	fmt.Fprintf(stdout, "  https:   %s\n", out.PublicURL)
+	if lan {
+		fmt.Fprintf(stdout, "rc LAN-only setup ready \u2014 remote exposure is OFF\n")
+		fmt.Fprintf(stdout, "  https:   %s (mDNS name, no public DNS involved)\n", out.PublicURL)
+		fmt.Fprintf(stdout, "  bind:    %s (this Mac's private LAN address only \u2014 unreachable from the Internet)\n", out.DirectListenV4)
+	} else {
+		fmt.Fprintf(stdout, "rc LAN setup ready \u2014 remote exposure is OFF\n")
+		fmt.Fprintf(stdout, "  https:   %s\n", out.PublicURL)
+	}
 	if caCreated {
 		fmt.Fprintf(stdout, "  CA:      new rc CA created; install its profile on your iPhone once so it trusts rc:\n           %s\n", filepath.Join(paths.DataDir, "rc-ca.mobileconfig"))
 	}

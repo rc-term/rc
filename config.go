@@ -564,6 +564,58 @@ func pickFreeTCPPort() (int, error) {
 	return 0, errors.New("no free port in 8788-8797 for rc setup")
 }
 
+// lanHostname returns this Mac's mDNS .local hostname.
+func lanHostname() string {
+	hn, err := os.Hostname()
+	if err == nil && hn != "" {
+		hn = strings.ToLower(strings.TrimSuffix(strings.ToLower(hn), ".local")) + ".local"
+		if _, err := normalizeHostname(hn); err == nil {
+			return hn
+		}
+	}
+	return "rc.local"
+}
+
+// lanIPv4Address returns a private (RFC1918) IPv4 address of this
+// Mac, preferring en0. Only private addresses qualify: binding one
+// can never be reached from the Internet, which is exactly the
+// LAN-only guarantee `rc setup lan` makes. Empty when none exists.
+func lanIPv4Address() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	pick := func(wantName string) string {
+		for _, iface := range ifaces {
+			if wantName != "" && iface.Name != wantName {
+				continue
+			}
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipnet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ip := ipnet.IP.To4()
+				if ip != nil && ip.IsPrivate() && !ip.IsLoopback() {
+					return ip.String()
+				}
+			}
+		}
+		return ""
+	}
+	if ip := pick("en0"); ip != "" {
+		return ip
+	}
+	return pick("")
+}
+
 // configureLANSetup prepares a secure LAN-first deployment: a direct
 // TLS listener with a locally issued certificate for the public
 // hostname, mandatory PoP and single-owner limits. Exposure stays
@@ -571,6 +623,56 @@ func pickFreeTCPPort() (int, error) {
 // owner runs `rc expose on`). Idempotent: an already-configured
 // remote listener only gets invariant repairs.
 func configureLANSetup(paths Paths, cfg Config) (Config, string, bool, bool, error) {
+	return configureSetup(paths, cfg, false)
+}
+
+// configureSetupLAN prepares a LAN-only deployment reachable only on
+// the local network: mDNS .local hostname (no public DNS involved),
+// listener bound to this Mac's private LAN IPv4 address ONLY (never
+// a routable address, so exposure cannot reach the Internet), rc CA
+// permitting the .local name alongside any existing public hostname.
+// Exposure stays OFF until `rc expose on`.
+func configureSetupLAN(paths Paths, cfg Config) (Config, string, bool, bool, error) {
+	host := lanHostname()
+	ip := lanIPv4Address()
+	if ip == "" {
+		return cfg, host, false, false, errors.New("no private LAN IPv4 address found on this Mac (connect to the home Wi-Fi/LAN and retry)")
+	}
+	port, err := pickFreeTCPPort()
+	if err != nil {
+		return cfg, host, false, false, err
+	}
+	hosts := []string{host}
+	if h, ok := setupHostnameFromURL(cfg.PublicURL); ok && h != host {
+		hosts = append(hosts, h)
+	}
+	ca, caChanged, err := ensureCAForHosts(paths.DataDir, hosts)
+	if err != nil {
+		return cfg, host, false, false, fmt.Errorf("rc CA: %w", err)
+	}
+	certPath := filepath.Join(paths.DataDir, "rc-tls.pem")
+	keyPath := filepath.Join(paths.DataDir, "rc-tls.key")
+	if _, err := issueLeaf(ca, host, certPath, keyPath); err != nil {
+		return cfg, host, caChanged, false, fmt.Errorf("issue LAN certificate for %s: %w", host, err)
+	}
+	cfg.DirectListen = ""
+	cfg.DirectListenV4 = fmt.Sprintf("%s:%d", ip, port)
+	cfg.TLSListen = ""
+	cfg.TLSCert = certPath
+	cfg.TLSKey = keyPath
+	cfg.PublicURL = fmt.Sprintf("https://%s:%d", host, port)
+	cfg.PublicHosts = []string{host}
+	repairConfigInvariants(&cfg)
+	if err := ValidateConfig(cfg); err != nil {
+		return cfg, host, caChanged, false, err
+	}
+	return cfg, host, caChanged, true, nil
+}
+
+func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bool, error) {
+	if lan {
+		return configureSetupLAN(paths, cfg)
+	}
 	host := setupPublicHostname(paths, cfg)
 	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
 	if remote {

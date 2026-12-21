@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -268,6 +272,79 @@ func TestMigratedConfigWriteFailureRestoresOriginal(t *testing.T) {
 // recovered from the backup) -> daemon starts on the result with
 // exposure off. This is the scenario `make install` hit on a real
 // V1 installation (json: unknown field "reverse_proxy").
+func TestConfigureSetupLANMode(t *testing.T) {
+	dir := shortTempDir(t)
+	paths := Paths{DataDir: dir, Config: filepath.Join(dir, "config.json")}
+	// Pre-existing CA constrained to the public hostname only.
+	if _, _, err := initLocalCA(dir, "rc.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.PublicURL = "https://rc.example.com"
+	out, host, caChanged, changed, err := configureSetupLAN(paths, cfg)
+	if err != nil {
+		t.Fatalf("configureSetupLAN: %v", err)
+	}
+	if !changed || !caChanged {
+		t.Fatalf("changed=%v caChanged=%v, want both true (CA expanded for .local)", changed, caChanged)
+	}
+	if !strings.HasSuffix(host, ".local") || host != lanHostname() {
+		t.Fatalf("host=%q, want %q (mDNS)", host, lanHostname())
+	}
+	if out.DirectListen != "" {
+		t.Fatalf("DirectListen=%q, want empty in LAN mode (no wildcard bind)", out.DirectListen)
+	}
+	bindHost, _, _ := net.SplitHostPort(out.DirectListenV4)
+	bindIP := net.ParseIP(bindHost)
+	if bindIP == nil || !bindIP.IsPrivate() {
+		t.Fatalf("DirectListenV4=%q does not bind a private LAN address", out.DirectListenV4)
+	}
+	if bindIP.String() != lanIPv4Address() {
+		t.Fatalf("bind IP %q != detected LAN IP %q", bindIP, lanIPv4Address())
+	}
+	if out.PublicURL != fmt.Sprintf("https://%s:%s", host, strings.Split(out.DirectListenV4, ":")[1]) && !strings.HasPrefix(out.PublicURL, "https://"+host+":") {
+		t.Fatalf("PublicURL=%q", out.PublicURL)
+	}
+	if !out.RequirePoP || out.MaxDevices != 1 {
+		t.Fatalf("invariants not applied: %+v", out)
+	}
+	// Leaf covers the .local name and verifies against the CA.
+	leafPEM, err := os.ReadFile(out.TLSCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(leafPEM)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, n := range leaf.DNSNames {
+		if n == host {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("leaf SANs=%v, want %q", leaf.DNSNames, host)
+	}
+	// CA now permits BOTH names (public mode remains usable later).
+	ca, err := loadLocalCA(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caPermitsHost(ca.cert, host) || !caPermitsHost(ca.cert, "rc.example.com") {
+		t.Fatalf("CA permits .local=%v public=%v, want both", caPermitsHost(ca.cert, host), caPermitsHost(ca.cert, "rc.example.com"))
+	}
+	// Second run: stable effective config.
+	out2, host2, caChanged2, _, err := configureSetupLAN(paths, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host2 != host || caChanged2 || out2.DirectListenV4 != out.DirectListenV4 || out2.PublicURL != out.PublicURL {
+		t.Fatalf("second LAN setup not stable: host2=%q caChanged=%v v4=%q url=%q", host2, caChanged2, out2.DirectListenV4, out2.PublicURL)
+	}
+}
+
 func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	paths := testDaemonPaths(t)
