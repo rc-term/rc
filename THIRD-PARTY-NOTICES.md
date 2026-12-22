@@ -60,7 +60,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-3. golang.org/x/crypto v0.31.0 (indirect; cryptography primitives)
+3. golang.org/x/crypto v0.52.0 (indirect; cryptography primitives)
    License: BSD 3-Clause, Copyright 2009 The Go Authors
    Source: https://go.dev/project
 
@@ -92,7 +92,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-4. golang.org/x/sys v0.28.0 (Unix syscalls)
+4. golang.org/x/sys v0.45.0 (Unix syscalls)
    License: BSD 3-Clause, Copyright 2009 The Go Authors
    Source: https://go.dev/project
 
