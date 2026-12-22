@@ -798,11 +798,15 @@ func (d *Daemon) Start() error {
 	if err := ensurePrivateDir(d.paths.DataDir); err != nil {
 		return err
 	}
-	lock, err := acquireDaemonLock(d.paths.DataDir)
-	if err != nil {
-		return err
+	// Reuse a lock taken by the caller before construction
+	// (cmdDaemon); only acquire here when Start is used standalone.
+	if d.lock == nil {
+		lock, err := acquireDaemonLock(d.paths.DataDir)
+		if err != nil {
+			return err
+		}
+		d.lock = lock
 	}
-	d.lock = lock
 	if err := prepareSocket(d.paths.Socket); err != nil {
 		d.lock.Close()
 		d.lock = nil

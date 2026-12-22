@@ -171,6 +171,19 @@ func cmdDaemon(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: daemon takes no arguments\n")
 		return 2
 	}
+	// Take the single-daemon lock BEFORE any state is loaded or
+	// reconciled, so a second daemon can never mutate/publish
+	// state under the running one (the lock is the authority).
+	if err := ensurePrivateDir(paths.DataDir); err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	daemonLock, err := acquireDaemonLock(paths.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	defer daemonLock.Close()
 	cfg, err := loadOrCreateConfig(paths.Config)
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
@@ -181,6 +194,7 @@ func cmdDaemon(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
+	d.lock = daemonLock
 	if err := d.Start(); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
@@ -253,6 +267,16 @@ func cmdUninstall(paths Paths, args []string, stdout, stderr io.Writer) int {
 		default:
 			fmt.Fprintf(stderr, "rc: unknown uninstall option %q\n", a)
 			return 2
+		}
+	}
+	if purge {
+		// Purging deletes the data dir, which for keepers means
+		// their runtime sockets/metadata. Refuse while any verified
+		// keeper session exists (discoverSessions already rejects
+		// stale/reused-pid metadata via the start-token check).
+		if live := discoverSessions(paths.RunDir); len(live) > 0 {
+			fmt.Fprintf(stderr, "rc: refusing --purge: %d keeper session(s) still exist; stop them first ('rc ls', then 'rc stop <name>')\n", len(live))
+			return 1
 		}
 	}
 	if err := defaultLaunchd(paths).Uninstall(purge); err != nil {
@@ -869,6 +893,40 @@ func resolveSessionArg(paths Paths, selector string, stdout, stderr io.Writer) (
 	return sess, 0
 }
 
+// resolveSessionArgPID resolves an explicit --pid selector strictly:
+// managed child PID or keeper PID only, cross-kind ambiguity refused
+// (never a session coincidentally named like the number).
+func resolveSessionArgPID(paths Paths, pid int, stdout, stderr io.Writer) (discoveredSession, int) {
+	sessions := discoverSessions(paths.RunDir)
+	converted := make([]backendSession, 0, len(sessions))
+	for _, s := range sessions {
+		converted = append(converted, keeperToBackend(s))
+	}
+	match, err := resolvePIDSelector(converted, pid)
+	if err != nil {
+		if errors.Is(err, errAmbiguousSession) {
+			fmt.Fprintf(stderr, "rc: %v\nrun 'rc ls' to see exact names/PIDs\n", err)
+		} else {
+			fmt.Fprintf(stderr, "rc: no managed session with pid %d (see 'rc ls')\n", pid)
+		}
+		return discoveredSession{}, 1
+	}
+	for _, s := range sessions {
+		if s.Meta.SID == match.ID {
+			return s, 0
+		}
+	}
+	fmt.Fprintf(stderr, "rc: no managed session with pid %d (see 'rc ls')\n", pid)
+	return discoveredSession{}, 1
+}
+
+func resolveSessionForArg(paths Paths, selector string, pid int, stdout, stderr io.Writer) (discoveredSession, int) {
+	if pid != 0 {
+		return resolveSessionArgPID(paths, pid, stdout, stderr)
+	}
+	return resolveSessionArg(paths, selector, stdout, stderr)
+}
+
 func cmdDiscover(paths Paths, args []string, stdout, stderr io.Writer) int {
 	return cmdList(paths, args, stdout, stderr)
 }
@@ -911,13 +969,6 @@ func parseSelectorArg(cmd string, args []string, stderr io.Writer) (string, int,
 	return selector, pid, true
 }
 
-func selectorOrPID(selector string, pid int) string {
-	if pid != 0 {
-		return strconv.Itoa(pid)
-	}
-	return selector
-}
-
 func localAttachFiles() (termFile, winsizeFile *os.File) {
 	// cliStdin is os.Stdin in production; tests stub it, and raw-mode
 	// must never be applied to a substituted stdin.
@@ -939,7 +990,7 @@ func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	sess, code := resolveSessionArg(paths, selectorOrPID(selector, pid), stdout, stderr)
+	sess, code := resolveSessionForArg(paths, selector, pid, stdout, stderr)
 	if code != 0 {
 		return code
 	}
@@ -990,8 +1041,7 @@ func cmdStop(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	selector = selectorOrPID(selector, pid)
-	sess, code := resolveSessionArg(paths, selector, stdout, stderr)
+	sess, code := resolveSessionForArg(paths, selector, pid, stdout, stderr)
 	if code != 0 {
 		return code
 	}

@@ -195,6 +195,14 @@ func (f *FakeBackend) ResolveSelector(ctx context.Context, selector string) (bac
 	return resolveBackendSelector(list, selector)
 }
 
+func (f *FakeBackend) ResolvePID(ctx context.Context, pid int) (backendSession, error) {
+	list, err := f.List(ctx)
+	if err != nil {
+		return backendSession{}, err
+	}
+	return resolvePIDSelector(list, pid)
+}
+
 func fakeTruncate(text string, maxLines, maxBytes int) (string, bool) {
 	if maxLines < 1 {
 		maxLines = 1

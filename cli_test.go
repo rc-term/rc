@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net"
@@ -555,5 +556,47 @@ func TestPairQRCodeMissing(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "qrencode not found") {
 		t.Fatalf("pair --qr missing err=%q", errOut.String())
+	}
+}
+
+// Regression: --purge refuses while a verified keeper session
+// exists, since purging would delete its runtime socket/metadata
+// out from under a running child.
+func TestUninstallPurgeRefusedWithLiveKeeper(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := Paths{
+		DataDir: dir,
+		RunDir:  filepath.Join(dir, "run"),
+	}
+	sid := "aaaaaaaaaaaaaaaaaaaaaaaa"
+	dir = filepath.Join(paths.RunDir, sid)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok := pidStartTokenRetry(os.Getpid())
+	if tok == 0 {
+		t.Skip("no start token for own pid on this platform")
+	}
+	meta := sessionMeta{
+		V: 1, SID: sid, Name: "liveone", Command: "sleep",
+		KeeperPID: os.Getpid(), KeeperStarted: tok,
+		ChildPID: os.Getpid(), Created: 1, Proto: keeperProto,
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, metaFileName()), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := cmdUninstall(paths, []string{"--purge"}, &out, &errOut); code != 1 {
+		t.Fatalf("purge with live keeper code=%d out=%q err=%q, want refusal", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "refusing --purge") {
+		t.Fatalf("purge refusal message missing: %q", errOut.String())
 	}
 }

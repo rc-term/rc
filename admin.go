@@ -149,7 +149,7 @@ func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, ex
 	case sessionName != "":
 		meta, err = d.backend.ResolveSelector(ctx, sessionName)
 	case pid != 0:
-		meta, err = d.backend.ResolveSelector(ctx, strconv.Itoa(pid))
+		meta, err = d.backend.ResolvePID(ctx, pid)
 	default:
 		if !validBackendSessionID(exact.ID) || exact.Name == "" || exact.Created <= 0 || exact.KeeperPID <= 0 {
 			return AdminShareResponse{}, &adminError{http.StatusBadRequest, "incomplete exact session identity"}

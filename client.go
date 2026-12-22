@@ -20,6 +20,16 @@ import (
 
 const detachKeyByte = 0x1c // Ctrl+\
 
+// Input pipeline bounds. The keeper acknowledges every Input frame;
+// the client keeps at most inputAckWindow frames unacknowledged and
+// retries a RefusedFull chunk instead of ever dropping keystrokes.
+const (
+	inputAckWindow    = 16
+	inputSendQueueCap = 64
+	inputAckQueueCap  = 256
+	inputRetryBackoff = 20 * time.Millisecond
+)
+
 func winsizeOfFile(f *os.File) (int, int, bool) {
 	if f == nil {
 		return 0, 0, false
@@ -120,13 +130,95 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		close(winCh)
 	}()
 
-	// Input goroutine: stdin -> Input frames, Ctrl+\ detach aware.
+	// Input pipeline: stdin goroutine -> bounded chunk queue ->
+	// sender goroutine -> keeper. The sender tracks unacknowledged
+	// frames in FIFO order (the keeper acks in receive order):
+	// Accepted retires the oldest chunk, RefusedFull re-queues it
+	// after a short backoff (bounded memory, no keystroke loss),
+	// and any other refusal (role/owned/paste/mode) is fatal and
+	// visible — never silent input loss.
+	ackCh := make(chan byte, inputAckQueueCap)
+	var inputRefused atomic.Int64 // refusal status byte, 0 = none
+	sendQueue := make(chan []byte, inputSendQueueCap)
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		var pending [][]byte
+		var inFlight [][]byte
+		inputOpen := true
+		retryTimer := time.NewTimer(0)
+		if !retryTimer.Stop() {
+			<-retryTimer.C
+		}
+		var retryC <-chan time.Time
+		for {
+			if retryC == nil && len(inFlight) < inputAckWindow && len(pending) > 0 {
+				chunk := pending[0]
+				pending = pending[1:]
+				if err := writeLocked(frameInput, chunk); err != nil {
+					return
+				}
+				inFlight = append(inFlight, chunk)
+				continue
+			}
+			if !inputOpen && len(pending) == 0 && len(inFlight) == 0 {
+				// Input side detached/EOF and every chunk was
+				// acknowledged: end the attach cleanly.
+				conn.Close()
+				return
+			}
+			var queueC chan []byte
+			if inputOpen {
+				queueC = sendQueue
+			}
+			select {
+			case chunk, open := <-queueC:
+				if !open {
+					inputOpen = false
+				} else {
+					pending = append(pending, chunk)
+				}
+			case status := <-ackCh:
+				switch status {
+				case inputAckAccepted:
+					if len(inFlight) > 0 {
+						inFlight = inFlight[1:]
+					}
+				case inputAckRefusedFull:
+					if len(inFlight) > 0 {
+						chunk := inFlight[0]
+						inFlight = inFlight[1:]
+						pending = append([][]byte{chunk}, pending...)
+						retryTimer.Reset(inputRetryBackoff)
+						retryC = retryTimer.C
+					}
+				default:
+					inputRefused.Store(int64(status))
+					conn.Close()
+					return
+				}
+			case <-retryC:
+				retryC = nil
+			}
+		}
+	}()
+	enqueueChunk := func(chunk []byte) bool {
+		cp := append([]byte{}, chunk...)
+		select {
+		case sendQueue <- cp:
+			return true
+		case <-senderDone:
+			return false
+		}
+	}
+
+	// Input goroutine: stdin -> chunk queue, Ctrl+\ detach aware.
 	// Reads run on their own goroutine so a lone ESC (held as a
 	// possible paste-marker prefix) can be flushed after a short
 	// idle timeout instead of sticking in the client (vim Esc).
 	var stdinEOF atomic.Bool
 	go func() {
-		defer conn.Close()
+		defer close(sendQueue)
 		type readRes struct {
 			data []byte
 			err  error
@@ -157,7 +249,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 					lastFeed = time.Now()
 					forward, detach := scanner.feed(r.data, termFile != nil)
 					if len(forward) > 0 {
-						if err := writeLocked(frameInput, forward); err != nil {
+						if !enqueueChunk(forward) {
 							return
 						}
 					}
@@ -172,7 +264,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				}
 			case <-ticker.C:
 				if !scanner.inPaste && len(scanner.pending) > 0 && time.Since(lastFeed) > 50*time.Millisecond {
-					if err := writeLocked(frameInput, scanner.flushPending()); err != nil {
+					if !enqueueChunk(scanner.flushPending()) {
 						return
 					}
 				}
@@ -202,6 +294,18 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			if em.Fatal {
 				fatalMsg = em.Msg
 			}
+		case frameInputAck:
+			if len(payload) > 0 {
+				select {
+				case ackCh <- payload[0]:
+				default:
+					// ackCh is several times the send window;
+					// a full queue means the sender is wedged.
+					// Fail visibly instead of dropping the ack.
+					inputRefused.Store(int64(payload[0]))
+					conn.Close()
+				}
+			}
 		}
 		if exitCode != nil || fatalMsg != "" {
 			break
@@ -220,6 +324,10 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	}
 	if fatalMsg != "" {
 		fmt.Fprintf(stderr, "\nrc: detached: %s\n", fatalMsg)
+		return 1
+	}
+	if reason := inputRefused.Load(); reason != 0 {
+		fmt.Fprintf(stderr, "\nrc: detached: session input refused (status %d; another client may have taken control)\n", reason)
 		return 1
 	}
 	if detached.Load() || stdinEOF.Load() {
