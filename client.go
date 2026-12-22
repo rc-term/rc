@@ -20,6 +20,13 @@ import (
 
 const detachKeyByte = 0x1c // Ctrl+\
 
+// detachModeReset unwinds full-screen TUI modes (alt screen, mouse
+// reporting, bracketed paste, focus reporting, hidden cursor,
+// Kitty keyboard flags) in the outer terminal on detach. Written
+// only when attached to a real terminal (termFile != nil), never
+// to redirected output.
+const detachModeReset = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[<u"
+
 // Input pipeline bounds. The keeper acknowledges every Input frame;
 // the client keeps at most inputAckWindow frames unacknowledged and
 // retries a RefusedFull chunk instead of ever dropping keystrokes.
@@ -137,6 +144,12 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	// after a short backoff (bounded memory, no keystroke loss),
 	// and any other refusal (role/owned/paste/mode) is fatal and
 	// visible — never silent input loss.
+	// done stops every helper goroutine when runLocalClient
+	// returns (child exit, fatal error, signal), so in-process
+	// callers (tests) do not leak the input pipeline.
+	done := make(chan struct{})
+	defer close(done)
+
 	ackCh := make(chan byte, inputAckQueueCap)
 	var inputRefused atomic.Int64 // refusal status byte, 0 = none
 	sendQueue := make(chan []byte, inputSendQueueCap)
@@ -199,6 +212,8 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				}
 			case <-retryC:
 				retryC = nil
+			case <-done:
+				return
 			}
 		}
 	}()
@@ -232,21 +247,42 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				if n > 0 {
 					cp = append([]byte{}, buf[:n]...)
 				}
-				reads <- readRes{data: cp, err: rerr}
+				select {
+				case reads <- readRes{data: cp, err: rerr}:
+				case <-done:
+					return
+				}
 				if rerr != nil {
 					return
 				}
 			}
 		}()
 		scanner := &detachScanner{}
-		ticker := time.NewTicker(25 * time.Millisecond)
-		defer ticker.Stop()
-		var lastFeed time.Time
+		// ESC-prefix flush on an on-demand timer: armed only
+		// while the scanner holds a possible split marker, so an
+		// idle attach costs zero periodic wakeups.
+		var flushTimer *time.Timer
+		var flushC <-chan time.Time
+		defer func() {
+			if flushTimer != nil {
+				flushTimer.Stop()
+			}
+		}()
+		armFlush := func() {
+			if scanner.inPaste || len(scanner.pending) == 0 {
+				return
+			}
+			if flushTimer == nil {
+				flushTimer = time.NewTimer(60 * time.Millisecond)
+			} else {
+				flushTimer.Reset(60 * time.Millisecond)
+			}
+			flushC = flushTimer.C
+		}
 		for {
 			select {
 			case r := <-reads:
 				if len(r.data) > 0 {
-					lastFeed = time.Now()
 					forward, detach := scanner.feed(r.data, termFile != nil)
 					if len(forward) > 0 {
 						if !enqueueChunk(forward) {
@@ -257,17 +293,21 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 						detached.Store(true)
 						return
 					}
+					armFlush()
 				}
 				if r.err != nil {
 					stdinEOF.Store(true)
 					return
 				}
-			case <-ticker.C:
-				if !scanner.inPaste && len(scanner.pending) > 0 && time.Since(lastFeed) > 50*time.Millisecond {
+			case <-flushC:
+				flushC = nil
+				if !scanner.inPaste && len(scanner.pending) > 0 {
 					if !enqueueChunk(scanner.flushPending()) {
 						return
 					}
 				}
+			case <-done:
+				return
 			}
 		}
 	}()
@@ -275,6 +315,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	// Output loop runs on this goroutine until the connection ends.
 	var exitCode *int
 	var fatalMsg string
+	var stdoutBroken bool
 	for {
 		typ, payload, rerr := readFrame(conn)
 		if rerr != nil {
@@ -282,7 +323,11 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		}
 		switch typ {
 		case frameOutput:
-			_, _ = stdout.Write(payload)
+			if _, werr := stdout.Write(payload); werr != nil {
+				// Redirected stdout closed (e.g. piped to
+				// head): stop consuming frames, detach locally.
+				stdoutBroken = true
+			}
 		case frameExited:
 			var em exitedMsg
 			_ = json.Unmarshal(payload, &em)
@@ -307,7 +352,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				}
 			}
 		}
-		if exitCode != nil || fatalMsg != "" {
+		if exitCode != nil || fatalMsg != "" || stdoutBroken {
 			break
 		}
 	}
@@ -315,8 +360,18 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	// stdin Read still blocked there is that goroutine's own lifetime
 	// (process exit reaps it). Restore terminal before reporting.
 	restore()
+	if termFile != nil {
+		// Unwind TUI modes the child may have left enabled in
+		// the outer terminal (the app is still running and will
+		// not emit its exit sequences for this terminal).
+		_, _ = stdout.Write([]byte(detachModeReset))
+	}
 	if sig := sigReceived.Load(); sig != 0 {
 		return 128 + int(sig)
+	}
+	if stdoutBroken {
+		fmt.Fprintln(stderr, "rc: detached (output closed; session keeps running)")
+		return 0
 	}
 	if exitCode != nil {
 		fmt.Fprintf(stderr, "\nrc: process exited (%d)\n", *exitCode)

@@ -291,3 +291,57 @@ func TestKeeperBackendClosedRefusesConns(t *testing.T) {
 		t.Fatalf("cachedConn after Close = %v, want closed error", err)
 	}
 }
+
+type failingWriter struct{ calls int }
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls > 1 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+// Regression: a broken stdout (piped to head) ends the local
+// attach promptly as a clean local detach instead of consuming
+// frames until the session ends.
+func TestLocalClientStdoutBrokenDetaches(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "brokenout", "/bin/cat")
+	ctx := context.Background()
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+	defer stdinW.Close()
+	done := make(chan int, 1)
+	go func() {
+		done <- runLocalClient(sess.SocketPath, "brokenout", stdinR, nil, nil, &failingWriter{}, io.Discard)
+	}()
+	waitFor(t, 3*time.Second, func() bool {
+		m, err := b.Meta(ctx, sess.Meta.SID)
+		return err == nil && m.Attached == 1
+	}, "local attached")
+	// Local stdin drives cat echoes: first stdout write succeeds,
+	// the second fails and must detach the client promptly.
+	if _, err := stdinW.WriteString("one\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		snap, err := b.Snapshot(ctx, sess.Meta.SID, 100, 16<<10)
+		return err == nil && strings.Contains(snap.Text, "one")
+	}, "first echo")
+	if _, err := stdinW.WriteString("two\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("broken-stdout detach code=%d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("local client did not detach on broken stdout")
+	}
+}
