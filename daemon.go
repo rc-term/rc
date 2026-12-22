@@ -58,14 +58,17 @@ type Daemon struct {
 	exposeTimer *time.Timer
 	exposeUntil time.Time
 	exposeGen   uint64
-	httpAddr    string
-	tlsAddr     string
-	stopOnce    sync.Once
-	stopErr     error
-	fatalCh     chan error
-	started     bool
-	ownsSocket  bool
-	lock        *daemonLock
+	// Managed cloudflared child (tunnel_mode=managed), guarded by
+	// mu; nil unless exposure is on with a managing tunnel.
+	tunnel     *managedTunnel
+	httpAddr   string
+	tlsAddr    string
+	stopOnce   sync.Once
+	stopErr    error
+	fatalCh    chan error
+	started    bool
+	ownsSocket bool
+	lock       *daemonLock
 }
 
 func NewDaemon(paths Paths, cfg Config) (*Daemon, error) {
@@ -615,9 +618,51 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 	if enabled && ttl > maxExposeTTL {
 		return fmt.Errorf("expose ttl %s exceeds maximum %s", ttl, maxExposeTTL)
 	}
+	if !enabled {
+		d.mu.Lock()
+		d.setExposureLocked(false, 0, false)
+		mt := d.takeTunnelLocked()
+		d.mu.Unlock()
+		if mt != nil {
+			d.stopTunnel(mt)
+		}
+		return nil
+	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.setExposureLocked(enabled, ttl, readOnly)
+	d.setExposureLocked(true, ttl, readOnly)
+	gen := d.exposeGen
+	var mt *managedTunnel
+	if d.cfg.TunnelMode == "managed" {
+		if d.tunnel != nil && d.tunnel.alive() {
+			mt = d.tunnel
+		} else {
+			m, serr := d.startTunnelLocked(gen)
+			if serr != nil {
+				d.setExposureLocked(false, 0, false)
+				d.mu.Unlock()
+				return serr
+			}
+			mt = m
+		}
+	}
+	d.mu.Unlock()
+	if mt != nil {
+		if rerr := d.waitTunnelReady(mt); rerr != nil {
+			// Roll back this exposure generation only; a newer
+			// manual toggle supersedes and stands.
+			d.mu.Lock()
+			var dead *managedTunnel
+			if d.exposeGen == gen {
+				d.setExposureLocked(false, 0, false)
+				dead = d.takeTunnelLocked()
+			}
+			d.mu.Unlock()
+			if dead != nil {
+				d.stopTunnel(dead)
+			}
+			return rerr
+		}
+	}
 	return nil
 }
 
@@ -630,11 +675,16 @@ func (d *Daemon) disableIfGen(gen uint64) {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.exposeGen != gen {
+		d.mu.Unlock()
 		return
 	}
 	d.setExposureLocked(false, 0, false)
+	mt := d.takeTunnelLocked()
+	d.mu.Unlock()
+	if mt != nil {
+		d.stopTunnel(mt)
+	}
 	d.logger.Printf("remote exposure auto-disabled (ttl expired)")
 }
 
@@ -644,11 +694,16 @@ func (d *Daemon) disableIfGen(gen uint64) {
 // concurrently; the gate drop stays first and unconditional).
 func (d *Daemon) emergencyOff() (int, int, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.exposeGate != nil {
 		d.setExposureLocked(false, 0, false)
 	}
-	return d.web.Off()
+	mt := d.takeTunnelLocked()
+	devices, shares, err := d.web.Off()
+	d.mu.Unlock()
+	if mt != nil {
+		d.stopTunnel(mt)
+	}
+	return devices, shares, err
 }
 
 // setExposureLocked performs the exposure transition; caller holds
@@ -772,6 +827,10 @@ func verifyLoopbackListener(ln net.Listener) error {
 }
 
 func (d *Daemon) Start() error {
+	// Reap a verified orphan tunnel from a killed previous
+	// daemon before anything else; exposure itself never
+	// auto-starts after a restart.
+	d.cleanupOrphanTunnel()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.started {
@@ -1172,8 +1231,12 @@ func (d *Daemon) Stop(ctx context.Context) error {
 			servers = append(servers, d.e2eeSrv)
 		}
 		socket := d.paths.Socket
+		mt := d.takeTunnelLocked()
 		d.mu.Unlock()
 
+		if mt != nil {
+			d.stopTunnel(mt)
+		}
 		// Shut the admin server down before touching PCP, so an
 		// in-flight expose request cannot race pcp.Start against
 		// pcp.Wait or spawn a mapping loop after shutdown.

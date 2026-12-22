@@ -184,26 +184,29 @@ func (d *DDNSConfig) pollInterval() (time.Duration, error) {
 }
 
 type Config struct {
-	Listen         string      `json:"listen"`
-	PublicURL      string      `json:"public_url"`
-	TLSListen      string      `json:"tls_listen,omitempty"`
-	TLSCert        string      `json:"tls_cert,omitempty"`
-	TLSKey         string      `json:"tls_key,omitempty"`
-	PublicHosts    []string    `json:"public_hosts,omitempty"`
-	RequirePoP     bool        `json:"require_pop,omitempty"`
-	MaxDevices     int         `json:"max_devices,omitempty"`
-	DirectListen   string      `json:"direct_listen,omitempty"`
-	DirectListenV4 string      `json:"direct_listen_v4,omitempty"` // optional IPv4 companion listener (same port, same expose gate)
-	E2EEListen     string      `json:"e2ee_listen,omitempty"`      // loopback ciphertext listener behind an opaque tunnel (Cloudflare Tunnel/ngrok TCP)
-	VerifierURL    string      `json:"verifier_url,omitempty"`     // independent static verifier origin URL (https, no fragment/query)
-	PCPEnabled     bool        `json:"pcp_enabled,omitempty"`      // request temporary PCP mappings while exposure is on
-	DDNS           *DDNSConfig `json:"ddns,omitempty"`
-	PollInterval   string      `json:"poll_interval,omitempty"`
-	MaxLines       int         `json:"max_lines,omitempty"`
-	MaxBytes       int         `json:"max_bytes,omitempty"`
-	MaxClients     int         `json:"max_clients,omitempty"`
-	DeviceTTLDays  int         `json:"device_ttl_days,omitempty"`
-	MaxConnections int         `json:"max_connections,omitempty"`
+	Listen          string      `json:"listen"`
+	PublicURL       string      `json:"public_url"`
+	TLSListen       string      `json:"tls_listen,omitempty"`
+	TLSCert         string      `json:"tls_cert,omitempty"`
+	TLSKey          string      `json:"tls_key,omitempty"`
+	PublicHosts     []string    `json:"public_hosts,omitempty"`
+	RequirePoP      bool        `json:"require_pop,omitempty"`
+	MaxDevices      int         `json:"max_devices,omitempty"`
+	DirectListen    string      `json:"direct_listen,omitempty"`
+	DirectListenV4  string      `json:"direct_listen_v4,omitempty"` // optional IPv4 companion listener (same port, same expose gate)
+	E2EEListen      string      `json:"e2ee_listen,omitempty"`      // loopback ciphertext listener behind an opaque tunnel (Cloudflare Tunnel/ngrok TCP)
+	VerifierURL     string      `json:"verifier_url,omitempty"`     // independent static verifier origin URL (https, no fragment/query)
+	TunnelMode      string      `json:"tunnel_mode,omitempty"`      // "", "managed" (rc owns cloudflared), "external" (owner-run tunnel)
+	CloudflaredPath string      `json:"cloudflared_path,omitempty"` // cloudflared executable (default: PATH lookup)
+	TunnelConfig    string      `json:"tunnel_config,omitempty"`    // cloudflared.yml for managed mode (absolute path)
+	PCPEnabled      bool        `json:"pcp_enabled,omitempty"`      // request temporary PCP mappings while exposure is on
+	DDNS            *DDNSConfig `json:"ddns,omitempty"`
+	PollInterval    string      `json:"poll_interval,omitempty"`
+	MaxLines        int         `json:"max_lines,omitempty"`
+	MaxBytes        int         `json:"max_bytes,omitempty"`
+	MaxClients      int         `json:"max_clients,omitempty"`
+	DeviceTTLDays   int         `json:"device_ttl_days,omitempty"`
+	MaxConnections  int         `json:"max_connections,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -719,7 +722,17 @@ func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bo
 // pinning. No certificates, DNS records, router or CA changes; the
 // owner runs their own tunnel pointed at e2ee_listen. Any direct/TLS
 // remote listeners are cleared so exactly one remote mode is active.
+type setupE2EEOpts struct {
+	TunnelMode      string
+	CloudflaredPath string
+	TunnelConfig    string
+}
+
 func configureSetupE2EE(cfg Config, verifierURL, publicURL, listen string) (Config, bool, error) {
+	return configureSetupE2EEFull(cfg, verifierURL, publicURL, listen, setupE2EEOpts{})
+}
+
+func configureSetupE2EEFull(cfg Config, verifierURL, publicURL, listen string, opts setupE2EEOpts) (Config, bool, error) {
 	if listen == "" {
 		listen = "127.0.0.1:8787"
 	}
@@ -735,6 +748,9 @@ func configureSetupE2EE(cfg Config, verifierURL, publicURL, listen string) (Conf
 	out.TLSCert = ""
 	out.TLSKey = ""
 	out.PCPEnabled = false
+	out.TunnelMode = opts.TunnelMode
+	out.CloudflaredPath = opts.CloudflaredPath
+	out.TunnelConfig = opts.TunnelConfig
 	if u, err := parsePublicURL(publicURL); err == nil {
 		out.PublicHosts = []string{hostFromURL(u)}
 	}
@@ -1010,6 +1026,31 @@ func ValidateConfig(cfg Config) error {
 		}
 	} else if cfg.VerifierURL != "" {
 		return errors.New("verifier_url requires e2ee_listen")
+	}
+	switch cfg.TunnelMode {
+	case "":
+	case "external":
+		if cfg.E2EEListen == "" {
+			return errors.New("tunnel_mode=external requires e2ee_listen")
+		}
+	case "managed":
+		if cfg.E2EEListen == "" {
+			return errors.New("tunnel_mode=managed requires e2ee_listen")
+		}
+		if cfg.TunnelConfig == "" {
+			return errors.New("tunnel_mode=managed requires tunnel_config (path to the cloudflared.yml rc will run)")
+		}
+		if !filepath.IsAbs(cfg.TunnelConfig) {
+			return errors.New("tunnel_config must be an absolute path")
+		}
+	default:
+		return fmt.Errorf("tunnel_mode %q must be \"managed\" or \"external\"", cfg.TunnelMode)
+	}
+	if cfg.CloudflaredPath != "" && cfg.TunnelMode != "managed" {
+		return errors.New("cloudflared_path requires tunnel_mode=managed")
+	}
+	if cfg.TunnelConfig != "" && cfg.TunnelMode != "managed" {
+		return errors.New("tunnel_config requires tunnel_mode=managed")
 	}
 	// Single-owner remote invariants: every remote listener (direct or
 	// behind an opaque relay) must require device-bound proof of

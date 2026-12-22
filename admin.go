@@ -32,6 +32,8 @@ type AdminStatus struct {
 	ExposedUntil   string    `json:"exposed_until,omitempty"`
 	ReadOnly       bool      `json:"read_only,omitempty"`
 	PCPStatus      string    `json:"pcp_status,omitempty"`
+	TunnelMode     string    `json:"tunnel_mode,omitempty"`
+	TunnelRunning  bool      `json:"tunnel_running,omitempty"`
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
@@ -105,6 +107,8 @@ func (d *Daemon) status() AdminStatus {
 		ExposedUntil:   until,
 		ReadOnly:       exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
 		PCPStatus:      pcpStatus,
+		TunnelMode:     d.cfg.TunnelMode,
+		TunnelRunning:  d.tunnelRunning(),
 		PublicURL:      d.cfg.PublicURL,
 		SharedSessions: shares,
 		Devices:        devices,
@@ -526,7 +530,9 @@ func (d *Daemon) adminHandler() http.Handler {
 				Exposed      bool   `json:"exposed"`
 				ExposedUntil string `json:"exposed_until,omitempty"`
 				ReadOnly     bool   `json:"read_only,omitempty"`
-			}{Exposed: req.Enabled, ReadOnly: req.Enabled && req.ReadOnly}
+				Tunnel       string `json:"tunnel,omitempty"`
+				PublicURL    string `json:"public_url,omitempty"`
+			}{Exposed: req.Enabled, ReadOnly: req.Enabled && req.ReadOnly, Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL}
 			if u := d.exposedUntil(); !u.IsZero() {
 				resp.ExposedUntil = u.Format(time.RFC3339)
 			}

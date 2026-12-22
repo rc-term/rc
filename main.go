@@ -373,6 +373,9 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	if st.PCPStatus != "" {
 		fmt.Fprintf(stdout, "pcp:      %s\n", st.PCPStatus)
 	}
+	if st.TunnelMode != "" {
+		fmt.Fprintf(stdout, "tunnel:   mode=%s running=%v (public URL %s)\n", st.TunnelMode, st.TunnelRunning, st.PublicURL)
+	}
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
 	fmt.Fprintf(stdout, "shared:   %d session(s)\n", st.SharedSessions)
@@ -424,32 +427,68 @@ func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
 
 func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintf(stderr, "rc: usage: rc setup e2ee --verifier URL --public-url URL [--listen ADDR]\n")
-		fmt.Fprintf(stderr, "  --verifier   independent static verifier origin (https), e.g. https://you.github.io/rc-verifier\n")
-		fmt.Fprintf(stderr, "  --public-url public tunnel URL of this Mac, e.g. https://rc.example.com\n")
+		fmt.Fprintf(stderr, "rc: usage: rc setup e2ee --verifier URL --public-url URL [--listen ADDR] [--tunnel managed|external] [--create-tunnel [--tunnel-name NAME]] [--tunnel-config PATH] [--cloudflared PATH]\n")
+		fmt.Fprintf(stderr, "  --verifier      independent static verifier origin (https), e.g. https://you.github.io/rc-verifier\n")
+		fmt.Fprintf(stderr, "  --public-url    public tunnel URL of this Mac, e.g. https://rc.example.com\n")
+		fmt.Fprintf(stderr, "  --tunnel        managed: rc starts/stops cloudflared itself; external: your own tunnel points at e2ee_listen\n")
+		fmt.Fprintf(stderr, "  --create-tunnel guided: cloudflared login (browser), create/find tunnel, route DNS, write cloudflared.yml\n")
 		return 2
 	}
-	var verifierURL, publicURL, listen string
+	var verifierURL, publicURL, listen, tunnelMode, tunnelName, tunnelConfig, cloudflaredPath string
+	createTunnel := false
 	for i := 0; i < len(args); i++ {
+		next := func() (string, bool) {
+			if i+1 >= len(args) {
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
 		switch args[i] {
 		case "--verifier":
-			if i+1 >= len(args) {
+			v, ok := next()
+			if !ok {
 				return usage()
 			}
-			i++
-			verifierURL = args[i]
+			verifierURL = v
 		case "--public-url":
-			if i+1 >= len(args) {
+			v, ok := next()
+			if !ok {
 				return usage()
 			}
-			i++
-			publicURL = args[i]
+			publicURL = v
 		case "--listen":
-			if i+1 >= len(args) {
+			v, ok := next()
+			if !ok {
 				return usage()
 			}
-			i++
-			listen = args[i]
+			listen = v
+		case "--tunnel":
+			v, ok := next()
+			if !ok || (v != "managed" && v != "external") {
+				return usage()
+			}
+			tunnelMode = v
+		case "--create-tunnel":
+			createTunnel = true
+		case "--tunnel-name":
+			v, ok := next()
+			if !ok {
+				return usage()
+			}
+			tunnelName = v
+		case "--tunnel-config":
+			v, ok := next()
+			if !ok {
+				return usage()
+			}
+			tunnelConfig = v
+		case "--cloudflared":
+			v, ok := next()
+			if !ok {
+				return usage()
+			}
+			cloudflaredPath = v
 		default:
 			return usage()
 		}
@@ -457,12 +496,55 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if verifierURL == "" || publicURL == "" {
 		return usage()
 	}
+	if createTunnel {
+		tunnelMode = "managed"
+	}
+	if tunnelName == "" {
+		tunnelName = "rc"
+	}
+	if tunnelConfig == "" && tunnelMode == "managed" {
+		tunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
+	}
+	if listen == "" {
+		listen = "127.0.0.1:8787"
+	}
+	// Guided tunnel creation happens before saving rc config, so
+	// a failure leaves the previous configuration untouched.
+	if createTunnel {
+		bin, rerr := resolveCloudflaredBin(cloudflaredPath)
+		if rerr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", rerr)
+			return 1
+		}
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", herr)
+			return 1
+		}
+		u, perr := parsePublicURL(publicURL)
+		if perr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", perr)
+			return 1
+		}
+		opts := tunnelCreateOpts{
+			Bin: bin, Name: tunnelName, Hostname: hostFromURL(u),
+			Listen: listen, ConfigOut: tunnelConfig,
+			CertDir: filepath.Join(home, ".cloudflared"),
+			Stdin:   os.Stdin, Stdout: stdout, Stderr: stderr,
+		}
+		if cerr := createManagedTunnel(opts); cerr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: create tunnel: %v\n", cerr)
+			return 1
+		}
+	}
 	cfg, err := loadOrCreateConfig(paths.Config)
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	out, _, err := configureSetupE2EE(cfg, verifierURL, publicURL, listen)
+	out, _, err := configureSetupE2EEFull(cfg, verifierURL, publicURL, listen, setupE2EEOpts{
+		TunnelMode: tunnelMode, CloudflaredPath: cloudflaredPath, TunnelConfig: tunnelConfig,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", err)
 		return 1
@@ -471,11 +553,19 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: setup e2ee: save config: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "rc E2EE setup ready \u2014 remote exposure is OFF\n")
-	fmt.Fprintf(stdout, "  tunnel target: %s (ciphertext only; point your tunnel ingress here)\n", out.E2EEListen)
+	fmt.Fprintf(stdout, "rc E2EE setup ready — remote exposure is OFF\n")
+	if tunnelMode == "managed" {
+		fmt.Fprintf(stdout, "  tunnel:        managed (rc runs cloudflared with %s)\n", out.TunnelConfig)
+	} else {
+		fmt.Fprintf(stdout, "  tunnel target: %s (ciphertext only; point your tunnel ingress here)\n", out.E2EEListen)
+	}
 	fmt.Fprintf(stdout, "  verifier:      %s (universal static bootstrap, independent of the tunnel)\n", out.VerifierURL)
 	fmt.Fprintf(stdout, "  public URL:    %s\n", out.PublicURL)
-	fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. rc restart && rc expose on --ttl 8h && rc pair --qr\n", out.E2EEListen)
+	if tunnelMode == "managed" {
+		fmt.Fprintf(stdout, "Next:\n  rc restart && rc on && rc pair --qr\n")
+	} else {
+		fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. rc restart && rc on && rc pair --qr\n", out.E2EEListen)
+	}
 	return 0
 }
 
@@ -602,6 +692,8 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		Exposed      bool   `json:"exposed"`
 		ExposedUntil string `json:"exposed_until,omitempty"`
 		ReadOnly     bool   `json:"read_only,omitempty"`
+		Tunnel       string `json:"tunnel,omitempty"`
+		PublicURL    string `json:"public_url,omitempty"`
 	}
 	if err := client.do(http.MethodPost, "/admin/expose", struct {
 		Enabled    bool  `json:"enabled"`
@@ -620,6 +712,12 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "remote exposure ENABLED (%s) until %s (auto-off)\n", mode, resp.ExposedUntil)
 		} else {
 			fmt.Fprintf(stdout, "remote exposure ENABLED (%s)\n", mode)
+		}
+		if resp.Tunnel == "managed" {
+			fmt.Fprintf(stdout, "managed tunnel running; phone URL: %s\n", resp.PublicURL)
+			fmt.Fprintf(stdout, "pair with: rc pair --qr\n")
+		} else if resp.PublicURL != "" {
+			fmt.Fprintf(stdout, "public URL: %s\n", resp.PublicURL)
 		}
 	} else {
 		fmt.Fprintf(stdout, "remote exposure disabled\n")
