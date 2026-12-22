@@ -105,14 +105,20 @@ func (b *KeeperBackend) Meta(ctx context.Context, id string) (backendSession, er
 	}
 	out := keeperToBackend(sess)
 	// Live bracketed-paste state comes from the keeper emulator.
-	if meta, merr := b.metaCall(ctx, sess); merr == nil {
+	meta, merr := b.metaCall(ctx, sess)
+	if merr == nil {
 		out.BracketedPaste = meta.BracketedPaste
 		out.Width, out.Height = meta.Cols, meta.Rows
+		out.OutputSeq = meta.OutputSeq
 		if meta.AttachedLocal {
 			out.Attached = 1
 		} else {
 			out.Attached = 0
 		}
+	} else if errors.Is(merr, errKeeperIncompatible) {
+		// An old keeper that cannot speak this protocol must not
+		// masquerade as a healthy stale-metadata session.
+		return backendSession{}, merr
 	}
 	return out, nil
 }

@@ -37,16 +37,22 @@ type keeper struct {
 	vtMu    sync.Mutex // serializes VT access (drain + snapshot/resize)
 	inputMu sync.Mutex // serializes PTY master writes
 
-	// Raw replay ring for late local attaches (bounded). Guarded by
-	// ringMu; lock order is always ringMu before mu.
+	// Raw replay ring for late local attaches (bounded circular
+	// buffer). Guarded by ringMu; lock order is always ringMu
+	// before mu. ringHead is the oldest byte offset in ring storage.
 	ringMu      sync.Mutex
 	ring        []byte
+	ringHead    int
+	ringLen     int
+	ringWrapped bool
 	childExited bool
 	exitCodeVal int
+	outputSeq   atomic.Uint64 // incremented per drained output chunk
 
 	metaMu        sync.Mutex
 	metaLastWrite time.Time
 	metaTimer     *time.Timer
+	metaClosed    bool // set in shutdown: no meta writes after this
 	resizeMu      sync.Mutex
 
 	listener  net.Listener
@@ -543,13 +549,18 @@ func (k *keeper) drainLoop() {
 				k.mu.Lock()
 				hasController := k.controller != nil
 				k.mu.Unlock()
-				if !hasController {
+				// Reserve at least half the input queue for user
+				// input: a child flooding terminal queries must
+				// not starve remote Ctrl-C/keystrokes. Excess
+				// responses are dropped (queries are advisory).
+				if !hasController && len(k.inputQueue) < cap(k.inputQueue)/2 {
 					for _, r := range responses {
 						k.enqueueInputLocked(r)
 					}
 				}
 				k.inputMu.Unlock()
 			}
+			k.outputSeq.Add(1)
 			k.fanoutOutput(chunk)
 		}
 		if err != nil {
@@ -560,12 +571,114 @@ func (k *keeper) drainLoop() {
 
 const keeperRingCap = 256 << 10
 
+// ringAppendLocked appends data to the circular replay ring,
+// evicting the oldest bytes. ringMu must be held.
+func (k *keeper) ringAppendLocked(data []byte) {
+	if k.ring == nil {
+		k.ring = make([]byte, keeperRingCap)
+	}
+	if len(data) >= keeperRingCap {
+		data = data[len(data)-keeperRingCap:]
+		k.ringWrapped = true
+	}
+	if evict := len(data) - (keeperRingCap - k.ringLen); evict > 0 {
+		k.ringHead = (k.ringHead + evict) % keeperRingCap
+		k.ringLen -= evict
+		k.ringWrapped = true
+	}
+	pos := (k.ringHead + k.ringLen) % keeperRingCap
+	n := copy(k.ring[pos:], data)
+	copy(k.ring, data[n:])
+	k.ringLen += len(data)
+}
+
+// ringSnapshotLocked linearizes the ring oldest-first for replay,
+// dropping leading UTF-8 continuation bytes left by eviction.
+// ringMu must be held.
+func (k *keeper) ringSnapshotLocked() []byte {
+	if k.ringLen == 0 {
+		return nil
+	}
+	out := make([]byte, 0, k.ringLen)
+	first := min(k.ringLen, keeperRingCap-k.ringHead)
+	out = append(out, k.ring[k.ringHead:k.ringHead+first]...)
+	out = append(out, k.ring[:k.ringLen-first]...)
+	for len(out) > 0 && out[0]&0xC0 == 0x80 {
+		out = out[1:]
+	}
+	return out
+}
+
+// stripTerminalQueries removes complete terminal QUERY sequences
+// (cursor position report, device attributes, window ops, Kitty
+// keyboard query, XTVERSION, OSC queries) from bytes destined for
+// the replay ring: replaying them verbatim to a later local
+// terminal makes it answer stale queries into the child's stdin.
+// Live fanout is NOT stripped. Incomplete sequences at chunk
+// boundaries pass through unchanged (documented residual).
+func stripTerminalQueries(data []byte) []byte {
+	if !bytes.ContainsRune(data, 0x1b) {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); {
+		if data[i] != 0x1b || i+1 >= len(data) {
+			out = append(out, data[i])
+			i++
+			continue
+		}
+		switch data[i+1] {
+		case '[': // CSI: params/intermediates until final 0x40-0x7e
+			j := i + 2
+			priv := byte(0)
+			if j < len(data) && (data[j] == '?' || data[j] == '>' || data[j] == '<' || data[j] == '=') {
+				priv = data[j]
+				j++
+			}
+			for j < len(data) && data[j] >= 0x20 && data[j] <= 0x3f {
+				j++
+			}
+			if j >= len(data) || data[j] < 0x40 || data[j] > 0x7e {
+				out = append(out, data[i:]...)
+				return out
+			}
+			final := data[j]
+			drop := final == 'n' || final == 'c' || final == 't' ||
+				(priv == '?' && final == 'u') ||
+				(priv == '>' && final == 'q')
+			if !drop {
+				out = append(out, data[i:j+1]...)
+			}
+			i = j + 1
+		case ']': // OSC until BEL or ESC backslash
+			j := i + 2
+			payloadStart := j
+			for j < len(data) && data[j] != 0x07 && !(data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\') {
+				j++
+			}
+			if j >= len(data) {
+				out = append(out, data[i:]...)
+				return out
+			}
+			end := j + 1
+			if data[j] == 0x1b {
+				end = j + 2
+			}
+			if !bytes.ContainsRune(data[payloadStart:j], '?') {
+				out = append(out, data[i:end]...)
+			}
+			i = end
+		default:
+			out = append(out, data[i], data[i+1])
+			i += 2
+		}
+	}
+	return out
+}
+
 func (k *keeper) fanoutOutput(chunk []byte) {
 	k.ringMu.Lock()
-	k.ring = append(k.ring, chunk...)
-	if len(k.ring) > keeperRingCap {
-		k.ring = append([]byte{}, k.ring[len(k.ring)-keeperRingCap:]...)
-	}
+	k.ringAppendLocked(stripTerminalQueries(chunk))
 	k.mu.Lock()
 	// Only the current controller receives live output: a stolen
 	// (not yet closed) predecessor must not keep streaming.
@@ -672,6 +785,16 @@ func (k *keeper) shutdown(code int) {
 		case <-k.drainDone:
 		case <-time.After(time.Second):
 		}
+		// Stop metadata publication before closing conns (their
+		// handleConn defers write meta) and before RemoveAll, so
+		// no writer recreates files inside the removed directory.
+		k.metaMu.Lock()
+		k.metaClosed = true
+		if k.metaTimer != nil {
+			k.metaTimer.Stop()
+			k.metaTimer = nil
+		}
+		k.metaMu.Unlock()
 		for _, c := range conns {
 			c.close()
 		}
@@ -715,36 +838,37 @@ func (k *keeper) handleConn(conn net.Conn) {
 
 	c := &kconn{conn: conn, role: hello.Role, out: make(chan outFrame, 64), done: make(chan struct{})}
 	isLocal := hello.Role == "local"
-	if isLocal {
-		// Hold ringMu across register+replay so the replay snapshot
-		// and the live fanout stream cannot interleave or duplicate.
-		// Released explicitly after the replay enqueue below (never
-		// deferred: fanout needs it for the conn's whole lifetime).
-		k.ringMu.Lock()
-	}
+	go c.writer()
 
+	// Ordering invariants for the handshake on this connection:
+	//  1. HelloAck (and replay, for local) are queued before any
+	//     live Output can be: ringMu blocks fanoutOutput for the
+	//     copy+enqueue below, and the conn is not yet in the
+	//     broadcast set, so a fast child exit cannot overtake
+	//     the ack with an Exited frame.
+	//  2. Registration happens after ack+replay are queued,
+	//     atomically (under mu) w.r.t. broadcastExited: if the
+	//     broadcast already ran we missed it and the exited
+	//     capture at registration queues Exited behind replay;
+	//     if it runs later it lands after replay in FIFO order.
+	// ringMu is released before resize/meta writes so fanout
+	// never stalls behind an fsync or a winsize ioctl.
 	if isLocal {
-		// Controller assignment is serialized with input check-and-
-		// writes and query answering under inputMu (lock order:
-		// ringMu -> inputMu -> mu).
+		k.ringMu.Lock()
+		// Controller assignment is serialized with input
+		// check-and-writes and query answering under inputMu
+		// (lock order: ringMu -> inputMu -> mu).
 		k.inputMu.Lock()
 	}
-	k.mu.Lock()
-	k.conns[c] = struct{}{}
-	registered = true
-	k.pending.Add(-1)
 	var stolen *kconn
 	if isLocal {
+		k.mu.Lock()
 		if k.controller != nil && k.controller != c {
 			stolen = k.controller
 		}
 		k.controller = c
 		k.meta.Attached = 1
-	}
-	childExited := k.childExited
-	exitCodeVal := k.exitCodeVal
-	k.mu.Unlock()
-	if isLocal {
+		k.mu.Unlock()
 		k.inputMu.Unlock()
 	}
 	if stolen != nil {
@@ -757,11 +881,6 @@ func (k *keeper) handleConn(conn net.Conn) {
 			c.close()
 		}(stolen)
 	}
-	if isLocal {
-		k.applyControllerResize(c, hello.Cols, hello.Rows)
-		k.writeMeta(true) // attach transitions are rare: never throttle
-	}
-	go c.writer()
 
 	k.mu.Lock()
 	ack := ackMsg{SID: k.meta.SID, Name: k.meta.Name, Proto: keeperProto,
@@ -770,9 +889,38 @@ func (k *keeper) handleConn(conn net.Conn) {
 	k.mu.Unlock()
 	ackPayload, _ := marshalFrame(ack)
 	c.enqueue(frameHelloAck, ackPayload)
-	if isLocal && len(k.ring) > 0 {
-		replay := append([]byte{}, k.ring...)
-		c.enqueue(frameOutput, replay)
+	ringWrapped := false
+	if isLocal {
+		replay := k.ringSnapshotLocked()
+		ringWrapped = k.ringWrapped
+		if len(replay) > 0 {
+			c.enqueue(frameOutput, replay)
+		}
+	}
+
+	k.mu.Lock()
+	k.conns[c] = struct{}{}
+	registered = true
+	k.pending.Add(-1)
+	childExited := k.childExited
+	exitCodeVal := k.exitCodeVal
+	k.mu.Unlock()
+
+	if isLocal {
+		k.ringMu.Unlock()
+		k.applyControllerResize(c, hello.Cols, hello.Rows)
+		k.writeMeta(true) // attach transitions are rare: never throttle
+		if ringWrapped {
+			// Replay began mid-stream (history evicted):
+			// nudge the child to redraw at current size.
+			k.mu.Lock()
+			verified := k.meta.ChildStarted != 0 && pidStartToken(k.meta.ChildPID) == k.meta.ChildStarted && !k.childExited
+			childPID := k.meta.ChildPID
+			k.mu.Unlock()
+			if verified {
+				killGroup(childPID, syscall.SIGWINCH)
+			}
+		}
 	}
 	if childExited {
 		payload, _ := marshalFrame(exitedMsg{Code: exitCodeVal})
@@ -781,9 +929,6 @@ func (k *keeper) handleConn(conn net.Conn) {
 			time.Sleep(300 * time.Millisecond)
 			c.close()
 		}()
-	}
-	if isLocal {
-		k.ringMu.Unlock()
 	}
 
 	defer func() {
@@ -969,12 +1114,29 @@ func (k *keeper) handleSnapshotReq(c *kconn, payload []byte) {
 	if maxBytes < (4<<10) || maxBytes > (256<<10) {
 		maxBytes = 256 << 10
 	}
+	// Fit the JSON-encoded frame under the IPC payload limit:
+	// escaping can inflate ESC-dense text several-fold past the
+	// raw byte budget, and an oversized frame drops the conn.
+	// Shrink the render budget until it fits, marking truncated.
 	k.vtMu.Lock()
-	text, truncated := k.vt.Snapshot(maxLines, maxBytes)
+	defer k.vtMu.Unlock()
 	cols, rows := k.vt.Size()
 	bracketed := k.vt.BracketedPaste()
-	k.vtMu.Unlock()
-	resp, _ := marshalFrame(snapshotMsg{Text: text, Width: cols, Height: rows, BracketedPaste: bracketed, Truncated: truncated})
+	var resp []byte
+	for _, budget := range []int{maxBytes, 128 << 10, 64 << 10, 32 << 10, 16 << 10} {
+		if budget > maxBytes {
+			continue
+		}
+		text, truncated := k.vt.Snapshot(maxLines, budget)
+		if budget < maxBytes {
+			truncated = true
+		}
+		payload, _ := marshalFrame(snapshotMsg{Text: text, Width: cols, Height: rows, BracketedPaste: bracketed, Truncated: truncated})
+		resp = payload
+		if len(payload) <= maxFrameBytes-(4<<10) {
+			break
+		}
+	}
 	c.enqueue(frameSnapshot, resp)
 }
 
@@ -991,6 +1153,7 @@ func (k *keeper) handleMetaReq(c *kconn) {
 	resp.AttachedLocal = k.controller != nil
 	resp.ChildPID = k.meta.ChildPID
 	k.mu.Unlock()
+	resp.OutputSeq = k.outputSeq.Load()
 	payload, _ := marshalFrame(resp)
 	c.enqueue(frameMeta, payload)
 }
@@ -1039,6 +1202,9 @@ func (k *keeper) writeMeta(force bool) { _ = k.writeMetaErr(force) }
 func (k *keeper) writeMetaErr(force bool) error {
 	k.metaMu.Lock()
 	defer k.metaMu.Unlock()
+	if k.metaClosed {
+		return nil
+	}
 	now := time.Now()
 	if !force && now.Sub(k.metaLastWrite) < time.Second {
 		// Throttled: schedule one trailing write at window expiry

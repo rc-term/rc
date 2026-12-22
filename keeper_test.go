@@ -536,3 +536,93 @@ func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 		t.Fatal("accepted paste not queued")
 	}
 }
+
+// Regression: the replay ring is a bounded circular buffer — appends
+// never copy the whole suffix, snapshots linearize oldest-first,
+// and eviction mid-UTF-8 drops lead continuation bytes.
+func TestKeeperRingCircular(t *testing.T) {
+	k := &keeper{}
+	k.ringMu.Lock()
+	k.ringAppendLocked([]byte("hello"))
+	k.ringAppendLocked([]byte(" world"))
+	if got := string(k.ringSnapshotLocked()); got != "hello world" {
+		t.Fatalf("snapshot = %q", got)
+	}
+	k.ringMu.Unlock()
+
+	// Wrap with a deterministic pattern and compare against the
+	// simple suffix oracle.
+	k2 := &keeper{}
+	var history []byte
+	k2.ringMu.Lock()
+	for chunk := 0; chunk < 40; chunk++ {
+		data := bytes.Repeat([]byte{byte('a' + chunk%26)}, 16<<10)
+		history = append(history, data...)
+		k2.ringAppendLocked(data)
+	}
+	snap := k2.ringSnapshotLocked()
+	k2.ringMu.Unlock()
+	want := history[len(history)-keeperRingCap:]
+	if !bytes.Equal(snap, want) {
+		t.Fatalf("wrapped snapshot mismatch: len=%d want suffix len=%d", len(snap), len(want))
+	}
+	if !k2.ringWrapped {
+		t.Fatal("ringWrapped not set after eviction")
+	}
+	// Single oversized append keeps only the tail.
+	k3 := &keeper{}
+	k3.ringMu.Lock()
+	big := bytes.Repeat([]byte("xy"), keeperRingCap)
+	k3.ringAppendLocked(big)
+	if got := k3.ringSnapshotLocked(); !bytes.Equal(got, big[len(big)-keeperRingCap:]) {
+		t.Fatal("oversized append snapshot mismatch")
+	}
+	k3.ringMu.Unlock()
+}
+
+// Regression: terminal queries are stripped from ring-bound bytes
+// so replaying history cannot make a later-attached terminal
+// answer stale queries into the child's stdin. Settings pass.
+func TestStripTerminalQueries(t *testing.T) {
+	in := []byte("a\x1b[6n" + "b\x1b[c" + "c\x1b[18t" + "d\x1b[?u" + "e\x1b[>q" +
+		"f\x1b]11;?\x07" + "g\x1b[31mRED\x1b[?1049h\x1b[2Jh\x1b]8;;http://x\x1b\\link")
+	want := "abcdefg\x1b[31mRED\x1b[?1049h\x1b[2Jh\x1b]8;;http://x\x1b\\link"
+	if got := string(stripTerminalQueries(in)); got != want {
+		t.Fatalf("strip = %q\nwant %q", got, want)
+	}
+	// No-escape fast path returns input unchanged.
+	plain := []byte("plain text")
+	if got := stripTerminalQueries(plain); string(got) != "plain text" {
+		t.Fatalf("plain mangled: %q", got)
+	}
+	// Incomplete trailing sequence passes through (residual).
+	partial := []byte("x\x1b[6")
+	if got := string(stripTerminalQueries(partial)); got != "x\x1b[6" {
+		t.Fatalf("partial mangled: %q", got)
+	}
+}
+
+// Regression: snapshot frames always fit the IPC payload limit even
+// for escape-dense content whose JSON encoding inflates raw bytes.
+func TestKeeperSnapshotFrameFitsLimit(t *testing.T) {
+	k := &keeper{vt: NewVT(200, 50)}
+	k.vt.Write([]byte(strings.Repeat("<&>\x1b[31m", 20000)))
+	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
+	payload, _ := marshalFrame(snapshotReqMsg{MaxLines: 2000, MaxBytes: 256 << 10})
+	k.handleSnapshotReq(c, payload)
+	select {
+	case f := <-c.out:
+		if f.typ != frameSnapshot {
+			t.Fatalf("frame = %v, want snapshot", f.typ)
+		}
+		if len(f.payload) > maxFrameBytes {
+			t.Fatalf("snapshot payload %d bytes exceeds frame limit %d", len(f.payload), maxFrameBytes)
+		}
+		var sm snapshotMsg
+		if err := json.Unmarshal(f.payload, &sm); err != nil {
+			t.Fatalf("snapshot payload not decodable: %v", err)
+		}
+	default:
+		t.Fatal("no snapshot frame enqueued")
+	}
+}

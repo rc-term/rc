@@ -44,6 +44,9 @@ type backendSession struct {
 	KeeperPID     int
 	KeeperStarted int64
 	ChildPID      int
+	// OutputSeq is the keeper's monotonic output-chunk counter
+	// (live Meta only; 0 for list/metadata-file views and fakes).
+	OutputSeq uint64
 }
 
 type Backend interface {

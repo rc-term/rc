@@ -98,13 +98,14 @@ type snapshotMsg struct {
 }
 
 type metaRespMsg struct {
-	BracketedPaste bool `json:"bracketed_paste"`
-	AppCursorKeys  bool `json:"app_cursor_keys"`
-	InAltScreen    bool `json:"in_alt_screen"`
-	Cols           int  `json:"cols"`
-	Rows           int  `json:"rows"`
-	AttachedLocal  bool `json:"attached_local"`
-	ChildPID       int  `json:"child_pid"`
+	BracketedPaste bool   `json:"bracketed_paste"`
+	AppCursorKeys  bool   `json:"app_cursor_keys"`
+	InAltScreen    bool   `json:"in_alt_screen"`
+	Cols           int    `json:"cols"`
+	Rows           int    `json:"rows"`
+	AttachedLocal  bool   `json:"attached_local"`
+	ChildPID       int    `json:"child_pid"`
+	OutputSeq      uint64 `json:"output_seq,omitempty"`
 }
 
 type exitedMsg struct {

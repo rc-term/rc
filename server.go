@@ -5,9 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,8 +106,8 @@ type WebServer struct {
 }
 
 type sessionActivity struct {
-	hash string
-	at   int64
+	seq uint64
+	at  int64
 }
 
 type apiSession struct {
@@ -821,20 +819,15 @@ func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, err
 	}
 	snap.SessionID = id
 	snap.SessionName = meta.Name
-	s.noteActivity(id, snap.Text)
+	s.noteSeq(id, meta.OutputSeq)
 	return snap, nil
 }
 
-// noteActivity records a content change for a session and returns the
-// last-change time in unix milliseconds (0 until a change is observed).
-// Only the tail is hashed so full and small captures agree when output
-// bursts are small. Absence of recent activity never implies completion.
-func (s *WebServer) noteActivity(id, text string) int64 {
-	if len(text) > 4096 {
-		text = text[len(text)-4096:]
-	}
-	sum := sha256.Sum256([]byte(text))
-	h := hex.EncodeToString(sum[:])
+// noteSeq records output-sequence changes (keeper drain counter)
+// and returns the last-change time in unix milliseconds (0 until a
+// change is observed after the baseline). Absence of recent
+// activity never implies completion.
+func (s *WebServer) noteSeq(id string, seq uint64) int64 {
 	s.activityMu.Lock()
 	defer s.activityMu.Unlock()
 	if s.activity == nil {
@@ -842,11 +835,11 @@ func (s *WebServer) noteActivity(id, text string) int64 {
 	}
 	rec, ok := s.activity[id]
 	if !ok {
-		s.activity[id] = sessionActivity{hash: h}
+		s.activity[id] = sessionActivity{seq: seq}
 		return 0
 	}
-	if rec.hash != h {
-		rec.hash = h
+	if seq != rec.seq {
+		rec.seq = seq
 		rec.at = time.Now().UnixMilli()
 		s.activity[id] = rec
 	}
@@ -899,10 +892,10 @@ func (s *WebServer) listExec(ctx context.Context, reauth func() (Device, bool)) 
 			CurrentCommand: rs.Command,
 			LastActivity:   s.lastActivityOf(rs.ID),
 		}
-		if _, merr := s.authorizeMeta(ctx, rs.ID); merr == nil {
-			if small, cerr := s.backend.Snapshot(ctx, rs.ID, 50, 16<<10); cerr == nil {
-				entry.LastActivity = s.noteActivity(rs.ID, small.Text)
-			}
+		if meta, merr := s.authorizeMeta(ctx, rs.ID); merr == nil {
+			// Activity tracking via the keeper output sequence:
+			// no VT snapshot render needed just to detect change.
+			entry.LastActivity = s.noteSeq(rs.ID, meta.OutputSeq)
 		}
 		alive[rs.ID] = true
 		out = append(out, entry)

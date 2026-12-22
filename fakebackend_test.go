@@ -182,7 +182,11 @@ func (f *FakeBackend) Meta(ctx context.Context, id string) (backendSession, erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if s, ok := f.sessions[id]; ok && !s.exited {
-		return s.meta, nil
+		out := s.meta
+		// Mimic the keeper output-sequence contract: changes
+		// whenever session content changes.
+		out.OutputSeq = uint64(len(s.text) + len(s.keys))
+		return out, nil
 	}
 	return backendSession{}, errSessionNotFound
 }
