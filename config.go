@@ -621,12 +621,6 @@ func lanIPv4Address() string {
 	return pick("")
 }
 
-// configureLANSetup prepares a secure LAN-first deployment: a direct
-// TLS listener with a locally issued certificate for the public
-// hostname, mandatory PoP and single-owner limits. Exposure stays
-// OFF (the gate starts disabled; nothing is published until the
-// owner runs `rc expose on`). Idempotent: an already-configured
-// remote listener only gets invariant repairs.
 // configureSetupLAN prepares a LAN-only deployment reachable only on
 // the local network: mDNS .local hostname (no public DNS involved),
 // listener bound to this Mac's private LAN IPv4 address ONLY (never

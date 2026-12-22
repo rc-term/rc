@@ -355,15 +355,22 @@
   let e2eeConn = null;
   let e2eeConnPromise = null;
   let e2eePendingWS = null;
+  // e2eeGen increments on every clearAuthState: a handshake that
+  // settles after a reset is stale and must neither be cached nor
+  // close a newer handshake's socket.
+  let e2eeGen = 0;
   async function e2eeHandshake() {
+    const gen = e2eeGen;
     try {
       const conn = await e2eeHandshakeInner();
-      e2eePendingWS = null;
+      if (e2eeGen === gen && e2eePendingWS === conn.ws) e2eePendingWS = null;
       return conn;
     } catch (e) {
       // A failed handshake must not leak its socket until the
-      // server-side timeout reaps it.
-      if (e2eePendingWS) { try { e2eePendingWS.close(); } catch (_) {} e2eePendingWS = null; }
+      // server-side timeout reaps it. Only touch the pending
+      // socket when no reset (and hence no newer handshake)
+      // intervened.
+      if (e2eeGen === gen && e2eePendingWS) { try { e2eePendingWS.close(); } catch (_) {} e2eePendingWS = null; }
       throw e;
     }
   }
@@ -400,6 +407,13 @@
         // must be atomic w.r.t. other frames, or concurrent callers
         // reuse a nonce (catastrophic for AES-GCM) and frames reorder.
         const task = this.sendQ.then(async () => {
+          if (this.ws.readyState !== 1) {
+            // Dead socket: fail fast (and uncache) instead of
+            // silently eating the frame and wedging callers
+            // until their 30s request timeout.
+            if (e2eeConn === conn) { e2eeConn = null; e2eeConnPromise = null; }
+            throw e2eeTransportError();
+          }
           const ct = await e2eeSealKey(this.sendCS.keyObj, data, this.sendCS.n);
           this.sendCS.n++;
           if (this.ws.readyState === 1) this.ws.send(ct);
@@ -456,8 +470,12 @@
     ws.onerror = () => { if (phase !== 'live') failWaiters(e2eeTransportError()); };
     ws.onclose = () => {
       if (phase !== 'live') { failWaiters(e2eeAuthError()); return; }
-      e2eeConn = null;
-      e2eeConnPromise = null;
+      // Only the current connection may clear the globals: a stale
+      // socket's late onclose must not clobber a newer handshake.
+      if (e2eeConn === conn) {
+        e2eeConn = null;
+        e2eeConnPromise = null;
+      }
       conn.failAll(e2eeTransportError());
       if (conn.streamHandler) conn.streamHandler({ type: 'closed' });
     };
@@ -543,13 +561,28 @@
     } else if (record) {
       devID = record.deviceID;
     }
+    // The socket may have closed while saveDeviceRecord was
+    // pending (onclose already fired and will not fire again):
+    // never hand a dead connection to ensureE2EE's cache.
+    if (ws.readyState !== 1) throw e2eeTransportError();
     return conn;
   }
   function ensureE2EE() {
     if (e2eeConn) return Promise.resolve(e2eeConn);
     if (!e2eeConnPromise) {
-      e2eeConnPromise = e2eeHandshake().then((c) => { e2eeConn = c; return c; }).catch((e) => {
-        e2eeConnPromise = null;
+      const gen = e2eeGen;
+      e2eeConnPromise = e2eeHandshake().then((c) => {
+        if (e2eeGen !== gen || c.ws.readyState !== 1) {
+          // Reset raced the handshake (or the socket died as it
+          // settled): discard instead of caching a stale conn.
+          try { c.ws.close(); } catch (_) {}
+          e2eeConnPromise = null;
+          throw e2eeTransportError();
+        }
+        e2eeConn = c;
+        return c;
+      }).catch((e) => {
+        if (e2eeGen === gen) e2eeConnPromise = null;
         throw e;
       });
     }
@@ -1486,6 +1519,7 @@
   // must find nothing left to copy.
   function clearAuthState() {
     teardown();
+    e2eeGen++;
     if (e2eeConn && e2eeConn.ws) { try { e2eeConn.ws.close(); } catch (_) {} }
     e2eeConn = null;
     e2eeConnPromise = null;

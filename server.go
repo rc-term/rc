@@ -836,7 +836,9 @@ func (s *WebServer) noteSeq(id string, seq uint64) int64 {
 		s.activity[id] = sessionActivity{seq: seq}
 		return 0
 	}
-	if seq != rec.seq {
+	// OutputSeq is monotonic per session ID; a transient metaCall
+	// failure surfaces as 0 and must not fabricate activity.
+	if seq > rec.seq {
 		rec.seq = seq
 		rec.at = time.Now().UnixMilli()
 		s.activity[id] = rec
@@ -1053,6 +1055,9 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 	if _, ok := reauth(); !ok {
 		return http.StatusUnauthorized, "authentication required", false
 	}
+	if err := ctx.Err(); err != nil {
+		return http.StatusRequestTimeout, "operation cancelled", false
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*s.backend.Timeout())
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)
@@ -1134,6 +1139,9 @@ func (s *WebServer) keysExec(ctx context.Context, deviceID string, reauth func()
 	defer s.authGate.RUnlock()
 	if _, ok := reauth(); !ok {
 		return http.StatusUnauthorized, "authentication required", false
+	}
+	if err := ctx.Err(); err != nil {
+		return http.StatusRequestTimeout, "operation cancelled", false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*s.backend.Timeout())
 	defer cancel()

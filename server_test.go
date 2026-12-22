@@ -1677,3 +1677,26 @@ func TestUnauthenticatedResponseClosesKeepAlive(t *testing.T) {
 		}
 	}
 }
+
+// Regression (delta D-L1): a transient metaCall failure surfaces
+// OutputSeq=0; activity tracking must ignore non-advancing
+// sequences instead of fabricating activity on 42 -> 0 -> 42.
+func TestNoteSeqTransientZeroNoActivity(t *testing.T) {
+	s := &WebServer{}
+	if got := s.noteSeq("s1", 42); got != 0 {
+		t.Fatalf("baseline activity = %d, want 0", got)
+	}
+	if got := s.noteSeq("s1", 42); got != 0 {
+		t.Fatalf("unchanged seq activity = %d, want 0", got)
+	}
+	at := s.noteSeq("s1", 43)
+	if at == 0 {
+		t.Fatal("advanced seq produced no activity timestamp")
+	}
+	if got := s.noteSeq("s1", 0); got != at {
+		t.Fatalf("transient zero changed activity: %d -> %d", at, got)
+	}
+	if got := s.noteSeq("s1", 43); got != at {
+		t.Fatalf("regressed seq changed activity: %d -> %d", at, got)
+	}
+}

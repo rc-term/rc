@@ -93,8 +93,6 @@ type VT struct {
 	autowrap    bool
 	bracketed   bool
 	appCursor   bool
-	mouseMode   int
-	cursorVis   bool
 	g0, g1      int
 	g1Active    bool
 	saved       savedCursor
@@ -111,6 +109,7 @@ type VT struct {
 	csiInter    []byte
 	csiPriv     byte // '?', '>', '=', '<' or 0
 	oscEsc      bool
+	strC2       bool // 0xC2 lead seen inside vtStr/vtOSC (UTF-8 C1 ST check)
 	responses   [][]byte
 	// Reusable CSI parse scratch (dispatch is synchronous, so
 	// no retention hazards): avoids per-sequence allocations on
@@ -153,11 +152,15 @@ func NewVT(cols, rows int) *VT {
 	cols, rows = clampSize(cols, rows)
 	v := &VT{
 		cols: cols, rows: rows,
-		autowrap: true, cursorVis: true,
+		autowrap:       true,
 		scrollCapLines: vtDefaultScrollbackLines,
 	}
 	v.screen = newGrid(cols, rows)
 	v.scrollBot = rows - 1
+	// Default saved states are sane full-screen margins so an
+	// unpaired ESC 8 / mode 1049l cannot collapse margins to 0.
+	def := savedCursor{autowrap: true, scrollBot: rows - 1}
+	v.saved, v.savedAlt = def, def
 	return v
 }
 
@@ -204,6 +207,16 @@ func (v *VT) Write(p []byte) {
 		case vtOSC:
 			b := data[0]
 			data = data[1:]
+			if v.strC2 {
+				v.strC2 = false
+				if b == 0x9c { // UTF-8 C1 ST terminates OSC
+					v.state = vtGround
+					continue
+				}
+			} else if b == 0xc2 {
+				v.strC2 = true
+				continue
+			}
 			if v.oscEsc {
 				v.oscEsc = false
 				if b == '\\' {
@@ -225,6 +238,16 @@ func (v *VT) Write(p []byte) {
 		case vtStr:
 			b := data[0]
 			data = data[1:]
+			if v.strC2 {
+				v.strC2 = false
+				if b == 0x9c { // UTF-8 C1 ST terminates the string
+					v.state = vtGround
+					continue
+				}
+			} else if b == 0xc2 {
+				v.strC2 = true
+				continue
+			}
 			if b == 0x1b {
 				v.state = vtStrEsc
 			}
@@ -465,8 +488,38 @@ func isWideRune(r rune) bool {
 		return false
 	case r <= 0x115F, // Hangul Jamo
 		r == 0x231A, r == 0x231B, r == 0x2329, r == 0x232A,
-		r >= 0x23E9 && r <= 0x23EC, r == 0x23F0, r == 0x23F3,
-		r >= 0x2600 && r <= 0x27BF, // Miscellaneous Symbols + Dingbats (emoji presentation)
+		r >= 0x23E9 && r <= 0x23F3, r == 0x23F8, r == 0x23F9, r == 0x23FA,
+		// BMP symbols with Emoji_Presentation=yes only: the broad
+		// 2600-27BF block is mostly text-presentation (width 1 in
+		// xterm/wcwidth), so enumerate the pictographs explicitly.
+		r == 0x203C || r == 0x2049 || r == 0x2122 || r == 0x2139 ||
+			(r >= 0x2194 && r <= 0x2199) || r == 0x21A9 || r == 0x21AA ||
+			r == 0x2328 || r == 0x23CF || r == 0x24C2 ||
+			r == 0x25AA || r == 0x25AB || r == 0x25B6 || r == 0x25C0 ||
+			(r >= 0x25FB && r <= 0x25FE) ||
+			(r >= 0x2600 && r <= 0x2604) || r == 0x260E || r == 0x2611 ||
+			r == 0x2614 || r == 0x2615 || r == 0x2618 || r == 0x261D ||
+			r == 0x2620 || r == 0x2622 || r == 0x2623 || r == 0x2626 ||
+			r == 0x262A || r == 0x262E || r == 0x262F || r == 0x2638 ||
+			r == 0x2639 || r == 0x263A || r == 0x2640 || r == 0x2642 ||
+			(r >= 0x2648 && r <= 0x2653) || r == 0x265F || r == 0x2668 ||
+			r == 0x267B || r == 0x267E || r == 0x267F ||
+			(r >= 0x2692 && r <= 0x2697) || r == 0x26A1 || r == 0x26AA ||
+			r == 0x26AB || r == 0x26B0 || r == 0x26B1 || r == 0x26BD ||
+			r == 0x26BE || r == 0x26C4 || r == 0x26C5 || r == 0x26C8 ||
+			r == 0x26CE || r == 0x26CF || r == 0x26D0 || r == 0x26D1 ||
+			r == 0x26D3 || r == 0x26D4 || r == 0x26E9 || r == 0x26EA ||
+			(r >= 0x26F0 && r <= 0x26F5) || (r >= 0x26F7 && r <= 0x26FA) ||
+			r == 0x26FD || r == 0x2702 || r == 0x2705 || r == 0x2708 ||
+			r == 0x2709 || r == 0x270A || r == 0x270B || r == 0x270C ||
+			r == 0x270D || r == 0x270F || r == 0x2712 || r == 0x2716 ||
+			r == 0x271D || r == 0x2721 || r == 0x2728 || r == 0x2733 ||
+			r == 0x2734 || r == 0x2744 || r == 0x2747 || r == 0x274C ||
+			r == 0x274E || (r >= 0x2753 && r <= 0x2755) || r == 0x2757 ||
+			r == 0x2763 || r == 0x2764 || (r >= 0x2795 && r <= 0x2797) ||
+			r == 0x27A1 || r == 0x27B0 || r == 0x27BF || r == 0x2934 ||
+			r == 0x2935 || (r >= 0x2B05 && r <= 0x2B07) || r == 0x2B1B ||
+			r == 0x2B1C || r == 0x2B50 || r == 0x2B55,
 		r >= 0x2E80 && r <= 0x303E,
 		r >= 0x3040 && r <= 0xA4CF,
 		r >= 0xAC00 && r <= 0xD7A3,
@@ -475,7 +528,18 @@ func isWideRune(r rune) bool {
 		r >= 0xFE30 && r <= 0xFE6F,
 		r >= 0xFF00 && r <= 0xFF60,
 		r >= 0xFFE0 && r <= 0xFFE6,
-		r >= 0x1F000 && r <= 0x1FAFF, // supplementary emoji planes (Mahjong..Symbols Extended-A)
+		// Supplementary pictographs (Emoji_Presentation blocks);
+		// Mahjong/Domino/cards (1F030-1F093) and ornamental
+		// dingbats (1F650-1F67F) are text-width, excluded.
+		r >= 0x1F000 && r <= 0x1F02F, r == 0x1F0CF, r == 0x1F18E,
+		r >= 0x1F191 && r <= 0x1F19A, r == 0x1F201, r == 0x1F202,
+		r == 0x1F21A, r == 0x1F22F, r >= 0x1F232 && r <= 0x1F23A,
+		r == 0x1F250 || r == 0x1F251,
+		r >= 0x1F300 && r <= 0x1F5FF,
+		r >= 0x1F600 && r <= 0x1F64F,
+		r >= 0x1F680 && r <= 0x1F6FF,
+		r >= 0x1F900 && r <= 0x1F9FF,
+		r >= 0x1FA70 && r <= 0x1FAFF,
 		r >= 0x20000 && r <= 0x2FFFD,
 		r >= 0x30000 && r <= 0x3FFFD:
 		return true
@@ -723,7 +787,20 @@ func (v *VT) applySavedCursor(s savedCursor) {
 	v.wrapPending = s.wrapPend
 	v.g1Active = s.charsetG1
 	v.g0, v.g1 = s.g0, s.g1
+	// Saved margins may predate a terminal shrink: clamp them to
+	// the current grid before clampCursor uses them as bounds.
 	v.scrollTop, v.scrollBot = s.scrollTop, s.scrollBot
+	if v.scrollTop < 0 || v.scrollBot >= v.rows || v.scrollTop >= v.scrollBot {
+		if v.scrollTop < 0 {
+			v.scrollTop = 0
+		}
+		if v.scrollBot >= v.rows {
+			v.scrollBot = v.rows - 1
+		}
+		if v.scrollTop >= v.scrollBot {
+			v.scrollTop, v.scrollBot = 0, v.rows-1
+		}
+	}
 	v.clampCursor()
 }
 
@@ -1060,13 +1137,9 @@ func (v *VT) dispatchCSI(final byte) {
 		}
 		normalizeLine(v.screen[v.cy])
 	case 'S':
-		if v.csiPriv == 0 {
-			v.scrollUpRegion(v.scrollTop, v.scrollBot, n1)
-		}
+		v.scrollUpRegion(v.scrollTop, v.scrollBot, n1)
 	case 'T':
-		if v.csiPriv == 0 {
-			v.scrollDownRegion(v.scrollTop, v.scrollBot, n1)
-		}
+		v.scrollDownRegion(v.scrollTop, v.scrollBot, n1)
 	case 'b':
 		if v.lastChar != "" {
 			// Bounded repeat work per sequence and per Write
@@ -1172,7 +1245,7 @@ func (v *VT) setModes(params []int, on bool) {
 			case 12:
 				// cursor blinking: tracked nowhere (rendering only)
 			case 25:
-				v.cursorVis = on
+				// cursor visibility: rendering-only, untracked
 			case 47, 1047:
 				if on {
 					v.enterAlt(false)
@@ -1194,11 +1267,7 @@ func (v *VT) setModes(params []int, on bool) {
 			case 2004:
 				v.bracketed = on
 			case 1000, 1002, 1003, 1006, 1004, 1005, 1015, 1016:
-				if on {
-					v.mouseMode = m
-				} else if v.mouseMode == m {
-					v.mouseMode = 0
-				}
+				// mouse reporting: passthrough only, untracked
 			}
 		}
 		return
@@ -1540,6 +1609,26 @@ func (v *VT) Snapshot(maxLines, maxBytes int) (string, bool) {
 		text = text[:maxBytes]
 		for len(text) > 0 && !utf8.ValidString(text) {
 			text = text[:len(text)-1]
+		}
+		// Drop a trailing incomplete escape (e.g. cut SGR reset):
+		// find the last ESC; if no CSI-final byte / BEL follows it
+		// within the truncated text, cut from the ESC.
+		if i := strings.LastIndexByte(text, 0x1b); i >= 0 {
+			rest := text[i+1:]
+			complete := false
+			for j := 0; j < len(rest); j++ {
+				c := rest[j]
+				if c == '[' || c == ']' || (c >= 0x20 && c <= 0x3f) {
+					continue // introducer, param/intermediate bytes
+				}
+				if (c >= 0x40 && c <= 0x7e) || c == 0x07 {
+					complete = true
+				}
+				break
+			}
+			if !complete {
+				text = text[:i]
+			}
 		}
 		truncated = true
 	}

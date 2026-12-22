@@ -30,8 +30,11 @@ const detachModeReset = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?
 // Input pipeline bounds. The keeper acknowledges every Input frame;
 // the client keeps at most inputAckWindow frames unacknowledged and
 // retries a RefusedFull chunk instead of ever dropping keystrokes.
+// The window is 1: with more than one frame in flight, a RefusedFull
+// on the oldest while a newer chunk is Accepted would reorder
+// keystrokes — strict FIFO requires stop-and-wait.
 const (
-	inputAckWindow    = 16
+	inputAckWindow    = 1
 	inputSendQueueCap = 64
 	inputAckQueueCap  = 256
 	inputRetryBackoff = 20 * time.Millisecond
@@ -74,6 +77,10 @@ func shortSID(sid string) string {
 // non-nil, is put into raw mode and restored on every return path
 // (SIGKILL excepted — nothing can run then).
 func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeFile *os.File, stdout io.Writer, stderr io.Writer) int {
+	// Writes to a closed stdout pipe must return EPIPE (clean
+	// local detach) instead of killing this process via SIGPIPE
+	// before terminal restoration can run.
+	signal.Ignore(syscall.SIGPIPE)
 	cols, rows := 80, 24
 	if c, r, ok := winsizeOfFile(winsizeFile); ok {
 		cols, rows = c, r
@@ -181,7 +188,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				return
 			}
 			var queueC chan []byte
-			if inputOpen {
+			if inputOpen && len(pending) < inputSendQueueCap {
 				queueC = sendQueue
 			}
 			select {
@@ -270,6 +277,10 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		}()
 		armFlush := func() {
 			if scanner.inPaste || len(scanner.pending) == 0 {
+				if flushTimer != nil {
+					flushTimer.Stop()
+					flushC = nil
+				}
 				return
 			}
 			if flushTimer == nil {
@@ -360,7 +371,12 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	// stdin Read still blocked there is that goroutine's own lifetime
 	// (process exit reaps it). Restore terminal before reporting.
 	restore()
-	if termFile != nil {
+	stdoutTTY := false
+	if f, ok := stdout.(*os.File); ok {
+		_, terr := termGet(f)
+		stdoutTTY = terr == nil
+	}
+	if termFile != nil && stdoutTTY {
 		// Unwind TUI modes the child may have left enabled in
 		// the outer terminal (the app is still running and will
 		// not emit its exit sequences for this terminal).

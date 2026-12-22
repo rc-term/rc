@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -338,9 +339,30 @@ func TestLocalClientStdoutBrokenDetaches(t *testing.T) {
 	}
 	defer stdinR.Close()
 	defer stdinW.Close()
+	// Real pipe as stdout (not an erroring fake writer): after
+	// the reader consumes the first echo and closes, writes hit
+	// EPIPE. Go would normally kill the process with SIGPIPE on
+	// fd 1/2 writes; runLocalClient ignores SIGPIPE so the error
+	// path runs instead.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outR.Close()
+	var stderrBuf bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- runLocalClient(sess.SocketPath, "brokenout", stdinR, nil, nil, &failingWriter{}, io.Discard)
+		done <- runLocalClient(sess.SocketPath, "brokenout", stdinR, nil, nil, outW, &stderrBuf)
+	}()
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, rerr := outR.Read(buf)
+			if rerr != nil || strings.Contains(string(buf[:n]), "one") {
+				outR.Close()
+				return
+			}
+		}
 	}()
 	waitFor(t, 3*time.Second, func() bool {
 		m, err := b.Meta(ctx, sess.Meta.SID)
@@ -362,6 +384,9 @@ func TestLocalClientStdoutBrokenDetaches(t *testing.T) {
 	case code := <-done:
 		if code != 0 {
 			t.Fatalf("broken-stdout detach code=%d, want 0", code)
+		}
+		if !strings.Contains(stderrBuf.String(), "output closed") {
+			t.Fatalf("expected clean detach message, got stderr %q", stderrBuf.String())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("local client did not detach on broken stdout")
@@ -390,5 +415,44 @@ func TestSendInputFrameUncertainDelivery(t *testing.T) {
 	status, msg := (&WebServer{}).sessionErrorStatus(err)
 	if status != 409 || !strings.Contains(msg, "uncertain") {
 		t.Fatalf("status mapping = %d %q, want 409 uncertain", status, msg)
+	}
+}
+
+// Regression (delta D-M5): the detach mode-reset footer must never
+// be written to redirected (non-TTY) stdout, even when stdin is a
+// terminal. Here termFile is non-nil but stdout is a buffer: the
+// footer must not appear in it.
+func TestLocalClientDetachFooterNotInRedirectedStdout(t *testing.T) {
+	paths := testDaemonPaths(t)
+	_, sess := keeperBackendForTest(t, paths, "footercheck", "/bin/cat")
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+	// Non-nil termFile (a regular file stands in for the TTY so
+	// makeRawTerminal no-ops) with redirected stdout.
+	termTmp, err := os.CreateTemp(t.TempDir(), "termfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer termTmp.Close()
+	var stdoutBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runLocalClient(sess.SocketPath, "footercheck", stdinR, termTmp, nil, &stdoutBuf, io.Discard)
+	}()
+	// Close stdin: input EOF ends the attach cleanly.
+	_ = stdinW.Close()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("detach code=%d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("local client did not detach on stdin EOF")
+	}
+	if strings.Contains(stdoutBuf.String(), "\x1b[?1049l") || strings.Contains(stdoutBuf.String(), "\x1b[<u") {
+		t.Fatalf("detach footer leaked into redirected stdout: %q", stdoutBuf.String())
 	}
 }

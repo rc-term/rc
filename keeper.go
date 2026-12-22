@@ -552,8 +552,11 @@ func (k *keeper) drainLoop() {
 				// input: a child flooding terminal queries must
 				// not starve remote Ctrl-C/keystrokes. Excess
 				// responses are dropped (queries are advisory).
-				if !hasController && len(k.inputQueue) < cap(k.inputQueue)/2 {
+				if !hasController {
 					for _, r := range responses {
+						if len(k.inputQueue) >= cap(k.inputQueue)/2 {
+							break
+						}
 						k.enqueueInputLocked(r)
 					}
 				}
@@ -573,12 +576,18 @@ const keeperRingCap = 256 << 10
 // ringAppendLocked appends data to the circular replay ring,
 // evicting the oldest bytes. ringMu must be held.
 func (k *keeper) ringAppendLocked(data []byte) {
+	if len(data) == 0 {
+		return
+	}
 	if k.ring == nil {
 		k.ring = make([]byte, keeperRingCap)
 	}
+	if len(data) > keeperRingCap {
+		// Oversized append evicts everything before it.
+		k.ringWrapped = true
+	}
 	if len(data) >= keeperRingCap {
 		data = data[len(data)-keeperRingCap:]
-		k.ringWrapped = true
 	}
 	if evict := len(data) - (keeperRingCap - k.ringLen); evict > 0 {
 		k.ringHead = (k.ringHead + evict) % keeperRingCap
@@ -616,17 +625,72 @@ func (k *keeper) ringSnapshotLocked() []byte {
 // Live fanout is NOT stripped. Incomplete sequences at chunk
 // boundaries pass through unchanged (documented residual).
 func stripTerminalQueries(data []byte) []byte {
-	if !bytes.ContainsRune(data, 0x1b) {
+	// IndexByte (not ContainsRune): 0xc2 is a raw lead byte here,
+	// not the rune U+00C2.
+	if bytes.IndexByte(data, 0x1b) < 0 && bytes.IndexByte(data, 0xc2) < 0 {
 		return data
 	}
 	out := make([]byte, 0, len(data))
+	// oscIsQuery reports whether an OSC payload (without the
+	// introducer/terminator) is a terminal query: only the
+	// query-capable commands, with a literal "?" field. Titles
+	// (OSC 0/1/2), hyperlinks (OSC 8) and URLs containing '?'
+	// are never stripped.
+	oscIsQuery := func(p []byte) bool {
+		cmd := 0
+		i := 0
+		for i < len(p) && p[i] >= '0' && p[i] <= '9' {
+			cmd = cmd*10 + int(p[i]-'0')
+			i++
+		}
+		switch cmd {
+		case 4, 10, 11, 12, 17, 19, 52, 104, 110, 111, 112, 116, 117:
+		default:
+			return false
+		}
+		for ; i < len(p); i++ {
+			if p[i] == ';' && i+1 < len(p) && p[i+1] == '?' &&
+				(i+2 >= len(p) || p[i+2] == ';') {
+				return true
+			}
+		}
+		return false
+	}
+	csiQuery := func(priv byte, final byte) bool {
+		return final == 'n' || final == 'c' || final == 't' ||
+			final == 'x' || (priv == '?' && final == 'u') ||
+			(priv == '>' && final == 'q')
+	}
 	for i := 0; i < len(data); {
-		if data[i] != 0x1b || i+1 >= len(data) {
+		// UTF-8 C1 introducers: CSI 9B, OSC 9D, DCS 90.
+		if data[i] == 0xc2 && i+1 < len(data) {
+			switch data[i+1] {
+			case 0x9b, 0x9d, 0x90:
+				// handled below with a 2-byte introducer
+			default:
+				out = append(out, data[i])
+				i++
+				continue
+			}
+		} else if data[i] != 0x1b || i+1 >= len(data) {
 			out = append(out, data[i])
 			i++
 			continue
 		}
-		switch data[i+1] {
+		kind := byte(0)
+		if data[i] == 0xc2 {
+			switch data[i+1] {
+			case 0x9b:
+				kind = '['
+			case 0x9d:
+				kind = ']'
+			case 0x90:
+				kind = 'P'
+			}
+		} else {
+			kind = data[i+1]
+		}
+		switch kind {
 		case '[': // CSI: params/intermediates until final 0x40-0x7e
 			j := i + 2
 			priv := byte(0)
@@ -637,44 +701,104 @@ func stripTerminalQueries(data []byte) []byte {
 			for j < len(data) && data[j] >= 0x20 && data[j] <= 0x3f {
 				j++
 			}
-			if j >= len(data) || data[j] < 0x40 || data[j] > 0x7e {
+			if j >= len(data) {
 				out = append(out, data[i:]...)
 				return out
 			}
-			final := data[j]
-			drop := final == 'n' || final == 'c' || final == 't' ||
-				(priv == '?' && final == 'u') ||
-				(priv == '>' && final == 'q')
-			if !drop {
+			if data[j] < 0x40 || data[j] > 0x7e {
+				// Aborted sequence: keep the partial bytes and
+				// resume scanning at the abort point.
+				out = append(out, data[i:j]...)
+				i = j
+				continue
+			}
+			if !csiQuery(priv, data[j]) {
 				out = append(out, data[i:j+1]...)
 			}
 			i = j + 1
 		case ']': // OSC until BEL or ESC backslash
 			j := i + 2
 			payloadStart := j
-			for j < len(data) && data[j] != 0x07 && !(data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\') {
+			aborted := false
+			for j < len(data) {
+				if data[j] == 0x07 {
+					break
+				}
+				if data[j] == 0x1b {
+					if j+1 < len(data) && data[j+1] == '\\' {
+						break
+					}
+					if j+1 >= len(data) {
+						break
+					}
+					aborted = true
+					break
+				}
+				if data[j] == 0xc2 && j+1 < len(data) && data[j+1] == 0x9c {
+					break
+				}
 				j++
 			}
 			if j >= len(data) {
 				out = append(out, data[i:]...)
 				return out
 			}
+			if aborted {
+				out = append(out, data[i:j]...)
+				i = j
+				continue
+			}
 			end := j + 1
 			if data[j] == 0x1b {
 				end = j + 2
+			} else if data[j] == 0xc2 {
+				end = j + 2
 			}
-			if !bytes.ContainsRune(data[payloadStart:j], '?') {
+			if !oscIsQuery(data[payloadStart:j]) {
 				out = append(out, data[i:end]...)
 			}
 			i = end
-		default:
-			out = append(out, data[i], data[i+1])
+		case 'P': // DCS string until ST; XTGETTCAP (+q) / DECRQSS ($q) are queries
+			j := i + 2
+			payloadStart := j
+			for j < len(data) {
+				if data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\' {
+					break
+				}
+				if data[j] == 0xc2 && j+1 < len(data) && data[j+1] == 0x9c {
+					break
+				}
+				j++
+			}
+			if j >= len(data) {
+				out = append(out, data[i:]...)
+				return out
+			}
+			end := j + 2
+			payload := data[payloadStart:j]
+			isQuery := len(payload) >= 2 &&
+				((payload[0] == '+' && payload[1] == 'q') ||
+					(payload[0] == '$' && payload[1] == 'q'))
+			if !isQuery {
+				out = append(out, data[i:end]...)
+			}
+			i = end
+		case 'Z': // DECID query
 			i += 2
+		case 0x1b: // ESC ESC: drop the first ESC, rescan from the second
+			i++
+		default:
+			if data[i] == 0xc2 {
+				out = append(out, data[i])
+				i++
+			} else {
+				out = append(out, data[i], data[i+1])
+				i += 2
+			}
 		}
 	}
 	return out
 }
-
 func (k *keeper) fanoutOutput(chunk []byte) {
 	k.ringMu.Lock()
 	k.ringAppendLocked(stripTerminalQueries(chunk))
@@ -912,7 +1036,7 @@ func (k *keeper) handleConn(conn net.Conn) {
 			// Replay began mid-stream (history evicted):
 			// nudge the child to redraw at current size.
 			k.mu.Lock()
-			verified := k.meta.ChildStarted != 0 && pidStartToken(k.meta.ChildPID) == k.meta.ChildStarted && !k.childExited
+			verified := k.meta.ChildPID > 1 && k.meta.ChildStarted != 0 && pidStartToken(k.meta.ChildPID) == k.meta.ChildStarted && !k.childExited
 			childPID := k.meta.ChildPID
 			k.mu.Unlock()
 			if verified {

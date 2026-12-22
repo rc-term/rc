@@ -69,6 +69,19 @@
       req.onerror = function () { reject(req.error); };
     });
   }
+  // pinPutAll writes every entry in ONE readwrite transaction so a
+  // torn (bundleVersion, bundleSha) pair can never be persisted:
+  // an abort rolls back all keys together.
+  function pinPutAll(db, entries) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction('kv', 'readwrite');
+      var store = tx.objectStore('kv');
+      for (var k of Object.keys(entries)) { store.put(entries[k], k); }
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error); };
+      tx.onabort = function () { reject(tx.error); };
+    });
+  }
   function parseFragment() {
     var frag = location.hash && location.hash[0] === '#'
       ? new URLSearchParams(location.hash.slice(1)) : null;
@@ -106,7 +119,9 @@
     // at a different relay (the relay URL is only authenticated
     // indirectly — see SECURITY.md trust assumptions). Relay changes
     // arrive via fresh QR enrollment links.
-    if (storedMac && storedRelay && fragRelay && fragRelay !== storedRelay && !enroll) {
+    var storedRelayNorm = storedRelay ? storedRelay.replace(/\/+$/, '') : null;
+    var fragRelayNorm = fragRelay ? fragRelay.replace(/\/+$/, '') : null;
+    if (storedMac && storedRelay && fragRelay && fragRelayNorm !== storedRelayNorm && !enroll) {
       fail('This link points at a different relay than the one pinned on this device. If your tunnel address changed, re-pair from your Mac (rc pair --qr) and scan the new code.');
       return;
     }
@@ -115,7 +130,14 @@
       return;
     }
     var macPubB64u = fragMac || storedMac;
-    var relay = fragRelay || storedRelay;
+    // A URL fragment is unauthenticated input: once a relay is
+    // pinned, a differing fragment relay is ignored entirely
+    // (even on enroll links, where role/cap/secret are equally
+    // unverified until the Mac answers Flight 3) and the pin is
+    // never overwritten from boot.js. Changing relay requires
+    // clearing site data and re-pairing, like replacing the Mac.
+    var relay = (storedRelay && fragRelay && fragRelayNorm !== storedRelayNorm)
+      ? storedRelay : (fragRelay || storedRelay);
     if (!macPubB64u || !relay) {
       fail(enroll
         ? 'Enrollment link is incomplete. Scan the QR code shown by rc pair on your Mac.'
@@ -220,11 +242,13 @@
     // Verification passed: persist pin + floor before importing, so a
     // later rollback or identity swap is rejected on the next load.
     try {
-      await pinPut(db, 'macPub', macPubB64u);
-      await pinPut(db, 'relay', relay);
-      await pinPut(db, 'minVersion', Math.max(floor, fragMin));
-      await pinPut(db, 'bundleVersion', man.version);
-      await pinPut(db, 'bundleSha', man.sha256);
+      await pinPutAll(db, {
+        macPub: macPubB64u,
+        relay: relay,
+        minVersion: Math.max(floor, fragMin),
+        bundleVersion: man.version,
+        bundleSha: man.sha256,
+      });
     } catch (_) { /* storage unavailable: still load this once, unpinned */ }
     window.__RC_CONFIG__ = {
       relay: relay,

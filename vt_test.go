@@ -384,6 +384,16 @@ func TestVTAltSaveMarginsAndC1(t *testing.T) {
 	if strings.Contains(got2, "secret") {
 		t.Fatalf("C1 APC body leaked onto grid: %q", got2)
 	}
+	if !strings.HasPrefix(got2, "abc\u0410d") {
+		t.Fatalf("output after UTF-8 C1 ST did not render (parser wedged?): %q", got2)
+	}
+	// C1 ST split across Write calls (lead byte in one chunk).
+	v2b := NewVT(20, 4)
+	v2b.Write([]byte("x\xc2\x9d2;title\xc2"))
+	v2b.Write([]byte("\x9cy"))
+	if got := vtSnap(t, v2b); !strings.HasPrefix(got, "xy") {
+		t.Fatalf("split UTF-8 C1 ST did not terminate OSC: %q", got)
+	}
 	// ESC % G swallowed (reset sequence).
 	v3 := NewVT(20, 4)
 	v3.Write([]byte("x\x1b%Gy"))
@@ -402,5 +412,56 @@ func TestVTAltSaveMarginsAndC1(t *testing.T) {
 	// 'a'(1) + ✅(2) + 'b'(1) => cursor at col 5 (1-based report 1;5).
 	if len(resp) != 1 || string(resp[0]) != "\x1b[1;5R" {
 		t.Fatalf("cursor after wide emoji = %q, want CPR 1;5", resp)
+	}
+}
+
+// Regression (delta D-H1): restoring saved margins after a shrink
+// must clamp to the grid instead of panicking the keeper, and an
+// unpaired alt-screen exit must keep sane defaults.
+func TestVTRestoreMarginsAfterResizeAndUnpairedExit(t *testing.T) {
+	sane := func(v *VT) {
+		if v.cy < 0 || v.cy >= v.rows || v.scrollTop < 0 ||
+			v.scrollBot >= v.rows || v.scrollTop >= v.scrollBot {
+			t.Fatalf("insane state cy=%d rows=%d scrollTop=%d scrollBot=%d",
+				v.cy, v.rows, v.scrollTop, v.scrollBot)
+		}
+	}
+	v := NewVT(80, 24)
+	v.Write([]byte("\x1b[15;20r\x1b[?6h\x1b[?1049h"))
+	v.Resize(80, 10)
+	v.Write([]byte("\x1b[?1049l\x1b[K"))
+	sane(v)
+
+	v2 := NewVT(80, 24)
+	v2.Write([]byte("\x1b[15;20r\x1b[?6h\x1b7"))
+	v2.Resize(80, 10)
+	v2.Write([]byte("\x1b8\x1b[K"))
+	sane(v2)
+
+	v3 := NewVT(80, 24)
+	v3.Write([]byte("\x1b[?47h\x1b[?1049l"))
+	sane(v3)
+	if !v3.autowrap {
+		t.Fatal("unpaired 1049l disabled autowrap (zero savedAlt)")
+	}
+	if v3.scrollBot != v3.rows-1 {
+		t.Fatalf("unpaired 1049l collapsed scrollBot=%d", v3.scrollBot)
+	}
+}
+
+// Regression (delta D-L2): text-presentation symbols are width 1;
+// only Emoji_Presentation pictographs are width 2.
+func TestRuneWidthPresentation(t *testing.T) {
+	cases := []struct {
+		r    rune
+		want int
+	}{
+		{'✓', 1}, {'✔', 1}, {'★', 1}, {'⚠', 1}, {'⚙', 1}, {'♠', 1},
+		{'✅', 2}, {'✈', 2}, {'⚡', 2}, {'中', 2}, {'a', 1},
+	}
+	for _, c := range cases {
+		if got := runeWidth(c.r); got != c.want {
+			t.Errorf("runeWidth(%q U+%04X)=%d want %d", c.r, c.r, got, c.want)
+		}
 	}
 }

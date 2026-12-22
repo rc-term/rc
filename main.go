@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -1251,7 +1252,14 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 	// runs in the background so a fast-exiting command is already
 	// being interacted with; in --detach mode it completes before
 	// this process exits.
+	// The background share writes diagnostics to stderr while the
+	// local client also writes there (raw mode): serialize both
+	// through one mutex so lines never interleave byte-wise.
+	var stderrMu sync.Mutex
+	syncStderr := &syncWriter{w: stderr, mu: &stderrMu}
+	shareDone := make(chan struct{})
 	shareWithDaemon := func() {
+		defer close(shareDone)
 		client, cerr := newAdminClient(paths)
 		if cerr != nil {
 			return
@@ -1260,7 +1268,7 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		if serr := client.do(http.MethodPost, "/admin/share", struct {
 			Session string `json:"session"`
 		}{Session: sess.Meta.SID}, &resp); serr != nil && os.Getenv("RC_DEBUG") == "1" {
-			fmt.Fprintf(stderr, "rc: note: session not shared with daemon: %v\n", serr)
+			fmt.Fprintf(syncStderr, "rc: note: session not shared with daemon: %v\n", serr)
 		}
 	}
 	if detach {
@@ -1272,29 +1280,100 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s (%s)\n", sess.Meta.Name, sess.Meta.SID)
 		return 0
 	}
-	return runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, stderr)
+	code := runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, syncStderr)
+	// Give an in-flight background share a bounded chance to land
+	// before exiting (fast exit / immediate detach).
+	select {
+	case <-shareDone:
+	case <-time.After(2 * time.Second):
+	}
+	return code
 }
 
-// claimSessionName atomically reserves name for a starting keeper
-// via an O_EXCL claim file holding claimant pid + start token.
-// claimed=false means the file already existed (inspect with
-// nameClaimAlive; clearStaleNameClaim removes dead claims).
+// claimSessionName atomically reserves name for a starting keeper.
+// The claim content (claimant pid + start token) is written to a
+// temp file first and published with os.Link, so the claim file
+// never exists in an empty/partial state and EEXIST is the single
+// contention signal. claimed=false means another claim exists
+// (inspect with nameClaimAlive; clearStaleNameClaim reclaims dead
+// claims under a lock, re-verifying liveness first).
 func claimSessionName(runDir, name string) (release func(), claimed bool, err error) {
 	dir := filepath.Join(runDir, ".names")
 	if err := ensurePrivateDir(dir); err != nil {
 		return nil, false, err
 	}
-	p := filepath.Join(dir, name+".claim")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	tok := pidStartTokenRetry(os.Getpid())
+	if tok == 0 {
+		return nil, false, fmt.Errorf("cannot determine own process start token")
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		if os.IsExist(err) {
-			return nil, false, nil
-		}
 		return nil, false, err
 	}
-	_, _ = fmt.Fprintf(f, "%d %d", os.Getpid(), pidStartTokenRetry(os.Getpid()))
-	f.Close()
-	return func() { _ = os.Remove(p) }, true, nil
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := fmt.Fprintf(tmp, "%d %d", os.Getpid(), tok); err != nil {
+		tmp.Close()
+		return nil, false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, false, err
+	}
+	p := filepath.Join(dir, name+".claim")
+	// Publish under the .names lock: stale-reclaim holds the same
+	// lock across its liveness check + unlink, so a fresh claim
+	// can never land (and be deleted) inside that window.
+	lock, err := nameClaimLock(runDir)
+	if err != nil {
+		return nil, false, err
+	}
+	linkErr := os.Link(tmpName, p)
+	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	lock.Close()
+	if linkErr != nil {
+		if os.IsExist(linkErr) {
+			return nil, false, nil
+		}
+		return nil, false, linkErr
+	}
+	myTok := tok
+	return func() {
+		// Remove only our own claim, serialized with reclaimers.
+		f, lerr := nameClaimLock(runDir)
+		if lerr != nil {
+			return
+		}
+		defer f.Close()
+		defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return
+		}
+		var pid int
+		var tok int64
+		if _, serr := fmt.Sscanf(string(data), "%d %d", &pid, &tok); serr == nil &&
+			pid == os.Getpid() && tok == myTok {
+			_ = os.Remove(p)
+		}
+	}, true, nil
+}
+
+// nameClaimLock acquires the .names directory lock serializing
+// stale-claim reclamation across concurrent rc run processes.
+func nameClaimLock(runDir string) (*os.File, error) {
+	dir := filepath.Join(runDir, ".names")
+	if err := ensurePrivateDir(dir); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // nameClaimAlive reports whether a live rc process holds the claim
@@ -1316,8 +1395,33 @@ func nameClaimAlive(runDir, name string) bool {
 	return pidStartToken(pid) == tok
 }
 
+// clearStaleNameClaim removes the claim for name only if it is
+// still dead when re-verified under the .names lock, so a racing
+// reclaim can never delete a live peer's fresh claim.
 func clearStaleNameClaim(runDir, name string) {
+	f, err := nameClaimLock(runDir)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	if nameClaimAlive(runDir, name) {
+		return
+	}
 	_ = os.Remove(filepath.Join(runDir, ".names", name+".claim"))
+}
+
+// syncWriter serializes writes from concurrent goroutines sharing
+// one stderr sink.
+type syncWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 // deriveSessionName picks a free session name from the cwd basename

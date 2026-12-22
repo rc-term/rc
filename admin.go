@@ -343,11 +343,9 @@ func (d *Daemon) adminHandler() http.Handler {
 			// exposure gate (live direct connections and PCP
 			// mappings included) needs no disk write, so do it
 			// first and unconditionally, then report any
-			// persistence error.
-			if d.exposeGate != nil {
-				_ = d.setExposure(false, 0, false)
-			}
-			devices, shares, err := d.web.Off()
+			// persistence error. emergencyOff holds d.mu across
+			// both steps so a concurrent expose cannot slip in.
+			devices, shares, err := d.emergencyOff()
 			if err != nil {
 				writeAdminError(w, err)
 				return

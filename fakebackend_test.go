@@ -8,6 +8,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -26,6 +27,13 @@ type FakeBackend struct {
 	// Failure injection (nil = healthy).
 	ListErr     error
 	SnapshotErr error
+
+	// Paste blocking hook (delta D-N4 test): when PasteEntered is
+	// set, the first PasteText call signals entry and blocks until
+	// PasteRelease is closed.
+	PasteEntered chan struct{}
+	PasteRelease chan struct{}
+	pasteCalls   atomic.Int64
 }
 
 type fakeSession struct {
@@ -260,6 +268,13 @@ func (f *FakeBackend) Snapshot(ctx context.Context, id string, maxLines, maxByte
 }
 
 func (f *FakeBackend) PasteText(ctx context.Context, id, text string) error {
+	if f.PasteEntered != nil && f.pasteCalls.Add(1) == 1 {
+		select {
+		case f.PasteEntered <- struct{}{}:
+		default:
+		}
+		<-f.PasteRelease
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s, ok := f.sessions[id]

@@ -240,6 +240,9 @@ func (b *KeeperBackend) call(ctx context.Context, sess discoveredSession, reqTyp
 }
 
 func (b *KeeperBackend) callOn(ctx context.Context, c *keeperCachedConn, reqTyp byte, payload []byte, wantTyp byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -335,6 +338,9 @@ func (b *KeeperBackend) PasteText(ctx context.Context, id, text string) error {
 // InputAck. Outcomes are exact: accepted, refused-owned, refused-
 // role, session-gone, or transport failure (conn dropped).
 func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSession, typ byte, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c, err := b.cachedConn(sess)
 	if err != nil {
 		return err
@@ -394,8 +400,10 @@ func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSessi
 			}
 			return errors.New(em.Msg)
 		default:
+			// The frame was already written; an unexpected reply
+			// means delivery is indeterminate, not unavailable.
 			b.dropConn(c)
-			return errBackendUnavailable
+			return errDeliveryUncertain
 		}
 	}
 }

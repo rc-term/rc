@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -634,5 +635,62 @@ func TestSessionNameClaim(t *testing.T) {
 	clearStaleNameClaim(runDir, "stale")
 	if _, claimed4, err := claimSessionName(runDir, "stale"); err != nil || !claimed4 {
 		t.Fatalf("claim after stale clear = %v/%v", claimed4, err)
+	}
+}
+
+// Regression (delta D-M6): concurrent claimants racing to reclaim
+// a stale claim must never hold the name simultaneously, and a
+// live claim must survive other processes' stale-reclaim attempts.
+func TestSessionNameClaimConcurrentReclaim(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.Chmod(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(runDir, ".names")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "race.claim"), []byte("2147483647 424242"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var holders atomic.Int64
+	var maxHolders atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				clearStaleNameClaim(runDir, "race")
+				release, claimed, err := claimSessionName(runDir, "race")
+				if err != nil || !claimed {
+					continue
+				}
+				n := holders.Add(1)
+				for {
+					m := maxHolders.Load()
+					if n <= m || maxHolders.CompareAndSwap(m, n) {
+						break
+					}
+				}
+				time.Sleep(time.Millisecond)
+				holders.Add(-1)
+				release()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := maxHolders.Load(); got != 1 {
+		t.Fatalf("max simultaneous claim holders = %d, want 1", got)
+	}
+	// A live claim must not be cleared by the stale path.
+	release, claimed, err := claimSessionName(runDir, "race")
+	if err != nil || !claimed {
+		t.Fatalf("final claim = %v/%v", claimed, err)
+	}
+	defer release()
+	clearStaleNameClaim(runDir, "race")
+	if _, claimed2, _ := claimSessionName(runDir, "race"); claimed2 {
+		t.Fatal("live claim was cleared by stale-reclaim path")
 	}
 }

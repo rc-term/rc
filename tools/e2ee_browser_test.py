@@ -548,6 +548,25 @@ def main():
                            " return el && el.textContent.includes('fixture'); })()", 25)
         check("e2e2ee: pinned relay reload works after hijack attempt", bool(got))
 
+        # Enroll-link relay hijack (delta D-N2): an unverified
+        # role=enroll fragment must not repoint a pinned device at
+        # an attacker relay. Boot must ignore the fragment relay,
+        # load from the pinned relay, and leave the pin unchanged.
+        enroll_hijack_url = verifier_url + "/#v=2&role=enroll&cap=fake&secret=fake&relay=https%3A%2F%2Fevil.example%3A8443"
+        ws.call("Page.navigate", {"url": "about:blank"})
+        ws.call("Page.navigate", {"url": enroll_hijack_url})
+        got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
+                           " return el && el.textContent.includes('fixture'); })()", 25)
+        check("e2e2ee: enroll-link relay hijack does not repoint pinned device", bool(got))
+        pin = ws.evaluate(
+            "new Promise((res, rej) => { const r = indexedDB.open('rc-verifier', 1);"
+            " r.onsuccess = () => { const g = r.result.transaction('kv')"
+            ".objectStore('kv').get('relay');"
+            " g.onsuccess = () => res(g.result || '');"
+            " g.onerror = () => rej(g.error); }; r.onerror = () => rej(r.error); })")
+        check("e2e2ee: relay pin unchanged after enroll hijack attempt",
+              bool(pin) and "evil.example" not in str(pin), str(pin))
+
         # Revocation mid-session must cut access and clear the UI.
         dev_id = ws.evaluate(
             "new Promise((res, rej) => { const r = indexedDB.open('rc-device-key', 1);"

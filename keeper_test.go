@@ -601,13 +601,51 @@ func TestStripTerminalQueries(t *testing.T) {
 	if got := string(stripTerminalQueries(partial)); got != "x\x1b[6" {
 		t.Fatalf("partial mangled: %q", got)
 	}
+	// Legitimate OSC content containing '?' must survive: only
+	// query-capable commands with a literal "?" field strip.
+	keep := []struct{ in, want string }{
+		{"a\x1b]8;;https://example.com/search?q=1\x1b\\link\x1b]8;;\x1b\\b",
+			"a\x1b]8;;https://example.com/search?q=1\x1b\\link\x1b]8;;\x1b\\b"},
+		{"a\x1b]2;Ready?\ab", "a\x1b]2;Ready?\ab"},
+		{"a\x1b]0;Title?\ab", "a\x1b]0;Title?\ab"},
+	}
+	for _, c := range keep {
+		if got := string(stripTerminalQueries([]byte(c.in))); got != c.want {
+			t.Fatalf("strip corrupted legitimate OSC: got %q want %q", got, c.want)
+		}
+	}
+	// Query forms that must strip: OSC 52 '?' field, DCS XTGETTCAP
+	// (+q) and DECRQSS ($q), DECID (ESC Z), ESC ESC CSI, C1 CSI/OSC,
+	// and a query following an aborted CSI.
+	drop := []struct{ in, want string }{
+		{"a\x1b]52;pc;?\ab", "ab"},
+		{"a\x1b]11;?\x07b", "ab"},
+		{"a\x1bP+q544e\x1b\\b", "ab"},
+		{"a\x1bP$qm\x1b\\b", "ab"},
+		{"a\x1bP1$r\"x\x1b\\b", "a\x1bP1$r\"x\x1b\\b"}, // DCS response passes
+		{"a\x1bZb", "ab"},
+		{"a\x1b\x1b[6nb", "ab"},
+		{"a\xc2\x9b6nb", "ab"},
+		{"a\xc2\x9d11;?\x07b", "ab"},
+		{"a\xc2\x90+q544e\xc2\x9cb", "ab"},
+		{"a\x1b[6\x1b[6nb", "a\x1b[6b"},
+	}
+	for _, c := range drop {
+		if got := string(stripTerminalQueries([]byte(c.in))); got != c.want {
+			t.Fatalf("strip query form: got %q want %q (in %q)", got, c.want, c.in)
+		}
+	}
 }
 
 // Regression: snapshot frames always fit the IPC payload limit even
 // for escape-dense content whose JSON encoding inflates raw bytes.
 func TestKeeperSnapshotFrameFitsLimit(t *testing.T) {
 	k := &keeper{vt: NewVT(200, 50)}
-	k.vt.Write([]byte(strings.Repeat("<&>\x1b[31m", 20000)))
+	// Newline-separated '<' characters: each survives to the
+	// snapshot text and JSON-expands 6x (\u003c), exercising the
+	// shrink loop for real. (Repeated SGR collapses to one
+	// sequence per line and never overflows.)
+	k.vt.Write([]byte(strings.Repeat("<\r\n", 30000)))
 	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
 	payload, _ := marshalFrame(snapshotReqMsg{MaxLines: 2000, MaxBytes: 256 << 10})
 	k.handleSnapshotReq(c, payload)
@@ -622,6 +660,9 @@ func TestKeeperSnapshotFrameFitsLimit(t *testing.T) {
 		var sm snapshotMsg
 		if err := json.Unmarshal(f.payload, &sm); err != nil {
 			t.Fatalf("snapshot payload not decodable: %v", err)
+		}
+		if !sm.Truncated {
+			t.Fatal("expected the shrink loop to truncate overflow content")
 		}
 	default:
 		t.Fatal("no snapshot frame enqueued")

@@ -13,7 +13,6 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -29,6 +28,7 @@ const (
 	e2eeMaxAuthedConns   = 16
 	e2eeOpQueueCap       = 32
 	e2eeReadIdleTimeout  = 30 * time.Second
+	e2eePingTimeout      = 10 * time.Second
 	e2eeMaxSubsPerConn   = 16
 	e2eeMaxOpJSON        = 256 << 10
 )
@@ -41,6 +41,16 @@ type E2EEServer struct {
 	publicHost     string
 	pending        chan struct{}
 	authed         chan struct{}
+	// readIdleDur overrides the keepalive ping interval when >0
+	// (tests); zero uses e2eeReadIdleTimeout.
+	readIdleDur time.Duration
+}
+
+func (e *E2EEServer) readIdleTimeout() time.Duration {
+	if e.readIdleDur > 0 {
+		return e.readIdleDur
+	}
+	return e2eeReadIdleTimeout
 }
 
 func NewE2EEServer(web *WebServer, pub *bundlePublisher, macPriv ed25519.PrivateKey, cfg Config) (*E2EEServer, error) {
@@ -89,11 +99,8 @@ func (e *E2EEServer) Handler() http.Handler {
 // hostname, ignoring case and any port (tunnels preserve the public
 // Host, which may carry an explicit port).
 func e2eeHostMatches(reqHost, publicHost string) bool {
-	h := reqHost
-	if host, _, err := net.SplitHostPort(h); err == nil {
-		h = host
-	}
-	return strings.EqualFold(h, publicHost)
+	h, ok := hostPart(reqHost)
+	return ok && strings.EqualFold(h, publicHost)
 }
 
 func (e *E2EEServer) handleManifest(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +142,7 @@ type e2eeConn struct {
 	writeMu  sync.Mutex
 	deviceID string
 
-	opQueue chan func()
+	opQueue chan func(context.Context)
 
 	subMu sync.Mutex
 	subs  map[string]*e2eeSub
@@ -148,11 +155,24 @@ type e2eeSub struct {
 func (c *e2eeConn) writeFrame(ctx context.Context, plain []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	// Never consume a nonce for a frame that will not be sent:
+	// cancelling before Encrypt must leave the stream in sync.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ct, err := c.sendCS.Encrypt(nil, nil, plain)
 	if err != nil {
 		return err
 	}
-	return c.ws.Write(ctx, websocket.MessageBinary, ct)
+	if err := c.ws.Write(ctx, websocket.MessageBinary, ct); err != nil {
+		// The nonce is spent but the peer never got the frame:
+		// the transport cipher state can no longer stay in
+		// sync, so tear the connection down instead of
+		// desynchronizing every subsequent frame.
+		c.ws.CloseNow()
+		return err
+	}
+	return nil
 }
 
 func (c *e2eeConn) writeJSON(ctx context.Context, v any) error {
@@ -233,7 +253,7 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sendCS, recvCS := resp.transport()
-	conn := &e2eeConn{e: e, ws: ws, sendCS: sendCS, recvCS: recvCS, subs: make(map[string]*e2eeSub), opQueue: make(chan func(), e2eeOpQueueCap)}
+	conn := &e2eeConn{e: e, ws: ws, sendCS: sendCS, recvCS: recvCS, subs: make(map[string]*e2eeSub), opQueue: make(chan func(context.Context), e2eeOpQueueCap)}
 
 	// Flight 3: first transport frame authenticates (or enrolls).
 	_, f3raw, err := ws.Read(hsCtx)
@@ -360,15 +380,52 @@ func (c *e2eeConn) reauth() (Device, bool) {
 
 func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 	defer c.closeSubs()
+	// Keepalive: coder/websocket closes the connection when a
+	// Read context times out, so idle reaping must NOT use timed
+	// reads. The read below stays untimed (concurrently active,
+	// which Ping requires to receive Pong) and a ticker goroutine
+	// pings; a failed ping reaps half-open peers.
+	kaDone := make(chan struct{})
+	defer close(kaDone)
+	go func() {
+		t := time.NewTicker(c.e.readIdleTimeout())
+		defer t.Stop()
+		for {
+			select {
+			case <-kaDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				pctx, pcancel := context.WithTimeout(ctx, e2eePingTimeout)
+				err := c.ws.Ping(pctx)
+				pcancel()
+				if err != nil {
+					c.ws.CloseNow()
+					return
+				}
+			}
+		}
+	}()
 	// Serialized worker for write ops: paste/keys execute in
 	// arrival order on one goroutine with a bounded queue, instead
 	// of an unbounded goroutine per op racing nonce allocation.
+	// Queued jobs carry opCtx: disconnect/revocation cancels it and
+	// pending jobs are skipped, never executed after the slot is
+	// released.
+	opCtx, opCancel := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
 	go func() {
+		defer close(workerDone)
 		for job := range c.opQueue {
-			job()
+			job(opCtx)
 		}
 	}()
-	defer close(c.opQueue)
+	defer func() {
+		opCancel()
+		close(c.opQueue)
+		<-workerDone
+	}()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -378,23 +435,9 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 			return
 		default:
 		}
-		// Idle keepalive: bound each read wait and ping on timeout
-		// so half-open peers are reaped instead of pinning a slot.
-		var plain []byte
-		for {
-			rctx, cancel := context.WithTimeout(ctx, e2eeReadIdleTimeout)
-			var err error
-			plain, err = c.readFrame(rctx)
-			cancel()
-			if err != nil {
-				if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-					if perr := c.ws.Ping(ctx); perr == nil {
-						continue
-					}
-				}
-				return
-			}
-			break
+		plain, err := c.readFrame(ctx)
+		if err != nil {
+			return
 		}
 		if len(plain) > e2eeMaxOpJSON {
 			return
@@ -417,13 +460,13 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 			c.opUnsubscribe(op.SessionID)
 		case "paste":
 			select {
-			case c.opQueue <- func() { c.opPaste(ctx, op) }:
+			case c.opQueue <- func(jobCtx context.Context) { c.opPaste(jobCtx, op) }:
 			default:
 				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
 			}
 		case "keys":
 			select {
-			case c.opQueue <- func() { c.opKeys(ctx, op) }:
+			case c.opQueue <- func(jobCtx context.Context) { c.opKeys(jobCtx, op) }:
 			default:
 				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
 			}
@@ -450,9 +493,11 @@ func (c *e2eeConn) opList(ctx context.Context, rid string) {
 }
 
 func (c *e2eeConn) opSnapshot(ctx context.Context, op e2eeOp) {
+	// Hold the gate across capture+writes like handleSnapshot and
+	// listExec, so revocation/off linearize against in-flight reads.
 	c.e.web.authGate.RLock()
+	defer c.e.web.authGate.RUnlock()
 	_, ok := c.reauth()
-	c.e.web.authGate.RUnlock()
 	if !ok {
 		c.writeOpError(ctx, op.RID, http.StatusUnauthorized, "authentication required")
 		return
@@ -555,7 +600,9 @@ func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan st
 		defer unsubscribe()
 		defer func() {
 			c.subMu.Lock()
-			delete(c.subs, op.SessionID)
+			if c.subs[op.SessionID] == sub {
+				delete(c.subs, op.SessionID)
+			}
 			c.subMu.Unlock()
 		}()
 		for {
@@ -570,11 +617,18 @@ func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan st
 				if !c.sessionLive() {
 					return
 				}
-				if ev.Unavailable {
-					_ = c.writeJSON(subCtx, map[string]any{"type": "unavailable", "sessionId": op.SessionID})
+				// Writes use the connection context, never the
+				// per-subscription ctx: cancelling subCtx must
+				// not consume a Noise nonce or tear down the
+				// shared WebSocket (writeFrame guards both).
+				if subCtx.Err() != nil {
 					return
 				}
-				_ = c.writeJSON(subCtx, map[string]any{"type": "snapshot", "sessionId": op.SessionID, "snapshot": ev.Snapshot})
+				if ev.Unavailable {
+					_ = c.writeJSON(ctx, map[string]any{"type": "unavailable", "sessionId": op.SessionID})
+					return
+				}
+				_ = c.writeJSON(ctx, map[string]any{"type": "snapshot", "sessionId": op.SessionID, "snapshot": ev.Snapshot})
 			}
 		}
 	}()

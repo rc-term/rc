@@ -638,6 +638,19 @@ func (d *Daemon) disableIfGen(gen uint64) {
 	d.logger.Printf("remote exposure auto-disabled (ttl expired)")
 }
 
+// emergencyOff disables exposure and revokes all remote access
+// atomically under d.mu, so a concurrent /admin/expose cannot land
+// between the gate flip and the revoke (admin requests run
+// concurrently; the gate drop stays first and unconditional).
+func (d *Daemon) emergencyOff() (int, int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.exposeGate != nil {
+		d.setExposureLocked(false, 0, false)
+	}
+	return d.web.Off()
+}
+
 // setExposureLocked performs the exposure transition; caller holds
 // d.mu and has validated ttl bounds.
 func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly bool) {
