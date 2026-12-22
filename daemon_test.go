@@ -1689,11 +1689,18 @@ func TestAdminOffDisablesDirectExposure(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 3600}, nil); err != nil {
 		t.Fatal(err)
 	}
-	// A live raw connection on the direct listener.
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("[::1]:%d", directPort), 3*time.Second)
-	if err != nil {
-		t.Fatalf("dial direct listener: %v", err)
-	}
+	// A live raw connection on the direct listener. The gated
+	// listener rebinds its socket lazily after exposure is enabled,
+	// so poll the dial until the bind lands instead of racing it.
+	var conn net.Conn
+	waitFor(t, 3*time.Second, func() bool {
+		c, derr := net.DialTimeout("tcp", fmt.Sprintf("[::1]:%d", directPort), 500*time.Millisecond)
+		if derr != nil {
+			return false
+		}
+		conn = c
+		return true
+	}, "direct listener accepting after expose on")
 	defer conn.Close()
 	if err := admin.do(http.MethodPost, "/admin/off", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
@@ -1855,4 +1862,49 @@ func TestDaemonStopBumpsExposureGeneration(t *testing.T) {
 	}
 	// A stale-generation disable is a no-op on the stopped daemon.
 	d.disableIfGen(before)
+}
+
+// Regression: /admin/off must disable exposure even when persisting
+// revocations fails (read-only state dir): closing the gate needs
+// no disk write and must not be skipped on the error path.
+func TestAdminOffDisablesExposureOnPersistFailure(t *testing.T) {
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	directPort := freeTCPPort(t)
+	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
+	cfg.TLSCert = cert.certPath
+	cfg.TLSKey = cert.keyPath
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	cfg.RequirePoP = true
+	e.startSession(t, "work", 100, 30, "/bin/sh", "-c", "exec cat")
+	_ = startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 3600}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A persisted share gives Off() something it must write.
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]any{"session": "work"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(paths.DataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(paths.DataDir, 0o700) })
+	if err := admin.do(http.MethodPost, "/admin/off", map[string]any{}, nil); err == nil {
+		t.Fatal("/admin/off succeeded despite unwritable state dir")
+	}
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Exposed {
+		t.Fatal("exposure still enabled after failed /admin/off persistence")
+	}
 }

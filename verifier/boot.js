@@ -101,6 +101,7 @@
     var storedRelay = await pinGet(db, 'relay');
     var storedMin = (await pinGet(db, 'minVersion')) || 0;
     var storedVer = (await pinGet(db, 'bundleVersion')) || 0;
+    var storedSha = await pinGet(db, 'bundleSha');
     // A non-enrollment link must not silently repoint a pinned device
     // at a different relay (the relay URL is only authenticated
     // indirectly — see SECURITY.md trust assumptions). Relay changes
@@ -148,8 +149,8 @@
     }
     var man;
     try { man = await manRes.json(); } catch (_) { man = null; }
-    if (!man || typeof man.version !== 'number' || !(man.version >= 1)
-      || typeof man.expiresUnix !== 'number'
+    if (!man || typeof man.version !== 'number' || !Number.isInteger(man.version) || !(man.version >= 1)
+      || typeof man.expiresUnix !== 'number' || !Number.isInteger(man.expiresUnix)
       || typeof man.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(man.sha256)
       || man.app !== 'app.js'
       || typeof man.sig !== 'string' || man.sig.length !== 88) {
@@ -158,6 +159,13 @@
     }
     if (man.version < floor) {
       fail('Your Mac is offering an older app bundle (v' + man.version + ') than the minimum trusted here (v' + floor + '). Refusing to load. Update rc on your Mac.');
+      return;
+    }
+    // Same-version freeze resistance: once a bundle hash is pinned
+    // for this version, a relay replaying a different (older, still
+    // signed) bundle of the same version must be refused.
+    if (man.version === storedVer && storedSha && man.sha256 !== storedSha) {
+      fail('Your Mac is offering a different app bundle (v' + man.version + ') than the one pinned on this device. Refusing to load. Update rc on your Mac and re-pair if needed.');
       return;
     }
     var nowSec = Math.floor(Date.now() / 1000);

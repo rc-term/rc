@@ -188,6 +188,21 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			if cfgValid && st.DirectListenV4 != cfg.DirectListenV4 {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon direct_listen_v4=%q but config direct_listen_v4=%q; run rc restart to apply", st.DirectListenV4, cfg.DirectListenV4))
 			}
+			if cfgValid && st.E2EEListen != cfg.E2EEListen {
+				r.line("WARN", "config drift", fmt.Sprintf("running daemon e2ee_listen=%q but config e2ee_listen=%q; run rc restart to apply", st.E2EEListen, cfg.E2EEListen))
+			}
+			if cfgValid && st.VerifierURL != cfg.VerifierURL {
+				r.line("WARN", "config drift", fmt.Sprintf("running daemon verifier_url=%q but config verifier_url=%q; run rc restart to apply", st.VerifierURL, cfg.VerifierURL))
+			}
+			if st.E2EEListen != "" {
+				lvl := "OK"
+				state := "disabled"
+				if st.Exposed {
+					lvl = "WARN"
+					state = "ENABLED"
+				}
+				r.line(lvl, "e2ee", fmt.Sprintf("e2ee_listen %s exposure %s read_only=%v bundle v%d (toggle with rc on|off)", st.E2EEListen, state, st.ReadOnly, st.BundleVersion))
+			}
 			if st.DirectListen != "" || st.DirectListenV4 != "" {
 				lvl := "OK"
 				state := "disabled"

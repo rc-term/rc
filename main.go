@@ -346,11 +346,20 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	uptime := time.Since(st.StartedAt).Round(time.Second)
 	fmt.Fprintf(stdout, "version:  %s\n", st.Version)
 	fmt.Fprintf(stdout, "pid:      %d (up %s)\n", st.PID, uptime)
-	fmt.Fprintf(stdout, "http:     http://%s\n", st.Listen)
+	if st.E2EEListen != "" {
+		// In E2EE mode the loopback HTTP listener is not bound;
+		// the ciphertext listener behind the tunnel is.
+		fmt.Fprintf(stdout, "e2ee:     %s exposed=%v read_only=%v (verifier %s, bundle v%d)\n", st.E2EEListen, st.Exposed, st.ReadOnly, st.VerifierURL, st.BundleVersion)
+	} else {
+		fmt.Fprintf(stdout, "http:     http://%s\n", st.Listen)
+	}
 	if st.TLSListen != "" {
 		fmt.Fprintf(stdout, "https:    https://%s (origin target)\n", st.TLSListen)
 	}
 	fmt.Fprintf(stdout, "pop:      require_pop=%v (device proof of possession)\n", st.RequirePoP)
+	if st.Exposed && st.E2EEListen == "" {
+		fmt.Fprintf(stdout, "read_only: %v\n", st.ReadOnly)
+	}
 	if st.DirectListen != "" {
 		fmt.Fprintf(stdout, "direct:   %s exposed=%v (toggle: rc expose on|off)\n", st.DirectListen, st.Exposed)
 	}

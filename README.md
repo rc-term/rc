@@ -117,7 +117,7 @@ rc run --name myapp -- muse
 rc ls
 rc attach myapp        # or: rc attach <id-prefix> / rc attach <child-pid>
 
-# share with the remote daemon (explicit and local; nothing is shared automatically)
+# share with the remote daemon (local command; `rc run` also shares automatically when the daemon is running)
 rc share myapp
 rc list
 rc unshare myapp
@@ -146,6 +146,8 @@ directories for testing or advanced setups.
    identity public key: `rc pair` prints its fingerprint on the terminal, and
    the pair page verifies the server's enrollment signature against it before
    accepting the session (endpoint substitution at pairing time is detected).
+   E2EE mode requires a browser with WebCrypto Ed25519/X25519 support
+   (Safari/iOS 17+); older browsers fail closed at the verifier.
    Redeeming the link (or its expiry) permanently
    invalidates both parts, and every invalid, expired, fabricated or consumed
    link produces the same generic `404 Not Found` page.

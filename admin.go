@@ -25,6 +25,9 @@ type AdminStatus struct {
 	RequirePoP     bool      `json:"require_pop,omitempty"`
 	DirectListen   string    `json:"direct_listen,omitempty"`
 	DirectListenV4 string    `json:"direct_listen_v4,omitempty"`
+	E2EEListen     string    `json:"e2ee_listen,omitempty"`
+	VerifierURL    string    `json:"verifier_url,omitempty"`
+	BundleVersion  uint32    `json:"bundle_version,omitempty"`
 	Exposed        bool      `json:"exposed"`
 	ExposedUntil   string    `json:"exposed_until,omitempty"`
 	ReadOnly       bool      `json:"read_only,omitempty"`
@@ -85,6 +88,7 @@ func (d *Daemon) status() AdminStatus {
 	if d.pcp != nil {
 		pcpStatus = d.pcp.Status()
 	}
+	bundleVersion, _ := d.store.BundleVersions()
 	return AdminStatus{
 		Version:        Version,
 		PID:            os.Getpid(),
@@ -94,6 +98,9 @@ func (d *Daemon) status() AdminStatus {
 		RequirePoP:     d.cfg.RequirePoP,
 		DirectListen:   d.cfg.DirectListen,
 		DirectListenV4: d.cfg.DirectListenV4,
+		E2EEListen:     d.cfg.E2EEListen,
+		VerifierURL:    d.cfg.VerifierURL,
+		BundleVersion:  bundleVersion,
 		Exposed:        exposed,
 		ExposedUntil:   until,
 		ReadOnly:       exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
@@ -331,16 +338,19 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
+			// The emergency stop must close the public side even
+			// when persisting revocations fails: dropping the
+			// exposure gate (live direct connections and PCP
+			// mappings included) needs no disk write, so do it
+			// first and unconditionally, then report any
+			// persistence error.
+			if d.exposeGate != nil {
+				_ = d.setExposure(false, 0, false)
+			}
 			devices, shares, err := d.web.Off()
 			if err != nil {
 				writeAdminError(w, err)
 				return
-			}
-			// The emergency stop must also close the public side:
-			// drop the exposure gate (live direct connections and
-			// PCP mappings included), not just devices/shares.
-			if d.exposeGate != nil {
-				_ = d.setExposure(false, 0, false)
 			}
 			d.logger.Printf("remote access off: revoked %d devices, cleared %d shares, direct exposure disabled", devices, shares)
 			writeJSON(w, http.StatusOK, AdminOffResponse{Devices: devices, Shares: shares})

@@ -635,6 +635,8 @@ func configureLANSetup(paths Paths, cfg Config) (Config, string, bool, bool, err
 // permitting the .local name alongside any existing public hostname.
 // Exposure stays OFF until `rc expose on`.
 func configureSetupLAN(paths Paths, cfg Config) (Config, string, bool, bool, error) {
+	cfg.E2EEListen = ""
+	cfg.VerifierURL = ""
 	host := lanHostname()
 	ip := lanIPv4Address()
 	if ip == "" {
@@ -675,6 +677,10 @@ func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bo
 	if lan {
 		return configureSetupLAN(paths, cfg)
 	}
+	// Switching away from E2EE mode: drop its listener/verifier so
+	// exactly one remote mode remains active.
+	cfg.E2EEListen = ""
+	cfg.VerifierURL = ""
 	host := setupPublicHostname(paths, cfg)
 	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
 	if remote {
@@ -731,6 +737,11 @@ func configureSetupE2EE(cfg Config, verifierURL, publicURL, listen string) (Conf
 	out.TLSListen = ""
 	out.DirectListen = ""
 	out.DirectListenV4 = ""
+	// Stale LAN/direct artifacts would fail validation without a
+	// listener (cert/key need TLSListen, PCP needs a direct listen).
+	out.TLSCert = ""
+	out.TLSKey = ""
+	out.PCPEnabled = false
 	if u, err := parsePublicURL(publicURL); err == nil {
 		out.PublicHosts = []string{hostFromURL(u)}
 	}

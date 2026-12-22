@@ -868,6 +868,7 @@
     pendingSnapshot = null;
     bracketedPaste = false;
     snapshotText = '';
+    snapshotPlain = '';
     snapshotAnalysis = null;
     clearSelectState();
     terminal.textContent = '';

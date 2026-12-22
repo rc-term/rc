@@ -70,7 +70,7 @@ old state files still load but never match and fail closed.
 | Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; keeper snapshot clamp 256 KiB; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
 | Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
 | Lifecycle/install abuse | Local user / installer | Install no sudo/root; only `~/.local/bin/rc`, `~/Library/LaunchAgents/dev.rc.daemon.plist`, `~/.rc`; atomic binary copy; launchd runs user label with Umask 077; uninstall default preserves state; `--purge` preflights canonical path and refuses `/`, system roots, home/cwd ancestors, symlinks, unapproved names, and partial removal before validation; fake launchctl tests | User launching `rc install` trusts repo/binary and current PATH/Go toolchain; relay/DNS/cert setup external |
-| Supply chain/dependencies | Third-party code | Zero external Go modules (`go list -m all` = `rc`); zero npm/frontend packages; assets embedded; no CDN | Go stdlib/toolchain, OpenSSH, macOS are system trust; no `govulncheck` installed in environment |
+| Supply chain/dependencies | Third-party code | Two direct vendored Go modules (`github.com/coder/websocket`, `github.com/flynn/noise`) plus indirect `golang.org/x/crypto`/`golang.org/x/sys`, exact versions pinned by `make deps-check`; zero npm/frontend packages; assets embedded; no CDN | Go stdlib/toolchain, OpenSSH, macOS are system trust; no `govulncheck` installed in environment |
 
 ## Authentication, authorization and credential lifecycle
 
@@ -387,7 +387,11 @@ history. Machine-specific configuration and credentials live outside the repo.
     external OpenSSH instructions require strict host checking/BatchMode. No custom
     cryptographic protocol: TLS from stdlib, Ed25519 (pair-time Mac identity) and
     ECDSA P-256 (device proof of possession) from stdlib/WebCrypto with
-    server-issued single-use challenges; no application-layer encryption.
+    server-issued single-use challenges; the TLS/PoP transports add no
+    application-layer encryption. The optional E2EE mode (`e2ee_listen`,
+    independently hosted verifier) additionally encrypts payloads
+    end-to-end (Noise NN + AES-GCM) so the relay only carries ciphertext;
+    the plain HTTP/PoP modes above do not.
 12. Bounded shutdown/restart (short graceful drain + forced close; hub context)
     does not touch keeper sessions; machine reboot limits documented honestly.
 13. Automatic router mappings are opt-in (`pcp_enabled`) and exist only

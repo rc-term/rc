@@ -561,3 +561,43 @@ func TestDefaultDeviceTTL(t *testing.T) {
 		t.Fatalf("default device TTL = %d days, want 10", got)
 	}
 }
+
+// Regression: switching modes must leave exactly one remote mode
+// active and a valid config (stale cert/key/PCP or E2EE fields used
+// to fail validation or linger as a hybrid).
+func TestSetupModeSwitchClearsOtherMode(t *testing.T) {
+	lan := DefaultConfig()
+	lan.DirectListen = "[::]:9999"
+	lan.TLSCert = "/tmp/rc-tls.pem"
+	lan.TLSKey = "/tmp/rc-tls.key"
+	lan.PCPEnabled = true
+	out, _, err := configureSetupE2EE(lan, "https://verify.example", "https://rc.example", "")
+	if err != nil {
+		t.Fatalf("setup e2ee over LAN config: %v", err)
+	}
+	if out.TLSCert != "" || out.TLSKey != "" || out.PCPEnabled || out.DirectListen != "" {
+		t.Fatalf("stale LAN artifacts survived e2ee switch: %+v", out)
+	}
+	if err := ValidateConfig(out); err != nil {
+		t.Fatalf("switched config invalid: %v", err)
+	}
+	// Reverse: remote (non-E2EE) setup over an E2EE config clears it.
+	paths := testDaemonPaths(t)
+	hybrid := DefaultConfig()
+	hybrid.E2EEListen = "127.0.0.1:8787"
+	hybrid.VerifierURL = "https://verify.example"
+	hybrid.DirectListen = "[::]:9999"
+	hybrid.TLSCert = "/tmp/rc-tls.pem"
+	hybrid.TLSKey = "/tmp/rc-tls.key"
+	hybrid.PublicURL = "https://rc.example:9999"
+	hybrid.PublicHosts = []string{"rc.example"}
+	hybrid.RequirePoP = true
+	hybrid.MaxDevices = 1
+	got, _, _, _, err := configureSetup(paths, hybrid, false)
+	if err != nil {
+		t.Fatalf("setup over E2EE config: %v", err)
+	}
+	if got.E2EEListen != "" || got.VerifierURL != "" {
+		t.Fatalf("E2EE fields survived switch away: %+v", got)
+	}
+}
