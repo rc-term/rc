@@ -149,6 +149,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdRun(paths, args[1:], stdout, stderr)
 	case "__exec":
 		return cmdExecHelper(args[1:], stderr)
+	case "__keep":
+		return cmdKeep(args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "rc: unknown command %q\n\n%s", args[0], usageText)
 		return 2

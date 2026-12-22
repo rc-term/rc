@@ -29,7 +29,7 @@ func openPTY() (*ptyPair, error) {
 		return fail(fmt.Errorf("TIOCGPTN: %w", err))
 	}
 	name := fmt.Sprintf("/dev/pts/%d", unit)
-	slave, err := os.OpenFile(name, os.O_RDWR, 0)
+	slave, err := os.OpenFile(name, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return fail(fmt.Errorf("open slave %s: %w", name, err))
 	}

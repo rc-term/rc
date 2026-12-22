@@ -78,7 +78,10 @@ func (p *ptyPair) resize(cols, rows int) error {
 }
 
 func (p *ptyPair) reopenSlaveSetWinsize(cols, rows int) error {
-	f, err := os.OpenFile(p.slavePath, os.O_RDWR, 0)
+	// O_NOCTTY: the keeper is a session leader without a controlling
+	// terminal; a plain open would adopt the slave as its ctty and
+	// break the child's TIOCSCTTY with EPERM.
+	f, err := os.OpenFile(p.slavePath, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return fmt.Errorf("reopen slave for resize: %w", err)
 	}

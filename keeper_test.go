@@ -1,0 +1,271 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func heartbeatScript(t *testing.T) string {
+	t.Helper()
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "heartbeat.sh")
+	content := "#!/bin/sh\necho READY\ni=0\nwhile true; do i=$((i+1)); echo tick-$i; sleep 0.1; done\n"
+	if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func startTestKeeper(t *testing.T, name, command string, args ...string) (discoveredSession, string) {
+	t.Helper()
+	runDir := shortTempDir(t)
+	rcBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := startKeeper(rcBin, runDir, name, command, args, runDir, os.Environ(), 80, 24)
+	if err != nil {
+		t.Fatalf("startKeeper: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stopKeeper(sess.SocketPath)
+		waitFor(t, 5*time.Second, func() bool {
+			_, err := os.Stat(sess.Dir)
+			return os.IsNotExist(err)
+		}, "keeper cleanup")
+	})
+	return sess, runDir
+}
+
+func remoteSnapshot(t *testing.T, sess discoveredSession) snapshotMsg {
+	t.Helper()
+	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := keeperHello(conn, "remote", 0, 0); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	payload, _ := marshalFrame(snapshotReqMsg{MaxLines: 200, MaxBytes: 64 << 10})
+	if err := writeFrame(conn, frameSnapshotReq, payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		typ, p, err := readFrame(conn)
+		if err != nil {
+			t.Fatalf("read snapshot: %v", err)
+		}
+		if typ == frameSnapshot {
+			var snap snapshotMsg
+			if err := json.Unmarshal(p, &snap); err != nil {
+				t.Fatal(err)
+			}
+			return snap
+		}
+	}
+}
+
+func TestKeeperLifecycleAndOwnership(t *testing.T) {
+	script := heartbeatScript(t)
+	sess, runDir := startTestKeeper(t, "hb", "/bin/sh", script)
+
+	found := discoverSessions(runDir)
+	if len(found) != 1 || found[0].Meta.SID != sess.Meta.SID {
+		t.Fatalf("discovery after start: %+v", found)
+	}
+	if found[0].Meta.ChildPID <= 1 || found[0].Meta.KeeperPID <= 1 {
+		t.Fatalf("bad pids in meta: %+v", found[0].Meta)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		return strings.Contains(remoteSnapshot(t, sess).Text, "tick-3")
+	}, "heartbeat ticks in snapshot")
+
+	// Local attach via pipes.
+	stdinR, stdinW := io.Pipe()
+	var stdoutBuf bytes.Buffer
+	var mu sync.Mutex
+	stdout := &lockedWriter{buf: &stdoutBuf, mu: &mu}
+	clientDone := make(chan int, 1)
+	go func() {
+		clientDone <- runLocalClient(sess.SocketPath, "hb", stdinR, nil, nil, stdout, io.Discard)
+	}()
+	waitFor(t, 3*time.Second, func() bool {
+		s := discoverSessions(runDir)
+		return len(s) == 1 && s[0].Meta.Attached == 1
+	}, "local attach registered")
+
+	// Remote input refused while local owns input.
+	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keeperHello(conn, "remote", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(conn, frameInput, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	typ, payload, err := readFrame(conn)
+	conn.Close()
+	if err != nil || typ != frameError {
+		t.Fatalf("expected ownership error frame, got typ=%d err=%v", typ, err)
+	}
+	var em errorMsg
+	_ = json.Unmarshal(payload, &em)
+	if !strings.Contains(em.Msg, "local terminal") {
+		t.Fatalf("unexpected ownership msg: %q", em.Msg)
+	}
+
+	// Local stdin EOF detaches the client; keeper and child survive.
+	stdinW.Close()
+	select {
+	case code := <-clientDone:
+		if code != 0 {
+			t.Fatalf("client exit code = %d, want 0 (detach)", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not exit after stdin EOF")
+	}
+	if !pidAlive(sess.Meta.ChildPID) {
+		t.Fatal("child died with local client")
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		s := discoverSessions(runDir)
+		return len(s) == 1 && s[0].Meta.Attached == 0
+	}, "attach cleared after detach")
+
+	// Output keeps draining with no clients attached.
+	before := remoteSnapshot(t, sess).Text
+	waitFor(t, 3*time.Second, func() bool {
+		return remoteSnapshot(t, sess).Text != before
+	}, "output progression without clients")
+
+	// Graceful stop via control role removes the session.
+	if err := stopKeeper(sess.SocketPath); err != nil {
+		t.Fatalf("stopKeeper: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		return len(discoverSessions(runDir)) == 0
+	}, "session gone after stop")
+	waitFor(t, 3*time.Second, func() bool {
+		return !pidAlive(sess.Meta.ChildPID)
+	}, "child dead after stop")
+}
+
+type lockedWriter struct {
+	buf *bytes.Buffer
+	mu  *sync.Mutex
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func TestDiscoveryRejectsStaleAndReused(t *testing.T) {
+	runDir := shortTempDir(t)
+	// Dead keeper pid with matching-but-fake token: pid does not exist.
+	dead := discoveredSession{Dir: filepath.Join(runDir, "aaaaaaaaaaaaaaaaaaaaaaaa")}
+	_ = dead
+	sid := "aaaaaaaaaaaaaaaaaaaaaaaa"
+	dir := filepath.Join(runDir, sid)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := sessionMeta{V: 1, SID: sid, Name: "stale", KeeperPID: 1 << 30, KeeperStarted: 12345, ChildPID: 999999, Created: 1, Proto: 1}
+	data, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(dir, metaFileName()), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverSessions(runDir); len(got) != 0 {
+		t.Fatalf("stale meta discovered: %+v", got)
+	}
+	// Live pid (self) but wrong start token: PID-reuse style entry.
+	meta.KeeperPID = os.Getpid()
+	meta.KeeperStarted = 1
+	data, _ = json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(dir, metaFileName()), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverSessions(runDir); len(got) != 0 {
+		t.Fatalf("token-mismatched meta discovered: %+v", got)
+	}
+}
+
+func TestDetachScanner(t *testing.T) {
+	s := &detachScanner{}
+	// Ctrl+\ inside bracketed paste is literal; outside detaches.
+	fwd, detach := s.feed([]byte("\x1b[200~a\x1cb\x1b[201~tail"), true)
+	if detach {
+		t.Fatal("detach inside paste")
+	}
+	if string(fwd) != "\x1b[200~a\x1cb\x1b[201~tail" {
+		t.Fatalf("paste bytes altered: %q", fwd)
+	}
+	fwd, detach = s.feed([]byte("abc\x1cdef"), true)
+	if !detach || string(fwd) != "abc" {
+		t.Fatalf("outside-paste detach: fwd=%q detach=%v", fwd, detach)
+	}
+	// Split marker across chunks.
+	s2 := &detachScanner{}
+	f1, d1 := s2.feed([]byte("x\x1b[20"), true)
+	if d1 || string(f1) != "x" {
+		t.Fatalf("split marker first chunk: %q %v", f1, d1)
+	}
+	f2, d2 := s2.feed([]byte("0~y\x1cz\x1b[201~"), true)
+	if d2 {
+		t.Fatal("detach inside split-marker paste")
+	}
+	if string(f2) != "\x1b[200~y\x1cz\x1b[201~" {
+		t.Fatalf("split paste bytes: %q", f2)
+	}
+	// Non-TTY mode never detaches.
+	s3 := &detachScanner{}
+	if _, d := s3.feed([]byte("a\x1cb"), false); d {
+		t.Fatal("detach without TTY mode")
+	}
+}
+
+func TestResolveSelector(t *testing.T) {
+	mk := func(name, sid string, childPID, keeperPID int) discoveredSession {
+		return discoveredSession{Meta: sessionMeta{Name: name, SID: sid, ChildPID: childPID, KeeperPID: keeperPID}}
+	}
+	sessions := []discoveredSession{
+		mk("work", "aaaa1111bbbb2222cccc3333", 1001, 2001),
+		mk("rc", "ffff1111eeee2222dddd3333", 1002, 2002),
+	}
+	cases := map[string]string{
+		"work":                sessions[0].Meta.SID,
+		"aaaa1111":           sessions[0].Meta.SID,
+		"1001":               sessions[0].Meta.SID,
+		"2002":               sessions[1].Meta.SID,
+		sessions[1].Meta.SID: sessions[1].Meta.SID,
+	}
+	for sel, wantSID := range cases {
+		got, err := resolveSelector(sessions, sel)
+		if err != nil || got.Meta.SID != wantSID {
+			t.Fatalf("sel %q: got %+v err=%v want sid %s", sel, got.Meta, err, wantSID)
+		}
+	}
+	if _, err := resolveSelector(sessions, "nope"); err == nil {
+		t.Fatal("unknown selector accepted")
+	}
+	if _, err := resolveSelector(sessions, "9999"); err == nil {
+		t.Fatal("unmanaged pid selector accepted")
+	}
+	amb := []discoveredSession{mk("dup", "aaaa1111bbbb2222cccc3333", 1, 2), mk("dup", "bbbb1111cccc2222dddd3333", 3, 4)}
+	if _, err := resolveSelector(amb, "dup"); err != errAmbiguousSession && !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("duplicate name err = %v", err)
+	}
+}

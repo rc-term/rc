@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"syscall"
 	"unsafe"
 )
 
@@ -46,7 +47,9 @@ func openPTY() (*ptyPair, error) {
 	if err := ioctlPtr(master.Fd(), tiocptyunlk, nil); err != nil {
 		return fail(fmt.Errorf("TIOCPTYUNLK: %w", err))
 	}
-	slave, err := os.OpenFile(name, os.O_RDWR, 0)
+	// O_NOCTTY is load-bearing: a session leader without a ctty would
+	// otherwise adopt this slave (see pty.go reopenSlaveSetWinsize).
+	slave, err := os.OpenFile(name, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return fail(fmt.Errorf("open slave %s: %w", name, err))
 	}

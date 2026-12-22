@@ -29,6 +29,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 2 && os.Args[1] == "__exec" {
 		os.Exit(cmdExecHelper(os.Args[2:], os.Stderr))
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "__keep" {
+		os.Exit(cmdKeep(os.Args[2:], os.Stderr))
+	}
 	os.Exit(m.Run())
 }
 

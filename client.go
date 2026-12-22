@@ -1,0 +1,244 @@
+package main
+
+// Local attach client: raw passthrough between the user's terminal and
+// a keeper over IPC. Owns no process and no PTY; death of this client
+// never affects the managed CLI. Detach is Ctrl+\ (outside bracketed
+// paste), distinct from Ctrl+C, child exit and shell exit.
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const detachKeyByte = 0x1c // Ctrl+\
+
+func winsizeOfFile(f *os.File) (int, int, bool) {
+	if f == nil {
+		return 0, 0, false
+	}
+	cols, rows, err := getWinsizeFd(f)
+	if err != nil || cols < 1 || rows < 1 {
+		return 0, 0, false
+	}
+	return cols, rows, true
+}
+
+// makeRawTerminal puts f into raw mode and returns the restore func.
+func makeRawTerminal(f *os.File) func() {
+	saved, err := termGet(f)
+	if err != nil {
+		return func() {}
+	}
+	raw := *saved
+	termMakeRaw(&raw)
+	if err := termSet(f, &raw); err != nil {
+		return func() {}
+	}
+	return func() { _ = termSet(f, saved) }
+}
+
+func shortSID(sid string) string {
+	if len(sid) > 8 {
+		return sid[:8]
+	}
+	return sid
+}
+
+// runLocalClient attaches to a keeper until child exit, detach key,
+// stdin EOF, fatal error, or a signal to this client. termFile, when
+// non-nil, is put into raw mode and restored on every return path
+// (SIGKILL excepted — nothing can run then).
+func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeFile *os.File, stdout io.Writer, stderr io.Writer) int {
+	cols, rows := 80, 24
+	if c, r, ok := winsizeOfFile(winsizeFile); ok {
+		cols, rows = c, r
+	}
+	conn, err := dialKeeper(socketPath, 3*time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: attach %s: %v\n", name, err)
+		return 1
+	}
+	defer conn.Close()
+	ack, err := keeperHello(conn, "local", cols, rows)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: attach %s: %v\n", name, err)
+		return 1
+	}
+
+	restore := func() {}
+	if termFile != nil {
+		fmt.Fprintf(stderr, "rc: attached to %s (%s); Ctrl-\\ detach, session keeps running\n", name, shortSID(ack.SID))
+		restore = makeRawTerminal(termFile)
+	}
+	defer restore()
+
+	var writeMu sync.Mutex
+	writeLocked := func(typ byte, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeFrame(conn, typ, payload)
+	}
+
+	var sigReceived atomic.Int64
+	var detached atomic.Bool
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		for s := range sigCh {
+			if sig, ok := s.(syscall.Signal); ok {
+				sigReceived.Store(int64(sig))
+			}
+			conn.Close()
+		}
+	}()
+	defer func() {
+		signal.Stop(sigCh)
+		close(sigCh)
+	}()
+
+	winCh := make(chan os.Signal, 1)
+	signal.Notify(winCh, syscall.SIGWINCH)
+	go func() {
+		defer signal.Stop(winCh)
+		for range winCh {
+			if c, r, ok := winsizeOfFile(winsizeFile); ok {
+				payload, _ := marshalFrame(resizeMsg{Cols: c, Rows: r})
+				_ = writeLocked(frameResize, payload)
+			}
+		}
+	}()
+	defer signal.Stop(winCh)
+
+	// Input goroutine: stdin -> Input frames, Ctrl+\ detach aware.
+	inputDone := make(chan struct{})
+	go func() {
+		defer close(inputDone)
+		defer conn.Close()
+		scanner := &detachScanner{}
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := stdin.Read(buf)
+			if n > 0 {
+				forward, detach := scanner.feed(buf[:n], termFile != nil)
+				if len(forward) > 0 {
+					if err := writeLocked(frameInput, forward); err != nil {
+						return
+					}
+				}
+				if detach {
+					detached.Store(true)
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Output loop runs on this goroutine until the connection ends.
+	var exitCode *int
+	var fatalMsg string
+	for {
+		typ, payload, rerr := readFrame(conn)
+		if rerr != nil {
+			break
+		}
+		switch typ {
+		case frameOutput:
+			_, _ = stdout.Write(payload)
+		case frameExited:
+			var em exitedMsg
+			_ = json.Unmarshal(payload, &em)
+			code := em.Code
+			exitCode = &code
+		case frameError:
+			var em errorMsg
+			_ = json.Unmarshal(payload, &em)
+			if em.Fatal {
+				fatalMsg = em.Msg
+			}
+		}
+		if exitCode != nil || fatalMsg != "" {
+			break
+		}
+	}
+	// Closing conn unblocks the input goroutine's next write/read cycle;
+	// stdin Read still blocked there is that goroutine's own lifetime
+	// (process exit reaps it). Restore terminal before reporting.
+	restore()
+	if sig := sigReceived.Load(); sig != 0 {
+		return 128 + int(sig)
+	}
+	if exitCode != nil {
+		fmt.Fprintf(stderr, "\nrc: process exited (%d)\n", *exitCode)
+		return *exitCode
+	}
+	if fatalMsg != "" {
+		fmt.Fprintf(stderr, "\nrc: detached: %s\n", fatalMsg)
+		return 1
+	}
+	if detached.Load() {
+		fmt.Fprintln(stderr, "rc: detached (session keeps running)")
+		return 0
+	}
+	if termFile != nil {
+		fmt.Fprintln(stderr, "rc: detached (session keeps running)")
+		return 0
+	}
+	fmt.Fprintln(stderr, "rc: connection closed (session keeps running)")
+	return 0
+}
+
+var (
+	pasteStartMarker = []byte("\x1b[200~")
+	pasteEndMarker   = []byte("\x1b[201~")
+)
+
+// detachScanner tracks bracketed-paste regions so Ctrl+\ inside a
+// paste stays literal input; outside paste it requests detach.
+type detachScanner struct {
+	inPaste bool
+	pending []byte // possible marker prefix split across chunks
+}
+
+func (s *detachScanner) feed(chunk []byte, canDetach bool) (forward []byte, detach bool) {
+	data := append(append([]byte{}, s.pending...), chunk...)
+	s.pending = nil
+	marker := pasteStartMarker
+	if s.inPaste {
+		marker = pasteEndMarker
+	}
+	for i := 0; i < len(data); i++ {
+		if !s.inPaste && canDetach && data[i] == detachKeyByte {
+			s.pending = nil
+			return data[:i], true
+		}
+		if data[i] == 0x1b {
+			if len(data)-i >= len(marker) {
+				if string(data[i:i+len(marker)]) == string(marker) {
+					s.inPaste = !s.inPaste
+					marker = pasteEndMarker
+					if !s.inPaste {
+						marker = pasteStartMarker
+					}
+					i += len(marker) - 1
+					continue
+				}
+			} else if strings.HasPrefix(string(marker), string(data[i:])) {
+				// Possible split marker: hold from ESC onward.
+				s.pending = append([]byte{}, data[i:]...)
+				return data[:i], false
+			}
+		}
+	}
+	return data, false
+}
