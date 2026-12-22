@@ -504,3 +504,28 @@ sampled separately):
   final gate; external `cloudflared`/`sshd` are not installed or supervised by
   rc. Post-audit finalization and the final-review fixes are committed on
   `main` but NOT tagged or published yet; real-iPhone acceptance has passed.
+
+## Native-runtime triple audit follow-up (2026-12-22)
+
+- Branch `feat/native-runtime`: three independent whole-system audits
+  (agy helium xhigh, agy neon high, codex astra 6.3) all returned BLOCKED
+  with overlapping CRITICAL/HIGH findings. Reports are preserved locally
+  under `.work/reviews/native-runtime/` (untracked). Every CRITICAL/HIGH
+  claim was re-verified in code before fixing; two claims were partial
+  false positives (`opUnsubscribe` does not tear down the socket; bundle
+  version publishing is manual via `rc bundle publish` by design).
+- Fixes committed locally (no push/install): `7e6d2d0` bundle nonce
+  serialization + enroll precedence + verifier relay pinning; `4cfa143`
+  E2EE websocket admission/enrollment ordering/liveness hardening;
+  `f355dd0` keeper stop-escalation token re-verification, paste refusals,
+  VT private-CSI guards, termios Cc constants; `7f98436` strict `--pid`
+  resolution, daemon lock-before-load, `--purge` live-keeper guard, local
+  client ack pipeline.
+- Verification after fixes: `make check` green (fmt/vet/deps, tests,
+  full `-race`), `tools/ansi_browser_test.py` PASS,
+  `tools/e2ee_browser_test.py` PASS including new relay-hijack and
+  re-pair-after-revoke checks. Live unrelated sessions/unrelated sessions sessions untouched.
+- Deferred by decision: speculative performance micro-optimizations and
+  structural dead-code removal beyond the confirmed defects (see audit
+  reports); physical iPhone acceptance with the new bundle remains the
+  release gate.

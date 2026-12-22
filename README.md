@@ -1021,8 +1021,9 @@ only removes the default `~/.rc`, a direct `rc-*` child of home, or a dedicated
 `rc-*` leaf under a temporary root; custom `RC_HOME` locations elsewhere are
 refused safely (remove them manually if intended).
 
-Uninstall never terminates keeper sessions. Remove the relay config/certificate and
-DNS/firewall entries separately on the relay host.
+Uninstall never terminates keeper sessions; `--purge` refuses outright while
+verified keeper sessions exist (stop them first with `rc stop <name>`). Remove
+the relay config/certificate and DNS/firewall entries separately on the relay host.
 
 ## Development
 
