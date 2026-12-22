@@ -299,7 +299,7 @@ func TestResolveSelector(t *testing.T) {
 		mk("rc", "ffff1111eeee2222dddd3333", 1002, 2002),
 	}
 	cases := map[string]string{
-		"work":                sessions[0].Meta.SID,
+		"work":               sessions[0].Meta.SID,
 		"aaaa1111":           sessions[0].Meta.SID,
 		"1001":               sessions[0].Meta.SID,
 		"2002":               sessions[1].Meta.SID,

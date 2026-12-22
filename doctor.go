@@ -88,6 +88,16 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if cfgValid && cfg.TunnelMode == "managed" {
+		if bin, err := resolveCloudflaredBin(cfg.CloudflaredPath); err != nil {
+			r.line("FAIL", "tunnel", err.Error())
+		} else if _, err := os.Stat(cfg.TunnelConfig); err != nil {
+			r.line("FAIL", "tunnel", fmt.Sprintf("cloudflared binary %s found but tunnel_config %s unreadable: %v", bin, cfg.TunnelConfig, err))
+		} else {
+			r.line("OK", "tunnel", fmt.Sprintf("managed cloudflared %s with config %s", bin, cfg.TunnelConfig))
+		}
+	}
+
 	if cfgValid && (cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "") {
 		tlsListenAddr := cfg.TLSListen
 		if cfg.DirectListen != "" {

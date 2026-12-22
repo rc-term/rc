@@ -1586,9 +1586,12 @@ func TestDaemonDirectListenExposeGate(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/expose", map[string]bool{"enabled": true}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := getSessions(); err != nil || st != 401 {
-		t.Fatalf("enabled expose: status=%d err=%v, want 401", st, err)
-	}
+	// The gated listener rebinds from its Accept goroutine after
+	// the enable broadcast; poll briefly instead of racing it.
+	waitFor(t, 5*time.Second, func() bool {
+		st, err := getSessions()
+		return err == nil && st == 401
+	}, "direct listener serving after enable")
 	// [::] bind must be IPv6-only (V6ONLY): a raw IPv4 TCP dial to the
 	// same port must be refused at connect time. (An HTTP GET would be
 	// a false positive here: even a dual-stack bind drops the plaintext
