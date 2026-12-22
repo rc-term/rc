@@ -77,6 +77,12 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usageText)
 		return 0
 	}
+	// Internal keeper entry point: dispatched before path
+	// resolution because keepers run with a minimal environment
+	// (no HOME/RC_HOME) by design.
+	if args[0] == "__keep" {
+		return cmdKeep(args[1:], stderr)
+	}
 	paths, err := ResolvePaths()
 	if err != nil && args[0] != "version" {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
@@ -154,8 +160,6 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdUnshare(paths, args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(paths, args[1:], stdout, stderr)
-	case "__keep":
-		return cmdKeep(args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "rc: unknown command %q\n\n%s", args[0], usageText)
 		return 2

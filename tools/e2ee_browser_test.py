@@ -2,7 +2,8 @@
 """Optional dev-only browser end-to-end test for the E2EE transport mode.
 
 Not part of `make check` and not a runtime dependency: Python 3 stdlib,
-a locally installed Chrome/Chromium, tmux, and openssl (for a throwaway
+a locally installed Chrome/Chromium, a freshly built rc binary, and
+openssl (for a throwaway
 self-signed certificate). It exercises the production path end to end:
 
   verifier origin (static, TLS) -> boot.js verifies the Mac-signed
@@ -14,8 +15,8 @@ The relay proxy sits where Cloudflare Tunnel would: it terminates TLS,
 sees only ciphertext after the handshake, rewrites Host like a tunnel,
 and can be told to tamper with the bundle bytes (must be rejected).
 
-Everything is isolated (temporary RC_HOME, TMUX_TMPDIR, Chrome profile);
-live tmux servers, tunnels, DNS and credentials are never touched.
+Everything is isolated (temporary RC_HOME, Chrome profile); live
+sessions, tunnels, DNS and credentials are never touched.
 
 Usage:
     python3 tools/e2ee_browser_test.py [--keep-tmp] [--chrome PATH]
@@ -358,9 +359,8 @@ def main():
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
-    env["TMUX_TMPDIR"] = os.path.join(tmp, "tmuxdir")
+    env.pop("TMUX_TMPDIR", None)
     env["RC_HOME"] = os.path.join(tmp, "rc-home")
-    os.makedirs(env["TMUX_TMPDIR"], exist_ok=True)
     os.makedirs(env["RC_HOME"], exist_ok=True)
     os.chmod(env["RC_HOME"], 0o700)
     chrome_bin = find_chrome(args.chrome)
@@ -395,10 +395,10 @@ def main():
                    "verifier_url": verifier_url}, f)
     os.chmod(os.path.join(env["RC_HOME"], "config.json"), 0o600)
 
-    subprocess.run(["tmux", "new-session", "-d", "-s", "fixture", "-x", "120", "-y", "30"],
-                   env=env, check=True, capture_output=True)
-    subprocess.run(["tmux", "send-keys", "-t", "fixture",
-                    "echo E2E2EE_OUTPUT_MARKER", "Enter"],
+    # Native keeper session: prints the marker, then echoes input
+    # back (cat) so browser Send can be verified in the snapshot.
+    subprocess.run([rc_bin, "run", "--name", "fixture", "--detach", "--",
+                    "/bin/sh", "-c", "echo E2E2EE_OUTPUT_MARKER; exec cat"],
                    env=env, check=True, capture_output=True)
 
     log_path = os.path.join(tmp, "daemon.log")
@@ -423,7 +423,7 @@ def main():
         if not up:
             print(open(log_path).read()[-2000:])
             return 1
-        subprocess.run([rc_bin, "attach", "fixture"], env=env, check=True, capture_output=True)
+        subprocess.run([rc_bin, "share", "fixture"], env=env, check=True, capture_output=True)
 
         pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
                                   capture_output=True, text=True).stdout
@@ -469,16 +469,11 @@ def main():
                     " p.value = %s; p.dispatchEvent(new Event('input', {bubbles: true}));"
                     " document.getElementById('send').click(); return true; })()"
                     % json.dumps(canary_prompt))
-        deadline = time.time() + 15
-        pasted = False
-        while time.time() < deadline:
-            cap = subprocess.run(["tmux", "capture-pane", "-p", "-t", "fixture"],
-                                 env=env, capture_output=True, text=True).stdout
-            if "E2E2EE_PASTE_CANARY" in cap:
-                pasted = True
-                break
-            time.sleep(0.4)
-        check("e2e2ee: Send (paste+enter) reaches the tmux pane", pasted)
+        # The pasted line is echoed by cat and streamed back over
+        # the encrypted channel into the browser terminal.
+        got = wait_for(ws, "(() => { const t = document.getElementById('terminal');"
+                           " return t && t.textContent.includes('E2E2EE_PASTE_CANARY'); })()", 15)
+        check("e2e2ee: Send (paste+enter) reaches the terminal", bool(got))
 
         # Adversarial relay: flip a bundle byte. The verifier must refuse.
         proxy.tamper = True
@@ -543,7 +538,9 @@ def main():
         except Exception:
             daemon.kill()
         logf.close()
-        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+        # Stop only this test's own keeper (exact session in the
+        # isolated RC_HOME); never signal anything by name.
+        subprocess.run([rc_bin, "stop", "fixture"], env=env, capture_output=True)
         proxy.close()
         verifier_srv.shutdown()
         if not args.keep_tmp:

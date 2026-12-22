@@ -34,6 +34,18 @@ func TestCLIHelpVersionAndDispatch(t *testing.T) {
 	}
 }
 
+// Regression: __keep must dispatch before path resolution —
+// keepers run with a minimal environment (no HOME/RC_HOME), so a
+// real-binary keeper previously exited during startup.
+func TestCLIKeepDispatchBeforePaths(t *testing.T) {
+	t.Setenv("RC_HOME", "")
+	os.Unsetenv("HOME")
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"__keep"}, &out, &errOut); code != 2 {
+		t.Fatalf("__keep without HOME code=%d err=%q, want 2 (usage, not path resolution)", code, errOut.String())
+	}
+}
+
 func TestResolvePathsEnvOverrides(t *testing.T) {
 	base := shortTempDir(t)
 	home := filepath.Join(base, "home")
