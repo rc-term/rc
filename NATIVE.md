@@ -252,11 +252,13 @@ Measured (darwin/arm64, this machine):
   subset green, Linux cross-build green,
   `tools/ansi_browser_test.py` **PASS** on native keepers (parser,
   fixture rendering, streaming, select/copy, require_pop, revocation).
-- Known issue (pre-existing, not caused by this migration):
-  `tools/e2ee_browser_test.py` fails at the Noise handshake (bundle
-  loads/verifies, WS upgrade opens, connection then drops). The old
-  harness also fails at the checkpoint commit in this environment, and
-  the Go E2EE protocol suite passes; the failure is isolated to
-  bundle-JS ↔ Go responder interop in work preserved at the checkpoint.
-  Physical iPhone acceptance remains the release gate for that layer.
+- `tools/e2ee_browser_test.py` passes fully (enrollment over the
+  encrypted channel, snapshot, Send reaching the terminal, tamper
+  rejection, revocation, privacy canaries). Getting there fixed three
+  bundle-JS interop bugs preserved from the checkpoint: AES-GCM
+  associated data was appended to the plaintext instead of passed as
+  `additionalData`; X25519 `deriveBits` used the wrong params property
+  (`publicKey` instead of `public`); and the ready frame was dropped
+  by a phase race in the bundle's message pump. Physical iPhone
+  acceptance remains the release gate for the phone side.
 
