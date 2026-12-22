@@ -475,3 +475,64 @@ func TestFilterKeeperEnvStripsRC(t *testing.T) {
 		t.Fatalf("kept vars missing: %v", got)
 	}
 }
+
+// Regression: a multiline paste is refused by the keeper itself when
+// the child has bracketed-paste mode off, even if the caller's
+// snapshot check raced the mode flip.
+func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
+	k := &keeper{
+		inputQueue: make(chan []byte, 32),
+		vt:         NewVT(80, 24), // bracketed paste off by default
+	}
+	// Remote role with no local controller attached: paste path is
+	// live, so the mode refusal (not ownership) decides.
+	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
+
+	k.handlePaste(c, []byte("line1\nline2\n"))
+	select {
+	case f := <-c.out:
+		if f.typ != frameInputAck || len(f.payload) != 1 || f.payload[0] != inputAckRefusedMode {
+			t.Fatalf("multiline paste ack = %v/%v, want RefusedMode", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no ack enqueued")
+	}
+	if len(k.inputQueue) != 0 {
+		t.Fatal("refused paste reached the input queue")
+	}
+	// Single-line paste still flows when the mode is off.
+	k.handlePaste(c, []byte("one line"))
+	select {
+	case f := <-c.out:
+		if len(f.payload) != 1 || f.payload[0] != inputAckAccepted {
+			t.Fatalf("single-line paste ack = %v/%v, want Accepted", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no ack for single-line paste")
+	}
+	// Drain the single-line chunk accepted above.
+	select {
+	case <-k.inputQueue:
+	default:
+		t.Fatal("single-line paste not queued")
+	}
+	// With the mode on, multiline paste is wrapped and accepted.
+	k.vt.Write([]byte("\x1b[?2004h"))
+	k.handlePaste(c, []byte("a\nb\n"))
+	select {
+	case f := <-c.out:
+		if len(f.payload) != 1 || f.payload[0] != inputAckAccepted {
+			t.Fatalf("bracketed multiline paste ack = %v/%v, want Accepted", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no ack for bracketed paste")
+	}
+	select {
+	case data := <-k.inputQueue:
+		if string(data) != "\x1b[200~a\nb\n\x1b[201~" {
+			t.Fatalf("wrapped paste = %q", data)
+		}
+	default:
+		t.Fatal("accepted paste not queued")
+	}
+}

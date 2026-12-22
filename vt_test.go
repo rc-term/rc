@@ -297,3 +297,59 @@ func TestVTREPAmplificationBounded(t *testing.T) {
 		t.Fatalf("REP flood took %v (unbounded repeat work)", elapsed)
 	}
 }
+
+// Regression: private/intermediate-prefixed CSI forms must never run
+// as the plain operation (Kitty keyboard CSI >1u restore-cursor,
+// modifyOtherKeys CSI >4;2m). Only ?h/?l modes, DA (c), and DECXCPR
+// (?6n) keep their prefixed meaning.
+func TestVTPrivateCSIGuards(t *testing.T) {
+	v := NewVT(20, 5)
+	v.Write([]byte("abcde"))
+	v.Write([]byte("\x1b[H"))     // cursor home
+	v.Write([]byte("\x1b[>1u"))   // Kitty pop: must NOT restore cursor (no-op here)
+	v.Write([]byte("\x1b[>4;2m")) // modifyOtherKeys: must NOT set underline/dim
+	v.Write([]byte("Z"))          // lands at home, overwriting 'a'
+	got := vtSnap(t, v)
+	if !strings.HasPrefix(got, "Zbcde") {
+		t.Fatalf("private CSI moved cursor or corrupted screen: %q", got)
+	}
+	if strings.Contains(got, "\x1b[4m") || strings.Contains(got, "\x1b[2m") {
+		t.Fatalf("modifyOtherKeys leaked into SGR state: %q", got)
+	}
+	// DECXCPR ?6n answers with the DEC form ?row;colR.
+	v.Write([]byte("\x1b[2;3H\x1b[?6n"))
+	resp := v.TakeResponses()
+	if len(resp) != 1 || string(resp[0]) != "\x1b[?2;3R" {
+		t.Fatalf("DECXCPR response = %q, want [\\x1b[?2;3R]", resp)
+	}
+	// Plain 6n still answers CPR without '?'.
+	v.Write([]byte("\x1b[6n"))
+	resp = v.TakeResponses()
+	if len(resp) != 1 || string(resp[0]) != "\x1b[2;3R" {
+		t.Fatalf("CPR response = %q, want [\\x1b[2;3R]", resp)
+	}
+	// ?1000s must not save the cursor: a later plain CSI u restores
+	// the position saved by the plain CSI s, not the ?1000s point.
+	v.Write([]byte("\x1b[3;4H\x1b[s"))      // plain save at 3;4
+	v.Write([]byte("\x1b[1;1H\x1b[?1000s")) // must be ignored
+	v.Write([]byte("\x1b[u"))               // restore -> 3;4
+	v.Write([]byte("Q"))
+	got = vtSnap(t, v)
+	lines := strings.Split(got, "\n")
+	if len(lines) < 3 || !strings.HasPrefix(lines[2], "   Q") {
+		t.Fatalf("cursor restore used ?1000s save point instead of plain save: %q", got)
+	}
+	// DEC private modes still work through the guard.
+	v.Write([]byte("\x1b[?2004h"))
+	if !v.BracketedPaste() {
+		t.Fatal("?2004h stopped working through private guard")
+	}
+	// Intermediate-prefixed plain finals are ignored too.
+	v.Write([]byte("\x1b[2;1H\x1b[1 q")) // DECSCUSR form, cursor stays
+	v.Write([]byte("W"))
+	got = vtSnap(t, v)
+	lines = strings.Split(got, "\n")
+	if len(lines) < 2 || lines[1] != "W" {
+		t.Fatalf("CSI q with intermediate moved cursor: %q", got)
+	}
+}

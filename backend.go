@@ -54,6 +54,11 @@ type Backend interface {
 	Meta(ctx context.Context, id string) (backendSession, error)
 	// ResolveSelector resolves name / id / id-prefix / managed PID.
 	ResolveSelector(ctx context.Context, selector string) (backendSession, error)
+	// ResolvePID resolves an explicit --pid selector. It matches a
+	// managed child PID or a keeper PID only (never a session name),
+	// and refuses cross-kind ambiguity: a pid that is one session's
+	// child and another's keeper matches neither.
+	ResolvePID(ctx context.Context, pid int) (backendSession, error)
 	// Snapshot renders styled text (SGR-only escapes) for a session.
 	Snapshot(ctx context.Context, id string, maxLines, maxBytes int) (Snapshot, error)
 	// PasteText delivers text as one atomic input unit. Callers have
@@ -121,6 +126,39 @@ func resolveBackendSelector(sessions []backendSession, selector string) (backend
 		if len(matches) > 1 {
 			return backendSession{}, fmt.Errorf("%w: pid %d matches multiple sessions", errAmbiguousSession, pid)
 		}
+	}
+	return backendSession{}, errSessionNotFound
+}
+
+// resolvePIDSelector is the strict explicit-PID resolution shared
+// by ResolvePID implementations. Exactly one child-PID match and/or
+// exactly one keeper-PID match; if both kinds match different
+// sessions the pid is ambiguous and resolves to neither.
+func resolvePIDSelector(sessions []backendSession, pid int) (backendSession, error) {
+	var child, keeper *backendSession
+	nChild, nKeeper := 0, 0
+	for i := range sessions {
+		s := &sessions[i]
+		if s.ChildPID == pid {
+			nChild++
+			child = s
+		}
+		if s.KeeperPID == pid {
+			nKeeper++
+			keeper = s
+		}
+	}
+	if nChild > 1 || nKeeper > 1 {
+		return backendSession{}, fmt.Errorf("%w: pid %d matches multiple sessions", errAmbiguousSession, pid)
+	}
+	if child != nil && keeper != nil && child.ID != keeper.ID {
+		return backendSession{}, fmt.Errorf("%w: pid %d is the child of one session and the keeper of another", errAmbiguousSession, pid)
+	}
+	if child != nil {
+		return *child, nil
+	}
+	if keeper != nil {
+		return *keeper, nil
 	}
 	return backendSession{}, errSessionNotFound
 }

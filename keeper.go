@@ -52,6 +52,7 @@ type keeper struct {
 	listener  net.Listener
 	stopOnce  sync.Once
 	doneOnce  sync.Once
+	childDone chan struct{} // closed when the child Wait returns
 	exited    chan struct{}
 	exitCode  int
 	drainDone chan struct{}
@@ -247,6 +248,7 @@ func startKeeperProcess(dir string) (*keeper, error) {
 		conns:    make(map[*kconn]struct{}),
 		listener: ln, exited: make(chan struct{}), drainDone: make(chan struct{}),
 		inputQueue: make(chan []byte, 32), inputDone: make(chan struct{}),
+		childDone: make(chan struct{}),
 	}
 	k.meta = sessionMeta{
 		V: 1, SID: sid, Name: lc.Name, Command: filepath.Base(lc.Command),
@@ -255,7 +257,17 @@ func startKeeperProcess(dir string) (*keeper, error) {
 		Created: time.Now().Unix(), Cols: cols, Rows: rows,
 		Attached: 0, Proto: keeperProto,
 	}
-	k.writeMeta(true)
+	if err := k.writeMetaErr(true); err != nil {
+		// An undiscoverable keeper must not report startup success:
+		// stop the exact child just spawned and fail startup so the
+		// launcher cleans up instead of substituting in-memory meta.
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		pair.master.Close()
+		pair.slave.Close()
+		ln.Close()
+		return nil, fmt.Errorf("write session metadata: %w", err)
+	}
 	return k, nil
 }
 
@@ -385,6 +397,7 @@ func (k *keeper) run() int {
 	}()
 
 	code := <-waitCh
+	close(k.childDone)
 	k.mu.Lock()
 	k.childExited = true
 	k.exitCodeVal = code
@@ -590,21 +603,34 @@ func (k *keeper) initiateStop() {
 
 func (k *keeper) escalateStop() {
 	pid := k.meta.ChildPID
-	if pid <= 1 {
+	if pid <= 1 || k.meta.ChildStarted == 0 {
 		return
 	}
 	// Never signal a process group whose leader identity no longer
 	// verifies (PID-reuse guard; a token of 0 means the child was
 	// already gone when recorded, so there is nothing to signal).
-	if k.meta.ChildStarted == 0 || pidStartToken(pid) != k.meta.ChildStarted {
+	// Identity is re-verified before EVERY signal: the leader may
+	// exit and its PID be recycled during the escalation waits, and
+	// a stale-token group kill would hit an unrelated process group.
+	// Once the leader is reaped the group can no longer be verified,
+	// so escalation stops there; remaining group members still get
+	// SIGHUP from the kernel when this keeper closes the PTY master.
+	verified := func() bool { return pidStartToken(pid) == k.meta.ChildStarted }
+	if !verified() {
 		return
 	}
 	killGroup(pid, syscall.SIGHUP)
-	if waitExited(k.exited, 3*time.Second) {
+	if waitExited(k.childDone, 3*time.Second) {
+		return
+	}
+	if !verified() {
 		return
 	}
 	killGroup(pid, syscall.SIGTERM)
-	if waitExited(k.exited, 2*time.Second) {
+	if waitExited(k.childDone, 2*time.Second) {
+		return
+	}
+	if !verified() {
 		return
 	}
 	killGroup(pid, syscall.SIGKILL)
@@ -882,26 +908,47 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 			status = inputAckRefusedOwned
 		}
 	}
-	if status == inputAckAccepted && bracketed {
-		wrapped := make([]byte, 0, len(data)+12)
-		wrapped = append(wrapped, []byte("\x1b[200~")...)
-		wrapped = append(wrapped, data...)
-		wrapped = append(wrapped, []byte("\x1b[201~")...)
-		data = wrapped
-	}
 	if status == inputAckAccepted {
-		// Defense in depth: the wrap above must never be broken
-		// out of by marker bytes in the payload itself (the server
-		// validates too, but the keeper is the last line).
-		if bytes.Contains(payload, pasteStartMarker) || bytes.Contains(payload, pasteEndMarker) {
+		// Defense in depth, keeper is the last line: the wrap
+		// below must never be broken out of by marker bytes in
+		// the payload itself, and a genuinely multiline paste
+		// must not be delivered raw when the child turned
+		// bracketed-paste mode off after the caller's snapshot
+		// check (that would submit it line by line). A single
+		// trailing newline is the ordinary paste+submit shape
+		// and stays allowed; the server applies its stricter
+		// any-newline rule on top for remote callers.
+		switch {
+		case bytes.Contains(payload, pasteStartMarker) || bytes.Contains(payload, pasteEndMarker):
 			status = inputAckRefusedPaste
-		} else if !k.enqueueInputLocked(data) {
-			status = inputAckRefusedFull
+		case !bracketed && isMultilinePaste(payload):
+			status = inputAckRefusedMode
+		default:
+			if bracketed {
+				wrapped := make([]byte, 0, len(data)+12)
+				wrapped = append(wrapped, []byte("\x1b[200~")...)
+				wrapped = append(wrapped, data...)
+				wrapped = append(wrapped, []byte("\x1b[201~")...)
+				data = wrapped
+			}
+			if !k.enqueueInputLocked(data) {
+				status = inputAckRefusedFull
+			}
 		}
 	}
 	k.inputMu.Unlock()
 	k.vtMu.Unlock()
 	c.enqueue(frameInputAck, []byte{status})
+}
+
+// isMultilinePaste reports whether payload would submit more than
+// one line when delivered raw: a newline anywhere except a single
+// trailing one (the paste+submit shape).
+func isMultilinePaste(payload []byte) bool {
+	if n := len(payload); n > 0 && payload[n-1] == '\n' {
+		payload = payload[:n-1]
+	}
+	return bytes.ContainsAny(payload, "\n\r")
 }
 
 func (k *keeper) handleSnapshotReq(c *kconn, payload []byte) {
@@ -984,7 +1031,12 @@ func (k *keeper) applyResizeLocked(c *kconn, cols, rows int) {
 	k.writeMeta(false)
 }
 
-func (k *keeper) writeMeta(force bool) {
+func (k *keeper) writeMeta(force bool) { _ = k.writeMetaErr(force) }
+
+// writeMetaErr persists session metadata atomically. The initial
+// startup write must surface errors (see startKeeperProcess);
+// throttled/periodic writes stay fire-and-forget via writeMeta.
+func (k *keeper) writeMetaErr(force bool) error {
 	k.metaMu.Lock()
 	defer k.metaMu.Unlock()
 	now := time.Now()
@@ -999,7 +1051,7 @@ func (k *keeper) writeMeta(force bool) {
 				k.writeMeta(true)
 			})
 		}
-		return
+		return nil
 	}
 	if k.metaTimer != nil {
 		k.metaTimer.Stop()
@@ -1010,23 +1062,25 @@ func (k *keeper) writeMeta(force bool) {
 	k.mu.Unlock()
 	data, err := json.Marshal(meta)
 	if err != nil {
-		return
+		return err
 	}
 	tmp := filepath.Join(k.dir, ".meta.tmp")
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		return err
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		return
+		return err
 	}
 	_ = f.Chmod(0o600)
 	_ = f.Sync()
 	f.Close()
-	if err := os.Rename(tmp, filepath.Join(k.dir, metaFileName())); err == nil {
-		k.metaLastWrite = now
+	if err := os.Rename(tmp, filepath.Join(k.dir, metaFileName())); err != nil {
+		return err
 	}
+	k.metaLastWrite = now
+	return nil
 }
 
 // ---- launcher (rc run side) ----

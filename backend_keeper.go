@@ -20,8 +20,9 @@ type KeeperBackend struct {
 	RunDir    string
 	OpTimeout time.Duration
 
-	mu    sync.Mutex
-	conns map[string]*keeperCachedConn
+	mu     sync.Mutex
+	conns  map[string]*keeperCachedConn
+	closed bool
 }
 
 type keeperCachedConn struct {
@@ -43,6 +44,7 @@ func (b *KeeperBackend) Timeout() time.Duration { return b.timeout() }
 func (b *KeeperBackend) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.closed = true
 	for _, c := range b.conns {
 		c.conn.Close()
 	}
@@ -127,12 +129,31 @@ func (b *KeeperBackend) ResolveSelector(ctx context.Context, selector string) (b
 	return b.Meta(ctx, sess.ID)
 }
 
+// ResolvePID resolves an explicit --pid selector strictly (see the
+// Backend contract): child-PID or keeper-PID match only, with
+// cross-kind ambiguity refused.
+func (b *KeeperBackend) ResolvePID(ctx context.Context, pid int) (backendSession, error) {
+	list, err := b.List(ctx)
+	if err != nil {
+		return backendSession{}, err
+	}
+	sess, err := resolvePIDSelector(list, pid)
+	if err != nil {
+		return backendSession{}, err
+	}
+	return b.Meta(ctx, sess.ID)
+}
+
 // cachedConn returns (dialing if needed) the per-session remote
 // conn. Dial+hello happen outside b.mu so one slow keeper cannot
 // stall every other session; the hello ack is bound to the
 // discovered identity (SID + keeper PID) before caching.
 func (b *KeeperBackend) cachedConn(sess discoveredSession) (*keeperCachedConn, error) {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: backend closed", errBackendUnavailable)
+	}
 	if b.conns == nil {
 		b.conns = make(map[string]*keeperCachedConn)
 	}
@@ -160,6 +181,11 @@ func (b *KeeperBackend) cachedConn(sess discoveredSession) (*keeperCachedConn, e
 	}
 	c := &keeperCachedConn{conn: conn, sid: sess.Meta.SID, sock: sess.SocketPath}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		conn.Close()
+		return nil, fmt.Errorf("%w: backend closed", errBackendUnavailable)
+	}
 	if existing, ok := b.conns[sess.Meta.SID]; ok {
 		b.mu.Unlock()
 		conn.Close()
@@ -347,6 +373,8 @@ func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSessi
 				return errors.New("keeper input queue full; retry")
 			case inputAckRefusedPaste:
 				return errors.New("bracketed-paste markers not allowed in text")
+			case inputAckRefusedMode:
+				return errors.New("multiline paste refused: terminal paste mode changed")
 			default:
 				return errors.New("keeper refused input (role)")
 			}

@@ -15,10 +15,11 @@ func termMakeRaw(tio *syscall.Termios) {
 	tio.Cflag &^= syscall.CSIZE | syscall.PARENB
 	tio.Cflag |= syscall.CS8
 	tio.Lflag &^= syscall.ECHO | syscall.ICANON | syscall.IEXTEN | syscall.ISIG
-	// Cc indices: VTIME=5, VMIN=6 (POSIX order on Darwin and Linux).
-	if len(tio.Cc) > 6 {
-		tio.Cc[5] = 0 // VTIME
-		tio.Cc[6] = 1 // VMIN
+	// VMIN/VTIME indices differ per OS (Darwin 16/17, Linux 6/5);
+	// use the syscall constants, never hard-coded slots.
+	if len(tio.Cc) > syscall.VMIN && len(tio.Cc) > syscall.VTIME {
+		tio.Cc[syscall.VTIME] = 0
+		tio.Cc[syscall.VMIN] = 1
 	}
 }
 

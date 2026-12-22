@@ -892,6 +892,34 @@ func (v *VT) dispatchCSI(final byte) {
 	segs := v.csiSegments()
 	params := flattenSegs(segs)
 	n1 := paramOr(params, 0, 1)
+	// Private ('?', '>', '<', '=') and intermediate-prefixed forms
+	// of most finals are different operations (Kitty keyboard
+	// CSI >…u / <…u, modifyOtherKeys CSI >4;2m) or undefined —
+	// never execute them as the plain operation. Only the
+	// handlers that explicitly distinguish prefixes may run:
+	// DEC modes (?h/?l), device attributes (c), and DECXCPR (?6n).
+	if v.csiPriv != 0 || len(v.csiInter) != 0 {
+		noInter := len(v.csiInter) == 0
+		switch final {
+		case 'h':
+			if noInter && v.csiPriv == '?' {
+				v.setModes(params, true)
+			}
+		case 'l':
+			if noInter && v.csiPriv == '?' {
+				v.setModes(params, false)
+			}
+		case 'c':
+			if noInter {
+				v.answerDeviceAttrs(params)
+			}
+		case 'n':
+			if noInter && v.csiPriv == '?' && paramOr(params, 0, 0) == 6 {
+				v.queueResponse([]byte(fmt.Sprintf("\x1b[?%d;%dR", v.cy+1, v.cx+1)))
+			}
+		}
+		return
+	}
 	switch final {
 	case '@':
 		v.insertCells(v.cx, v.cy, n1)

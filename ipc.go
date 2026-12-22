@@ -57,6 +57,7 @@ const (
 	inputAckRefusedRole  = 2
 	inputAckRefusedFull  = 3 // bounded input queue full; nothing dropped silently
 	inputAckRefusedPaste = 4 // payload contains bracketed-paste markers
+	inputAckRefusedMode  = 5 // multiline paste but bracketed-paste mode turned off
 )
 
 var keeperSIDRe = regexp.MustCompile(`^[0-9a-f]{24}$`)

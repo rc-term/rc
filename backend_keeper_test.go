@@ -250,3 +250,38 @@ func TestKeeperBackendPasteMarkerRefused(t *testing.T) {
 		t.Fatalf("clean paste after refusal: %v", err)
 	}
 }
+
+// Regression: explicit --pid resolution is strict. A pid that is one
+// session's child and another's keeper is ambiguous and matches
+// neither; a session merely named like a number is never matched.
+func TestResolvePIDSelectorKinds(t *testing.T) {
+	sessions := []backendSession{
+		{ID: "aaaaaaaaaaaaaaaaaaaaaaaa", Name: "alpha", ChildPID: 1111, KeeperPID: 2222},
+		{ID: "bbbbbbbbbbbbbbbbbbbbbbbb", Name: "beta", ChildPID: 2222, KeeperPID: 3333},
+		{ID: "cccccccccccccccccccccccc", Name: "4444", ChildPID: 5555, KeeperPID: 6666},
+	}
+	if _, err := resolvePIDSelector(sessions, 2222); err == nil {
+		t.Fatal("cross-kind pid 2222 (alpha keeper, beta child) resolved; want ambiguity refusal")
+	}
+	got, err := resolvePIDSelector(sessions, 3333)
+	if err != nil || got.Name != "beta" {
+		t.Fatalf("keeper pid 3333 = %v/%v, want beta", got.Name, err)
+	}
+	got, err = resolvePIDSelector(sessions, 5555)
+	if err != nil || got.Name != "4444" {
+		t.Fatalf("child pid 5555 = %v/%v, want session named 4444", got.Name, err)
+	}
+	if _, err := resolvePIDSelector(sessions, 4444); err == nil {
+		t.Fatal("pid 4444 matched a session by name; want not-found")
+	}
+}
+
+// Regression: a closed KeeperBackend must not resurrect connections.
+func TestKeeperBackendClosedRefusesConns(t *testing.T) {
+	b := &KeeperBackend{RunDir: t.TempDir()}
+	b.Close()
+	sess := discoveredSession{Meta: sessionMeta{SID: "aaaaaaaaaaaaaaaaaaaaaaaa", KeeperPID: 1}}
+	if _, err := b.cachedConn(sess); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("cachedConn after Close = %v, want closed error", err)
+	}
+}
