@@ -353,3 +353,54 @@ func TestVTPrivateCSIGuards(t *testing.T) {
 		t.Fatalf("CSI q with intermediate moved cursor: %q", got)
 	}
 }
+
+// Regression: mode 1049 saves/restores the main-screen cursor and
+// margins independently of ESC 7 saves made inside the alternate
+// screen; UTF-8 C1 string introducers are consumed, not printed;
+// ESC % G is swallowed; emoji blocks are wide.
+func TestVTAltSaveMarginsAndC1(t *testing.T) {
+	v := NewVT(20, 6)
+	v.Write([]byte("prompt> "))
+	// Main-screen save point via 1049 entry at cols 9..10 (after "prompt> ").
+	v.Write([]byte("\x1b[?1049h"))
+	v.Write([]byte("\x1b[3;5H\x1b7")) // move + save INSIDE alt (must not clobber 1049 save)
+	v.Write([]byte("\x1b[2;4r"))      // alt margins 2..4; must not leak to main on exit
+	if v.scrollTop != 1 || v.scrollBot != 3 {
+		t.Fatalf("alt margins not active inside alt: top=%d bot=%d", v.scrollTop, v.scrollBot)
+	}
+	v.Write([]byte("\x1b[?1049l"))
+	if v.scrollTop != 0 || v.scrollBot != 5 {
+		t.Fatalf("alt margins leaked to main screen: top=%d bot=%d, want 0/5", v.scrollTop, v.scrollBot)
+	}
+	v.Write([]byte("X")) // lands at the 1049-saved main position (end of "prompt> ")
+	got := vtSnap(t, v)
+	if !strings.HasPrefix(got, "prompt> X") {
+		t.Fatalf("1049 exit did not restore main cursor: %q", got)
+	}
+	// C1 APC/DCS bodies (UTF-8 encoded U+009F / U+0090) are consumed.
+	v2 := NewVT(20, 4)
+	v2.Write([]byte("ab\xc2\x9fsecret\xc2\x9cc\xd0\x90d")) // APC...ST then c, DCS-ish bytes, d
+	got2 := vtSnap(t, v2)
+	if strings.Contains(got2, "secret") {
+		t.Fatalf("C1 APC body leaked onto grid: %q", got2)
+	}
+	// ESC % G swallowed (reset sequence).
+	v3 := NewVT(20, 4)
+	v3.Write([]byte("x\x1b%Gy"))
+	if got3 := vtSnap(t, v3); !strings.HasPrefix(got3, "xy") {
+		t.Fatalf("ESC %% G not swallowed: %q", got3)
+	}
+	// Emoji presentation blocks are wide: ✅ (U+2705) takes 2 cells.
+	v4 := NewVT(10, 3)
+	v4.Write([]byte("a✅b"))
+	got4 := vtSnap(t, v4)
+	if !strings.HasPrefix(got4, "a✅b") {
+		t.Fatalf("wide emoji rendering broken: %q", got4)
+	}
+	v4.Write([]byte("\x1b[6n"))
+	resp := v4.TakeResponses()
+	// 'a'(1) + ✅(2) + 'b'(1) => cursor at col 5 (1-based report 1;5).
+	if len(resp) != 1 || string(resp[0]) != "\x1b[1;5R" {
+		t.Fatalf("cursor after wide emoji = %q, want CPR 1;5", resp)
+	}
+}

@@ -60,6 +60,8 @@ type savedCursor struct {
 	wrapPend  bool
 	charsetG1 bool
 	g0, g1    int
+	scrollTop int
+	scrollBot int
 }
 
 type vtState int
@@ -100,7 +102,6 @@ type VT struct {
 	scrollTop   int
 	scrollBot   int
 	lastChar    string
-	lastWidth   int
 
 	state       vtState
 	pending     []byte // incomplete UTF-8 tail in ground state
@@ -111,6 +112,11 @@ type VT struct {
 	csiPriv     byte // '?', '>', '=', '<' or 0
 	oscEsc      bool
 	responses   [][]byte
+	// Reusable CSI parse scratch (dispatch is synchronous, so
+	// no retention hazards): avoids per-sequence allocations on
+	// the cursor-move/SGR hot path.
+	segScratch  [][]int
+	flatScratch []int
 
 	scrollCapLines int
 }
@@ -302,6 +308,15 @@ func (v *VT) groundStep(data []byte) int {
 		v.oscEsc = false
 		return size
 	}
+	// C1 string introducers (DCS/SOS/PM/APC): consume the string
+	// body like the ESC-prefixed forms instead of printing it.
+	if r == 0x90 || r == 0x98 || r == 0x9E || r == 0x9F {
+		v.state = vtStr
+		return size
+	}
+	if r == 0x9C { // ST: stray terminator, ignore
+		return size
+	}
 	v.putRune(r)
 	return size
 }
@@ -375,16 +390,10 @@ func (v *VT) putRune(r rune) {
 		v.setCell(v.cx+1, v.cy, vtCell{text: "", width: 0, sgr: v.sgr})
 	}
 	v.lastChar = text
-	v.lastWidth = w
 	v.cx += w
 	if v.cx >= v.cols {
 		v.cx = v.cols - 1
 		v.wrapPending = v.autowrap
-		if w == 2 && v.cx == v.cols-2 {
-			// Wide char filled the last two cells; xterm keeps the
-			// cursor on the last cell with wrap pending.
-			v.cx = v.cols - 1
-		}
 	}
 }
 
@@ -425,6 +434,10 @@ func isUnicodeControl(r rune) bool {
 		return true
 	case r >= 0x2066 && r <= 0x206F:
 		return true
+	case r == 0x200B, r == 0xE0001, (r >= 0xE0020 && r <= 0xE007F):
+		// Zero-width space and Unicode tag characters: invisible
+		// smuggling vectors with no rendering purpose here.
+		return true
 	}
 	return false
 }
@@ -451,7 +464,9 @@ func isWideRune(r rune) bool {
 	case r < 0x1100:
 		return false
 	case r <= 0x115F, // Hangul Jamo
-		r == 0x2329, r == 0x232A,
+		r == 0x231A, r == 0x231B, r == 0x2329, r == 0x232A,
+		r >= 0x23E9 && r <= 0x23EC, r == 0x23F0, r == 0x23F3,
+		r >= 0x2600 && r <= 0x27BF, // Miscellaneous Symbols + Dingbats (emoji presentation)
 		r >= 0x2E80 && r <= 0x303E,
 		r >= 0x3040 && r <= 0xA4CF,
 		r >= 0xAC00 && r <= 0xD7A3,
@@ -460,8 +475,7 @@ func isWideRune(r rune) bool {
 		r >= 0xFE30 && r <= 0xFE6F,
 		r >= 0xFF00 && r <= 0xFF60,
 		r >= 0xFFE0 && r <= 0xFFE6,
-		r >= 0x1F300 && r <= 0x1F64F,
-		r >= 0x1F900 && r <= 0x1F9FF,
+		r >= 0x1F000 && r <= 0x1FAFF, // supplementary emoji planes (Mahjong..Symbols Extended-A)
 		r >= 0x20000 && r <= 0x2FFFD,
 		r >= 0x30000 && r <= 0x3FFFD:
 		return true
@@ -558,7 +572,9 @@ func (v *VT) scrollUpRegion(top, bot, n int) {
 	toScrollback := top == 0 && bot == v.rows-1 && v.alt == nil
 	for i := 0; i < n; i++ {
 		if toScrollback {
-			v.pushScrollback(v.screen[top])
+			// Transfer the row: the shift below overwrites its
+			// header slot, so no copy is needed.
+			v.pushScrollbackOwned(v.screen[top])
 		}
 		copy(v.screen[top:bot], v.screen[top+1:bot+1])
 		botLine := newLineCells(v.cols, v.sgr)
@@ -595,12 +611,21 @@ func (v *VT) pushScrollback(line []vtCell) {
 	v.trimScrollback()
 }
 
+// pushScrollbackOwned transfers ownership of line (no copy);
+// the caller must not reuse the slice afterwards.
+func (v *VT) pushScrollbackOwned(line []vtCell) {
+	v.scroll = append(v.scroll, line)
+	v.scrollCells += len(line)
+	v.trimScrollback()
+}
+
 func (v *VT) trimScrollback() {
 	for len(v.scroll) > v.scrollCapLines || v.scrollCells > vtMaxScrollbackCells {
 		if len(v.scroll) == 0 {
 			break
 		}
 		v.scrollCells -= len(v.scroll[0])
+		v.scroll[0] = nil // do not pin evicted rows in the backing array
 		v.scroll = v.scroll[1:]
 	}
 	if len(v.scroll) == 0 {
@@ -625,6 +650,12 @@ func (v *VT) escStep(b byte) {
 		v.csiPriv = b // remember which set is designated
 	case '#':
 		v.state = vtHash
+	case '%':
+		// ESC % X selects UTF-8 mode (emitted by `reset`); the
+		// following byte is the selector, consumed silently via
+		// the charset-designation path (no g0/g1 assignment).
+		v.state = vtCharset
+		v.csiPriv = '%'
 	case '7':
 		v.saveCursor()
 		v.state = vtGround
@@ -674,16 +705,16 @@ func (v *VT) decaln() {
 	}
 }
 
-func (v *VT) saveCursor() {
-	v.saved = savedCursor{
+func (v *VT) snapshotCursor() savedCursor {
+	return savedCursor{
 		x: v.cx, y: v.cy, sgr: v.sgr, origin: v.originMode,
 		autowrap: v.autowrap, wrapPend: v.wrapPending,
 		charsetG1: v.g1Active, g0: v.g0, g1: v.g1,
+		scrollTop: v.scrollTop, scrollBot: v.scrollBot,
 	}
 }
 
-func (v *VT) restoreCursor() {
-	s := v.saved
+func (v *VT) applySavedCursor(s savedCursor) {
 	v.cx = clampInt(s.x, 0, v.cols-1)
 	v.cy = clampInt(s.y, 0, v.rows-1)
 	v.sgr = s.sgr
@@ -692,6 +723,16 @@ func (v *VT) restoreCursor() {
 	v.wrapPending = s.wrapPend
 	v.g1Active = s.charsetG1
 	v.g0, v.g1 = s.g0, s.g1
+	v.scrollTop, v.scrollBot = s.scrollTop, s.scrollBot
+	v.clampCursor()
+}
+
+func (v *VT) saveCursor() {
+	v.saved = v.snapshotCursor()
+}
+
+func (v *VT) restoreCursor() {
+	v.applySavedCursor(v.saved)
 }
 
 func clampInt(x, lo, hi int) int {
@@ -711,13 +752,14 @@ func (v *VT) fullReset() {
 
 func (v *VT) enterAlt(saveCursor bool) {
 	if v.alt != nil {
-		if saveCursor {
-			v.saveCursor()
-		}
 		return
 	}
 	if saveCursor {
-		v.saveCursor()
+		// Mode 1049: the main-screen cursor/margins save lives
+		// in savedAlt, independent of ESC 7 saves inside the
+		// alternate screen (which write v.saved).
+		v.savedAlt = v.snapshotCursor()
+		v.scrollTop, v.scrollBot = 0, v.rows-1
 	}
 	v.mainScr = v.screen
 	v.alt = newGrid(v.cols, v.rows)
@@ -732,7 +774,7 @@ func (v *VT) exitAlt(restoreCursor bool) {
 	v.alt = nil
 	v.mainScr = nil
 	if restoreCursor {
-		v.restoreCursor()
+		v.applySavedCursor(v.savedAlt)
 	}
 }
 
@@ -815,49 +857,66 @@ func (v *VT) csiStep(b byte) {
 // csiSegments parses params as ';'-separated segments, each a list of
 // ':'-separated subparams (-1 = missing). Leading private byte excluded.
 func (v *VT) csiSegments() [][]int {
-	s := string(v.csiParam)
-	if v.csiPriv != 0 {
-		s = string(v.csiParam) // private byte never stored in csiParam
-	}
-	if s == "" {
+	if len(v.csiParam) == 0 {
 		return nil
 	}
-	var segs [][]int
-	for _, seg := range strings.Split(s, ";") {
+	segs := v.segScratch
+	idx := 0
+	start := 0
+	for i := 0; i <= len(v.csiParam); i++ {
+		if i < len(v.csiParam) && v.csiParam[i] != ';' {
+			continue
+		}
 		var subs []int
-		for _, p := range strings.Split(seg, ":") {
-			if p == "" {
-				subs = append(subs, -1)
+		if idx < len(segs) {
+			subs = segs[idx][:0]
+		}
+		subStart := start
+		for j := start; j <= i; j++ {
+			if j < i && v.csiParam[j] != ':' {
 				continue
 			}
-			n := 0
-			ok := true
-			for _, c := range p {
-				if c < '0' || c > '9' {
-					ok = false
-					break
-				}
-				n = n*10 + int(c-'0')
-				if n > 100000 {
-					n = 100000
-				}
-			}
-			if !ok {
+			tok := v.csiParam[subStart:j]
+			if len(tok) == 0 {
 				subs = append(subs, -1)
 			} else {
+				n := 0
+				ok := true
+				for _, c := range tok {
+					if c < '0' || c > '9' {
+						ok = false
+						break
+					}
+					n = n*10 + int(c-'0')
+					if n > 100000 {
+						n = 100000
+					}
+				}
+				if !ok {
+					n = -1
+				}
 				subs = append(subs, n)
 			}
+			subStart = j + 1
 		}
-		segs = append(segs, subs)
+		if idx < len(segs) {
+			segs[idx] = subs
+		} else {
+			segs = append(segs, subs)
+		}
+		idx++
+		start = i + 1
 	}
-	return segs
+	v.segScratch = segs
+	return segs[:idx]
 }
 
-func flattenSegs(segs [][]int) []int {
-	var out []int
+func (v *VT) flattenSegs(segs [][]int) []int {
+	out := v.flatScratch[:0]
 	for _, s := range segs {
 		out = append(out, s...)
 	}
+	v.flatScratch = out
 	return out
 }
 
@@ -890,7 +949,7 @@ func (v *VT) originRow(r int) int {
 
 func (v *VT) dispatchCSI(final byte) {
 	segs := v.csiSegments()
-	params := flattenSegs(segs)
+	params := v.flattenSegs(segs)
 	n1 := paramOr(params, 0, 1)
 	// Private ('?', '>', '<', '=') and intermediate-prefixed forms
 	// of most finals are different operations (Kitty keyboard
@@ -1020,8 +1079,9 @@ func (v *VT) dispatchCSI(final byte) {
 				n1 = v.repBudget
 			}
 			v.repBudget -= n1
+			r := []rune(v.lastChar)[0]
 			for i := 0; i < n1; i++ {
-				v.putRune([]rune(v.lastChar)[0])
+				v.putRune(r)
 			}
 		}
 	case 'c':
@@ -1274,7 +1334,7 @@ func extColor(args []int) vtColor {
 		// the short 38:2:r:g:b. Four values after the mode means
 		// the first is the colorspace id and must be skipped.
 		rest := args[1:]
-		if len(rest) == 4 {
+		if len(rest) >= 4 {
 			rest = rest[1:]
 		}
 		return vtColor{kind: 3, r: uint8(clampInt(rest[0], 0, 255)), g: uint8(clampInt(rest[1], 0, 255)), b: uint8(clampInt(rest[2], 0, 255))}
@@ -1515,7 +1575,9 @@ func (v *VT) Resize(cols, rows int) {
 			shifted = append(shifted, newLineCells(cols, vtSGR{}))
 		}
 		v.screen = shifted
-	} else {
+	} else if v.alt == nil {
+		// In alt mode v.screen aliases v.alt and is resized once
+		// below; resizing here too would redo the same grid.
 		v.screen = resizeGrid(v.screen)
 	}
 	if v.alt != nil {
