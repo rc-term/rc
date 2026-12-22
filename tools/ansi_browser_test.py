@@ -4,11 +4,12 @@
 Not part of `make check` and not a runtime dependency: Python 3 stdlib plus
 a locally installed Chrome/Chromium. It verifies the production parser in
 web/app.js by extracting that exact code section and evaluating it in the
-browser, then exercises the real daemon + private tmux end to end (styled
+browser, then exercises the real daemon + native keeper sessions end to
+end (styled
 spans, hostile sequences rendered as inert text, no injected elements).
 
-It runs fully isolated environments (temporary RC_HOME, TMUX_TMPDIR and
-Chrome profile) and never touches live tmux servers, tunnels or devices.
+It runs fully isolated environments (temporary RC_HOME and Chrome
+profile) and never touches live sessions, tunnels or devices.
 
 Usage:
     python3 tools/ansi_browser_test.py [--parser-only] [--keep-tmp]
@@ -355,7 +356,7 @@ def isolated_env(tmp, extra=None, sub=""):
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
-    env["TMUX_TMPDIR"] = os.path.join(tmp, sub + "tmuxdir")
+    env.pop("TMUX_TMPDIR", None)
     env["RC_HOME"] = os.path.join(tmp, sub + "rc-home")
     if extra:
         env.update(extra)
@@ -380,7 +381,6 @@ def e2e_fixture(path):
 
 def run_e2e(tmp, repo):
     env = isolated_env(tmp)
-    os.makedirs(env["TMUX_TMPDIR"], exist_ok=True)
     os.makedirs(env["RC_HOME"], exist_ok=True)
     os.chmod(env["RC_HOME"], 0o700)
     port = free_port()
@@ -394,7 +394,11 @@ def run_e2e(tmp, repo):
 
     fixture = os.path.join(tmp, "fixture.txt")
     e2e_fixture(fixture)
-    subprocess.run(["tmux", "new-session", "-d", "-s", "fixture", "-x", "208", "-y", "50"],
+    # cat prints the fixture then stays alive echoing stdin, so the
+    # keeper session persists for snapshot reads (a bare cat would
+    # exit and take the session with it).
+    subprocess.run([rc_bin, "run", "--name", "fixture", "--detach", "--",
+                    "/bin/sh", "-c", 'cat "$1"; exec cat', "rc-fixture", fixture],
                    env=env, check=True, capture_output=True)
     daemon = subprocess.Popen([rc_bin, "daemon"], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -413,9 +417,7 @@ def run_e2e(tmp, repo):
             except Exception:
                 time.sleep(0.2)
         check("e2e: daemon starts isolated", up)
-        subprocess.run([rc_bin, "attach", "fixture"], env=env, check=True, capture_output=True)
-        subprocess.run(["tmux", "send-keys", "-t", "fixture", "cat " + fixture, "Enter"],
-                       env=env, check=True, capture_output=True)
+        subprocess.run([rc_bin, "share", "fixture"], env=env, check=True, capture_output=True)
         time.sleep(0.6)
 
         pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
@@ -443,7 +445,10 @@ def run_e2e(tmp, repo):
                 daemon.wait(timeout=5)
             except Exception:
                 daemon.kill()
-            subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+            # Stop only this harness's own keepers (exact names in
+            # the isolated RC_HOME); never signal by process name.
+            for nm in ("fixture", "streamer"):
+                subprocess.run([rc_bin, "stop", nm], env=env, capture_output=True)
 
         return port, token, stop, env, rc_bin
     except Exception:
@@ -452,7 +457,7 @@ def run_e2e(tmp, repo):
             daemon.wait(timeout=5)
         except Exception:
             daemon.kill()
-        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+        subprocess.run([rc_bin, "stop", "fixture"], env=env, capture_output=True)
         raise
 
 
@@ -547,13 +552,12 @@ def api_get_json(port, token, path):
 
 def run_stream_checks(ws, port, token, env, rc_bin):
     """Select & Copy mode against a continuously streaming pane."""
-    subprocess.run(["tmux", "new-session", "-d", "-s", "streamer", "-x", "100", "-y", "30"],
+    subprocess.run([rc_bin, "run", "--name", "streamer", "--detach", "--",
+                    "/bin/sh", "-c",
+                    "i=1; while [ $i -le 260 ]; do echo STREAM-LINE-$i; i=$((i+1)); done; "
+                    "while true; do echo STREAM-LINE-$i; i=$((i+1)); sleep 0.5; done"],
                    env=env, check=True, capture_output=True)
-    subprocess.run([rc_bin, "attach", "streamer"], env=env, check=True, capture_output=True)
-    subprocess.run(["tmux", "send-keys", "-t", "streamer",
-                    "for ((i=1;i<=260;i++)); do echo STREAM-LINE-$i; done; "
-                    "for ((i=261;;i++)); do echo STREAM-LINE-$i; sleep 0.5; done", "Enter"],
-                   env=env, check=True, capture_output=True)
+    subprocess.run([rc_bin, "share", "streamer"], env=env, check=True, capture_output=True)
     # Back to dashboard, open the streamer session.
     ws.evaluate("(() => { const b = document.getElementById('backBtn');"
                 " if (b && !b.classList.contains('hidden')) b.click(); return true; })()")
@@ -870,10 +874,6 @@ def run_stream_checks(ws, port, token, env, rc_bin):
 def run_pop_e2e(tmp, repo, ws):
     """require_pop daemon paired through the real browser pair page."""
     env = isolated_env(tmp, sub="p-")
-    # Reuse the harness tmux server's socket dir: a second nested
-    # TMUX_TMPDIR exceeds the macOS unix-socket path limit.
-    env["TMUX_TMPDIR"] = os.path.join(tmp, "tmuxdir")
-    os.makedirs(env["TMUX_TMPDIR"], exist_ok=True)
     os.makedirs(env["RC_HOME"], exist_ok=True)
     os.chmod(env["RC_HOME"], 0o700)
     port = free_port()
@@ -885,7 +885,8 @@ def run_pop_e2e(tmp, repo, ws):
         json.dump({"listen": "127.0.0.1:%d" % port, "public_url": base,
                    "require_pop": True}, f)
     os.chmod(os.path.join(env["RC_HOME"], "config.json"), 0o600)
-    subprocess.run(["tmux", "new-session", "-d", "-s", "popfixture", "-x", "100", "-y", "30"],
+    subprocess.run([rc_bin, "run", "--name", "popfixture", "--detach", "--",
+                    "/bin/sh", "-c", "echo POP-FIXTURE-MARKER; exec cat"],
                    env=env, check=True, capture_output=True)
     daemon = subprocess.Popen([rc_bin, "daemon"], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -903,10 +904,7 @@ def run_pop_e2e(tmp, repo, ws):
             except Exception:
                 time.sleep(0.2)
         check("pop: require_pop daemon starts isolated", up)
-        subprocess.run([rc_bin, "attach", "popfixture"], env=env, check=True, capture_output=True)
-        subprocess.run(["tmux", "send-keys", "-t", "popfixture",
-                        "echo POP-FIXTURE-MARKER", "Enter"],
-                       env=env, check=True, capture_output=True)
+        subprocess.run([rc_bin, "share", "popfixture"], env=env, check=True, capture_output=True)
         pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
                                   capture_output=True, text=True).stdout
         pair_url = None
@@ -1028,7 +1026,7 @@ def run_pop_e2e(tmp, repo, ws):
             daemon.wait(timeout=5)
         except Exception:
             daemon.kill()
-        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+        subprocess.run([rc_bin, "stop", "popfixture"], env=env, capture_output=True)
 
 
 def main():
@@ -1038,7 +1036,8 @@ def main():
     ap.add_argument("--chrome", default=None)
     args = ap.parse_args()
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    tmp = tempfile.mkdtemp(prefix="rc-ansi-test-")
+    # Short /tmp prefix: keeper socket paths must fit sun_path (104B).
+    tmp = tempfile.mkdtemp(prefix="rc-ansi-", dir="/tmp")
     chrome = http = None
     try:
         chrome, ws = start_chrome(find_chrome(args.chrome), tmp)

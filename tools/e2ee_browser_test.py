@@ -160,6 +160,7 @@ def start_chrome(chrome_bin, tmp):
     proc = subprocess.Popen(
         [chrome_bin, "--headless=new", "--disable-gpu", "--mute-audio",
          "--ignore-certificate-errors",
+         "--host-resolver-rules=MAP rc.test 127.0.0.1",
          "--remote-debugging-port=%d" % port, "--user-data-dir=" + profile,
          "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -267,7 +268,7 @@ class RelayProxy:
 
     def _http(self, conn, path):
         c = http.client.HTTPConnection("127.0.0.1", self.daemon_port, timeout=10)
-        c.request("GET", path, headers={"Host": "127.0.0.1"})
+        c.request("GET", path, headers={"Host": "rc.test"})
         resp = c.getresponse()
         body = resp.read()
         c.close()
@@ -290,7 +291,7 @@ class RelayProxy:
         out = []
         for ln in lines:
             if ln.lower().startswith(b"host:"):
-                out.append(b"Host: 127.0.0.1")
+                out.append(b"Host: rc.test")
             else:
                 out.append(ln)
         upstream.sendall(b"\r\n".join(out))
@@ -355,7 +356,8 @@ def main():
     ap.add_argument("--chrome", default=None)
     args = ap.parse_args()
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    tmp = tempfile.mkdtemp(prefix="rc-e2ee-browser-")
+    # Short /tmp prefix: keeper socket paths must fit sun_path (104B).
+    tmp = tempfile.mkdtemp(prefix="rc-e2ee-", dir="/tmp")
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
@@ -386,12 +388,15 @@ def main():
     proxy.start()
     relay_port = proxy.port
     verifier_url = "https://127.0.0.1:%d" % verifier_port
-    relay_url = "https://127.0.0.1:%d" % relay_port
+    relay_url = "https://rc.test:%d" % relay_port
 
     with open(os.path.join(env["RC_HOME"], "config.json"), "w") as f:
         json.dump({"listen": "127.0.0.1:%d" % admin_port,
                    "e2ee_listen": "127.0.0.1:%d" % daemon_port,
                    "public_url": relay_url,
+                   "public_hosts": ["rc.test"],
+                   "require_pop": True,
+                   "max_devices": 1,
                    "verifier_url": verifier_url}, f)
     os.chmod(os.path.join(env["RC_HOME"], "config.json"), 0o600)
 
@@ -408,6 +413,18 @@ def main():
     enroll_secret = ""
     canary_prompt = "echo E2E2EE_PASTE_CANARY"
     try:
+        # The E2EE listener is exposure-gated: enable remote access
+        # so the gated listener binds (read-write, finite TTL).
+        # Retry briefly while the daemon finishes starting.
+        on_ok = False
+        for _ in range(50):
+            r = subprocess.run([rc_bin, "on"], env=env,
+                               capture_output=True, text=True)
+            if r.returncode == 0:
+                on_ok = True
+                break
+            time.sleep(0.2)
+        check("e2e2ee: rc on enables exposure", on_ok)
         # Wait for the E2EE listener.
         deadline = time.time() + 20
         up = False
@@ -447,6 +464,30 @@ def main():
                 print("DEBUG state:", dbg)
             except Exception as exc:
                 print("DEBUG failed:", exc)
+            # Probe the raw WS upgrade separately: distinguishes
+            # transport/proxy failures from handshake failures.
+            rm = re.search(r"[#&]relay=([^&]+)", pair_url)
+            if rm:
+                import urllib.parse
+                relay = urllib.parse.unquote(rm.group(1))
+                wsurl = relay.replace("https://", "wss://").rstrip("/") + "/ws"
+                try:
+                    probe = ws.evaluate(
+                        "new Promise((res) => { const w = new WebSocket(%s);"
+                        " const to = setTimeout(() => res('timeout'), 5000);"
+                        " w.onopen = () => { clearTimeout(to); res('open'); };"
+                        " w.onerror = () => { clearTimeout(to); res('error'); };"
+                        " w.onclose = (e) => { clearTimeout(to); res('close ' + e.code); }; })"
+                        % json.dumps(wsurl))
+                    print("DEBUG ws probe:", wsurl, "->", probe)
+                except Exception as exc:
+                    print("DEBUG ws probe failed:", exc)
+            try:
+                logf.flush()
+                print("DEBUG daemon log tail:")
+                print(open(log_path).read()[-1500:])
+            except Exception:
+                pass
         check("e2e2ee: verifier->bundle->NN enrollment lists shared session", bool(got))
         scrubbed = ws.evaluate("location.hash === ''")
         check("e2e2ee: URL fragment scrubbed after enrollment load", scrubbed is True)
