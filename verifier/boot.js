@@ -101,6 +101,14 @@
     var storedRelay = await pinGet(db, 'relay');
     var storedMin = (await pinGet(db, 'minVersion')) || 0;
     var storedVer = (await pinGet(db, 'bundleVersion')) || 0;
+    // A non-enrollment link must not silently repoint a pinned device
+    // at a different relay (the relay URL is only authenticated
+    // indirectly — see SECURITY.md trust assumptions). Relay changes
+    // arrive via fresh QR enrollment links.
+    if (storedMac && storedRelay && fragRelay && fragRelay !== storedRelay && !enroll) {
+      fail('This link points at a different relay than the one pinned on this device. If your tunnel address changed, re-pair from your Mac (rc pair --qr) and scan the new code.');
+      return;
+    }
     if (fragMac && storedMac && fragMac !== storedMac) {
       fail('This QR code pins a different Mac than the one already paired here. If you replaced your Mac, clear this site data first, then scan again.');
       return;

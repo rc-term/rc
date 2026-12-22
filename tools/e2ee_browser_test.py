@@ -532,6 +532,22 @@ def main():
                            " return el && el.textContent.includes('fixture'); })()", 25)
         check("e2e2ee: clean reload after tamper works (returning device)", bool(got))
 
+        # Relay-hijack link: a non-enrollment URL fragment pointing a
+        # pinned device at a different relay must be refused by the
+        # verifier before any bundle loads through the attacker relay.
+        hijack_url = verifier_url + "/#v=2&relay=https%3A%2F%2Fevil.example%3A8443"
+        # Via about:blank: a fragment-only navigation is same-document
+        # and would not re-run the verifier bootstrap.
+        ws.call("Page.navigate", {"url": "about:blank"})
+        ws.call("Page.navigate", {"url": hijack_url})
+        got = wait_for(ws, "(() => { const o = document.getElementById('boot-out');"
+                           " return o && o.textContent.includes('different relay'); })()", 25)
+        check("e2e2ee: relay-hijack link rejected for pinned device", bool(got))
+        ws.call("Page.navigate", {"url": verifier_url + "/"})
+        got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
+                           " return el && el.textContent.includes('fixture'); })()", 25)
+        check("e2e2ee: pinned relay reload works after hijack attempt", bool(got))
+
         # Revocation mid-session must cut access and clear the UI.
         dev_id = ws.evaluate(
             "new Promise((res, rej) => { const r = indexedDB.open('rc-device-key', 1);"
@@ -544,6 +560,31 @@ def main():
             subprocess.run([rc_bin, "revoke", dev_id], env=env, check=True, capture_output=True)
             got = wait_for(ws, "(() => document.body && document.body.innerText.includes('Re-pair'))()", 25)
             check("e2e2ee: revocation cuts the live session and prompts re-pair", bool(got))
+
+            # Re-pair after revoke: a fresh QR enrollment link must
+            # enroll a NEW device identity (the stored revoked record
+            # must not take precedence over the enrollment capability)
+            # and restore the session list.
+            pair_out2 = subprocess.run([rc_bin, "pair"], env=env, check=True,
+                                        capture_output=True, text=True).stdout
+            m2 = re.search(r"https://\S*#v=2&\S+", pair_out2)
+            check("e2e2ee: second rc pair emits v2 verifier URL", bool(m2), pair_out2[:300])
+            if m2:
+                # Full load required (see hijack note): fragment-only
+                # navigation would not re-run enrollment.
+                ws.call("Page.navigate", {"url": "about:blank"})
+                ws.call("Page.navigate", {"url": m2.group(0)})
+                got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
+                                   " return el && el.textContent.includes('fixture'); })()", 40)
+                check("e2e2ee: re-pair after revoke enrolls and lists shared session", bool(got))
+                dev_id2 = ws.evaluate(
+                    "new Promise((res, rej) => { const r = indexedDB.open('rc-device-key', 1);"
+                    " r.onsuccess = () => { const g = r.result.transaction('keys')"
+                    ".objectStore('keys').get('device');"
+                    " g.onsuccess = () => res(g.result ? g.result.deviceID : '');"
+                    " g.onerror = () => rej(g.error); }; r.onerror = () => rej(r.error); })")
+                check("e2e2ee: device identity rotated on re-pair",
+                      bool(dev_id2) and dev_id2 != dev_id, str(dev_id2)[:80])
 
         # Privacy canaries: terminal content and the enrollment secret
         # must never appear in RC-managed files or daemon logs.

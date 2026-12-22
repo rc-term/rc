@@ -320,6 +320,16 @@
     const k = await crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, false, ['decrypt']);
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce), additionalData: ad }, k, ct));
   }
+  // Transport-frame variants taking a pre-imported CryptoKey (the
+  // split keys are imported once; per-frame importKey awaits were
+  // the reordering hazard serialized by the send/recv chains).
+  const e2eeEmptyAD = new Uint8Array(0);
+  async function e2eeSealKey(keyObj, pt, nonce) {
+    return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce), additionalData: e2eeEmptyAD }, keyObj, pt));
+  }
+  async function e2eeOpenKey(keyObj, ct, nonce) {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce), additionalData: e2eeEmptyAD }, keyObj, ct));
+  }
   async function e2eeDH(priv, pubRaw) {
     const pub = await crypto.subtle.importKey('raw', pubRaw, { name: 'X25519' }, false, []);
     return new Uint8Array(await crypto.subtle.deriveBits({ name: 'X25519', public: pub }, priv, 256));
@@ -374,13 +384,23 @@
       ws,
       sendCS: null,
       recvCS: null,
+      sendQ: Promise.resolve(),
+      recvQ: Promise.resolve(),
       streamHandler: null,
       pending: new Map(),
       seq: 0,
       async sendFrame(obj) {
-        const ct = await e2eeSeal(this.sendCS.k, new Uint8Array(0), __E2EE_ENC__.encode(JSON.stringify(obj)), this.sendCS.n);
-        this.sendCS.n++;
-        this.ws.send(ct);
+        const data = __E2EE_ENC__.encode(JSON.stringify(obj));
+        // Serialize sends: nonce allocation + encrypt + socket send
+        // must be atomic w.r.t. other frames, or concurrent callers
+        // reuse a nonce (catastrophic for AES-GCM) and frames reorder.
+        const task = this.sendQ.then(async () => {
+          const ct = await e2eeSealKey(this.sendCS.keyObj, data, this.sendCS.n);
+          this.sendCS.n++;
+          if (this.ws.readyState === 1) this.ws.send(ct);
+        });
+        this.sendQ = task.catch(() => {});
+        return task;
       },
       sendForget(obj) { this.sendFrame(obj).catch(() => {}); },
       request(obj) {
@@ -417,15 +437,16 @@
         else inbox.push(buf);
         return;
       }
-      (async () => {
-        try {
-          const pt = await e2eeOpen(conn.recvCS.k, new Uint8Array(0), buf, conn.recvCS.n);
-          conn.recvCS.n++;
-          conn.deliver(JSON.parse(__E2EE_DEC__.decode(pt)));
-        } catch (_) {
-          try { ws.close(); } catch (__) {}
-        }
-      })();
+      // Serialize receives: decrypt+deliver strictly in arrival
+      // order with the next expected nonce. Concurrent async
+      // handlers read the same nonce and desynchronize the stream.
+      conn.recvQ = conn.recvQ.then(async () => {
+        const pt = await e2eeOpenKey(conn.recvCS.keyObj, buf, conn.recvCS.n);
+        conn.recvCS.n++;
+        conn.deliver(JSON.parse(__E2EE_DEC__.decode(pt)));
+      }).catch(() => {
+        try { ws.close(); } catch (__) {}
+      });
     };
     ws.onerror = () => { if (phase !== 'live') failWaiters(e2eeTransportError()); };
     ws.onclose = () => {
@@ -469,14 +490,18 @@
     if (!macOk) throw e2eeAuthError();
     const [ik1, ik2] = await si.split();
     const hFinal = si.h.slice();
-    conn.sendCS = { k: ik1, n: 0 };
-    conn.recvCS = { k: ik2, n: 0 };
+    conn.sendCS = { k: ik1, n: 0, keyObj: await crypto.subtle.importKey('raw', ik1, { name: 'AES-GCM' }, false, ['encrypt']) };
+    conn.recvCS = { k: ik2, n: 0, keyObj: await crypto.subtle.importKey('raw', ik2, { name: 'AES-GCM' }, false, ['decrypt']) };
     phase = 'ready-wait';
     // Flight 3: device authentication, or in-channel enrollment after QR.
     let record = null;
     try { record = await loadDeviceKey(); } catch (_) { record = null; }
     let devID = '';
-    if (record && record.privateKey && record.deviceID) {
+    // An explicit QR enrollment (cfg.enroll) takes precedence over any
+    // stored device record: after revocation the old record would auth
+    // first, burn the live connection, and the one-shot enrollment
+    // would never be consumed.
+    if (!cfg.enroll && record && record.privateKey && record.deviceID) {
       devID = record.deviceID;
       const pre = e2eeCat(__E2EE_ENC__.encode('rc-nn-dev-v1\0'), hFinal, e2eeU32(cfg.bundleVersion));
       const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, record.privateKey, pre));
@@ -1228,6 +1253,11 @@
   function openSession(id) {
     saveViewState();
     viewGen++;
+    // Unsubscribe the PREVIOUS session first: teardown() acts on
+    // currentId, so assigning the new id before connect() would
+    // unsubscribe the new (never-subscribed) id and leak the old
+    // subscription. connect()'s own teardown then no-ops.
+    teardown();
     const p = prefsFor(id);
     currentId = id;
     followOutput = true;
