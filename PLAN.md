@@ -1,8 +1,9 @@
 # rc — Plan and Architecture (Release Candidate)
 
 `rc` is a minimal, self-hosted, harness-agnostic remote control utility for
-terminal applications (especially AI coding agents), using tmux as the initial
-terminal backend. The release candidate keeps the implementation small, auditable
+terminal applications (especially AI coding agents), using a native per-session
+keeper/PTY runtime as the terminal backend (tmux was removed; see NATIVE.md).
+The release candidate keeps the implementation small, auditable
 and standard-library-only, with an iPhone-friendly embedded PWA.
 
 ## Constraints (all phases)
@@ -12,8 +13,9 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Vanilla HTML5/CSS/JS embedded into one executable (`//go:embed`).
 - macOS ARM64 first; Linux ARM64/AMD64 best-effort for daemon/CLI; launchd
   installation is macOS-only.
-- tmux remains the terminal backend; rc never owns, attaches, resizes, renames
-  or terminates existing sessions. Session allowlisting is not an OS sandbox.
+- The native keeper runtime is the terminal backend; rc owns only sessions it
+  launched via `rc run` and never attaches to, resizes, renames or terminates
+  foreign processes. Session allowlisting is not an OS sandbox.
 - Prefer mature system tools and protocols over custom implementations; no custom
   cryptography or improvised authentication protocols.
 - Never interpolate untrusted input into shell commands; use argv subprocesses.
@@ -22,11 +24,17 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 
 ## Environment tested
 
-- Go 1.27.5 darwin/arm64; tmux 3.8a at `/opt/homebrew/bin/tmux`.
-- macOS 26.5.2, 8 CPUs, 16 GiB RAM. Existing default tmux sessions were left untouched; tests use disposable isolated
-  `TMUX_TMPDIR` servers under `/tmp`.
+- Go 1.27.5 darwin/arm64 (historical tmux 3.8a noted for the pre-native era).
+- macOS 26.5.2, 8 CPUs, 16 GiB RAM. Tests use disposable isolated `RC_HOME`
+  directories under short `/tmp` prefixes; live sessions are never touched.
 - External Cloudflare Tunnel and OpenSSH are user-managed deployment choices; no
   integrated tunnel relay or loopback sshd test exists in the Go suite.
+
+## Backend decision (P0, superseded by NATIVE.md)
+
+> Historical: the capture-pane/tmux decision below was superseded by
+> the native keeper runtime (NATIVE.md, Phase 5 complete). Kept as the
+> record of the original backend rationale.
 
 ## Backend decision (P0, retained)
 

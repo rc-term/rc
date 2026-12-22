@@ -1,5 +1,34 @@
 # rc — State (Release Candidate, post-remediation)
 
+## Current status — native runtime (tmux removed)
+
+- **Branch `feat/native-runtime`** (from `feat/cf-e2ee` @ checkpoint
+  `1c6a8eb`): RC no longer uses tmux anywhere. Each session is a
+  detached per-session **keeper** process owning PTY + child CLI +
+  keeper-side VT emulator + private IPC socket; the local client is a
+  disposable raw-passthrough; the remote server is disposable and
+  rediscovers keepers (`rc run/ls/attach/share/stop`, detach `Ctrl+\`).
+  See NATIVE.md for the design and close-out record.
+- Commits (local only, nothing pushed/installed/published): checkpoint
+  `1c6a8eb`, design `a426de2`, PTY `117da10`, VT `12eebd8`,
+  keeper/IPC/client `f5e5a03`, CLI `4c86ec7`, keeper backend `20ce615`,
+  acceptance `efc3210`, reviews hardening `cd5e73c`, delta-review fixes
+  `c3ef66e`, fixture migration `ce1f76b`, tmux deletion `1824561`,
+  `__keep` dispatch fix `abc63d9`, browser harness ports `6996ef9`.
+- Gates: `go test ./...` green; `-race` keeper/VT/acceptance green;
+  Linux cross-build green; `tools/ansi_browser_test.py` PASS on native
+  keepers. `tools/e2ee_browser_test.py` still fails at the Noise
+  handshake — pre-existing at the checkpoint (old harness fails there
+  too), isolated to bundle-JS ↔ Go interop; Go E2EE suite passes.
+  Physical iPhone acceptance remains the release gate.
+- Migration on a live machine: `make install && rc restart` — running
+  keepers and their agents are untouched; legacy tmux-pinned shares
+  fail closed and are cleared by `rc off` (re-share with `rc share`).
+  Live production sessions were never disturbed during development.
+- Historical branch notes below are preserved as the record of the
+  pre-native (tmux backend) era.
+
+
 ## Status
 
 - **Security consolidation on local branch `sec/consolidation`** (from

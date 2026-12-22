@@ -1,9 +1,13 @@
 # rc native runtime — design record
 
-Status: implementation in progress on `feat/native-runtime` (from
-`feat/cf-e2ee` @ checkpoint `1c6a8eb`). This document is the single design
-authority for the tmux removal; PLAN.md keeps the historical backend
-decision and is updated at migration close-out.
+Status: **complete** on `feat/native-runtime` (from `feat/cf-e2ee` @
+checkpoint `1c6a8eb`). tmux has been removed from RC (production code,
+tests, install prerequisites); the keeper runtime below is the only
+terminal backend. This document is the design and operations record;
+PLAN.md keeps the historical backend decision with a close-out note.
+Nothing has been pushed, published or installed production-wide;
+migration of live machines is via `make install` + `rc restart`, which
+never touch running keepers (section 7).
 
 ## 1. Incident root cause (why tmux goes)
 
@@ -135,6 +139,16 @@ Chosen composition (spec option A+C hybrid):
 - Identity: `keeperPid` + kernel process-start token (Darwin
   `KERN_PROC` start time; Linux `/proc/<pid>/stat` starttime). PID-only
   trust is never used; stale metadata is detected, never acted on.
+- Socket paths must fit the platform `sun_path` limit (~104 bytes on
+  Darwin): `rc run` fails closed with a clear error if `RC_HOME` is too
+  deep. Keep `RC_HOME` short (the default `~/.rc` always fits).
+- IPC roles are self-asserted by same-uid clients (the 0700 runtime
+  directory + 0600 sockets are the boundary). A malicious same-user
+  process could impersonate a control/local client to a keeper whose
+  socket it can guess — but such a process can already signal sibling
+  keepers, so this adds no privilege beyond the documented same-user
+  trust boundary (see SECURITY.md). Keeper-side validation still
+  rejects paste-marker breakouts and enforces input ownership.
 - Selectors (local commands): exact name, exact/prefix session id, or
   child/keeper PID **of an RC-managed session only** (arbitrary
   processes can never be attached by PID). Ambiguity → interactive
@@ -178,14 +192,13 @@ Chosen composition (spec option A+C hybrid):
 ## 8. Backend interface (migration seam)
 
 Server/daemon/admin/E2EE code talks to a narrow `Backend` interface
-(list, meta, snapshot, text/key input) instead of tmux. The keeper
-backend discovers sessions per call (stateless server), caches one IPC
-connection per subscribed session for snapshot polling, and translates
-keeper errors to the existing status taxonomy. Tests use an in-memory
-fake backend (synthetic sessions) so the E2EE/security suites no longer
-depend on any terminal binary. The tmux adapter and files are deleted
-at close-out (Phase 5); there is no dual-backend maintenance period
-beyond the migration sequence.
+(list, meta, snapshot, text/key input). The keeper backend discovers
+sessions per call (stateless server), caches one IPC connection per
+subscribed session for snapshot polling, and translates keeper errors
+to the existing status taxonomy. Tests use an in-memory fake backend
+(synthetic sessions) so the E2EE/security suites no longer depend on
+any terminal binary. The temporary tmux adapter was deleted at
+close-out (Phase 5); there is no dual-backend maintenance period.
 
 ## 9. E2EE preservation
 
@@ -211,4 +224,39 @@ keepers, soak, measurements vs tmux baseline) is automated in
 `native_acceptance_test.go` plus keeper/VT unit suites; measured
 results are recorded in the Phase 4 docs update. No production
 install, push or live-config change happens without explicit approval.
+
+## 11. Close-out record (Phase 5)
+
+Delivered on `feat/native-runtime`: native keeper/IPC/local client
+(Phase 1), keeper-side VT snapshots compatible with the existing
+browser/bundle (Phase 2), E2EE/HTTP reuse behind the `Backend`
+interface (Phase 3), hardening from two independent reviews plus a
+delta security review (Phase 4: drain-before-exit ordering, atomic
+paste wrap + marker defense-in-depth at server/backend/keeper,
+identity-bound input acks incl. queue-full refusal, bounded VT work
+and snapshot cost, fail-closed group-kill identity checks), and full
+tmux removal (Phase 5: production files, fixtures migrated to
+`FakeBackend`/real keepers, doctor/launchd/install no longer require
+tmux, Python browser harnesses ported to `rc run` keepers).
+
+Measured (darwin/arm64, this machine):
+
+- Binary: 13,565,762 bytes (`CGO_ENABLED=0`, trimpath), zero new modules
+  (`make deps-check` allowlist unchanged).
+- Keeper idle RSS ≈ 13.5 MiB per session (Go runtime baseline) + child.
+  Baseline tmux server measured 3.7 MiB serving 3 sessions: keepers
+  cost more aggregate RSS at many sessions; the trade buys one failure
+  domain per session (no shared server to kill).
+- `rc run --detach` to ready ≈ 0.5 s (single sample, includes spawn).
+- Gates: `go test ./...` green (~80 s), `-race` keeper/VT/acceptance
+  subset green, Linux cross-build green,
+  `tools/ansi_browser_test.py` **PASS** on native keepers (parser,
+  fixture rendering, streaming, select/copy, require_pop, revocation).
+- Known issue (pre-existing, not caused by this migration):
+  `tools/e2ee_browser_test.py` fails at the Noise handshake (bundle
+  loads/verifies, WS upgrade opens, connection then drops). The old
+  harness also fails at the checkpoint commit in this environment, and
+  the Go E2EE protocol suite passes; the failure is isolated to
+  bundle-JS ↔ Go responder interop in work preserved at the checkpoint.
+  Physical iPhone acceptance remains the release gate for that layer.
 

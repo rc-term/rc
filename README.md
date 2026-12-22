@@ -1,10 +1,14 @@
 # rc
 
-`rc` is a small, self-hosted remote control utility for interactive terminal
+`rc` is a small, self-hosted persistent runtime for interactive terminal
 applications — especially AI coding agents such as Pi, OpenCode, Codex, Claude
-Code, Hermes or any other CLI. It lets you follow and steer an existing tmux
-session from an iPhone without tying you to an agent vendor, model, provider or
-subscription. No telemetry, no LLM tokens, no automatic remote updates.
+Code, Hermes or any other CLI. Wrap any command with `rc run -- <command>` and
+it keeps running in its own detached keeper process when you detach, close the
+terminal, or lose the connection; reattach any time, and follow and steer the
+same session from an iPhone over an encrypted channel — without tying you to
+an agent vendor, model, provider or subscription. No telemetry, no LLM tokens,
+no automatic remote updates. RC is a single self-contained Go binary: no tmux,
+no Node.js, no mandatory cloud service, and local sessions work fully offline.
 
 ## Quick Start (macOS)
 
@@ -13,7 +17,6 @@ subscription. No telemetry, no LLM tokens, no automatic remote updates.
 - macOS (Apple Silicon tested; macOS 26.5, arm64)
 - Go **1.24 or newer** (tested with Go 1.27.5) — install from <https://go.dev/dl/>
   or `brew install go`
-- `tmux` **3.2 or newer** (tested with tmux 3.8a) — `brew install tmux`
 - Optional for remote access: Cloudflare Tunnel (external, convenient) or a
   user-managed OpenSSH reverse forward + TLS certificate (see
   [Remote connectivity](#remote-connectivity)). `rc` has no built-in tunnel
@@ -40,9 +43,12 @@ daemon. `rc run opencode` works the same for `codex`, `pi`, `claude`, ….
 `qrencode`, see Requirements).
 
 `rc install` prints a `PATH` hint if `~/.local/bin` is not in your shell path.
-`rc run` opens the normal interactive application inside a tmux session managed
-by rc and shares that session; detach with the tmux prefix (`Ctrl-b d`) and the
-agent keeps running. On the iPhone, open the `rc pair` link in Safari, enroll the
+`rc run -- muse` (or any command) launches it in a real PTY owned by a detached
+per-session keeper, shares the session with the daemon when it is running, and
+attaches your terminal immediately — the local experience is unchanged. Detach
+with `Ctrl+\` and the agent keeps running; closing the terminal window, killing
+the client, or restarting the daemon never terminates it. On the iPhone, open
+the `rc pair` link in Safari, enroll the
 device, and use **Share → Add to Home Screen**. If `rc pair` prints an
 `http://127.0.0.1` link it works on the Mac; for cellular access configure the
 remote transport below first.
@@ -56,81 +62,71 @@ rc install                     install binary + LaunchAgent, start daemon
 rc uninstall [--purge]         remove LaunchAgent + binary (keep ~/.rc unless --purge)
 rc start | stop | restart      control the installed launchd daemon
 rc status                      daemon, sockets, shared sessions, devices
-rc doctor                      permissions, tmux, config, TLS, launchd checks
+rc doctor                      permissions, keeper runtime dir, config, TLS, launchd checks
 rc daemon                      run daemon in foreground (debug/development)
 
 rc run [--name NAME] [--detach] -- <command> [args...]
-                               run command in a managed tmux session, share it, attach
-rc discover                    list local tmux sessions with commands and shared status
-rc attach [<session>]          share an existing tmux session by name (interactive selection in a terminal)
-rc attach --pid <pid>          share the tmux session containing a process (ancestry; advanced)
+                               run command under a detached keeper (real PTY), share it, attach
+rc ls | list | discover        list local keeper sessions (name, pid, command, cwd, state)
+rc attach [<session>|<id-prefix>|<pid>]
+                               attach locally (interactive selection when ambiguous, on a TTY)
+rc attach --pid <pid>          attach by managed child PID of an rc session
+rc stop <session>              stop one keeper session (bare `rc stop` stops the daemon)
+rc share <session>             share a session with the remote daemon
 rc unshare <session>           stop sharing a session
-rc list                        list shared sessions, then locally discoverable ones
+rc on [--ttl DUR] [--read-only] enable remote access (alias: expose on)
 rc off                         revoke all devices, clear shares and close streams
-                               (tmux sessions keep running)
+                               (managed sessions keep running)
 
-rc pair [--qr]                 create a single-use enrollment link (5 minutes; --qr needs optional qrencode)
+rc pair [--qr] [--replace]     create a single-use enrollment link (5 minutes; --qr needs optional qrencode)
 rc devices                     list paired devices, last seen, expiry
 rc revoke <id-or-prefix>       revoke one device immediately
 ```
 
-`rc run` preserves your current working directory, environment and arguments
-(using a private, short-lived `0600` environment snapshot that the pane helper
-deletes before `exec`). It resolves the command with your current `PATH` and
-reuses an existing rc-managed tmux session of the same name; a conflicting
-non-rc session is never modified (use `--name` or `rc attach`). `--detach` creates
-and shares the session without attaching. `rc attach` only reads tmux metadata;
-it never attaches, resizes, restarts or terminates the target session. `rc attach
---pid` walks process ancestry to find a tmux pane; it does not use debuggers,
-process injection or PTY hijacking and reports unsupported cases. `rc discover`
-lists local tmux sessions with their current commands and shared status without
-sharing anything; sessions reach the phone only after an explicit `rc attach`.
+`rc run` launches the command directly (original argv, no shell wrapper) in its
+own PTY, preserving your current working directory and environment; the session
+name defaults to the current directory or command name. It resolves the command
+with your current `PATH`. `--detach` creates and shares the session without
+attaching. `rc attach` reattaches your terminal to a running keeper with raw
+passthrough — iTerm2 or your terminal keeps doing rendering, selection,
+scrolling and clipboard natively; there is no full-screen wrapper and no
+prefix-key scheme. Detach is `Ctrl+\` (also distinct from `Ctrl+C` and from
+exiting the program). `rc attach <pid>` / `--pid` only ever matches PIDs of
+rc-managed sessions — arbitrary existing processes cannot be attached.
+`rc ls` lists keeper sessions with shared status without sharing anything;
+sessions reach the phone only after an explicit `rc share` (which `rc run`
+does automatically when the daemon is running).
 
-Underlying tmux invocations are documented in `PLAN.md`; set `RC_DEBUG=1` to
-print redacted tmux commands to stderr/daemon log (environment values and `rc
-run` user arguments are redacted).
+Each session is one detached keeper process (failure domain = that session
+only): killing the daemon, the client, the tunnel, or one keeper never affects
+the others. Keeper survival means the *process* keeps running — if a keeper
+itself is killed, its child does not survive, and nothing survives an OS
+reboot. There is no checkpoint/restore of process memory. See `NATIVE.md` for
+the full design, ownership model, and measured footprint.
 
 ### Everyday sessions: creating, detaching, reconnecting
 
-`rc` never creates or kills your tmux sessions unless you ask it to (`rc run`).
-The normal workflow is to create sessions yourself and share them explicitly:
+The normal workflow is to wrap any CLI with `rc run` and share explicitly:
 
 ```sh
-# normal tmux (any terminal): create detached (keeps running), then attach
-tmux new-session -d -s myapp -c ~/projects/myapp
-tmux attach -t myapp
-# detach again with the tmux prefix: Ctrl-b d
+# start, attached immediately (replace the bare command name)
+rc run --name myapp -- muse
+# detach with Ctrl+\ — the agent keeps running
 
-# iTerm2 control mode (native scrollback, selection and copy/paste)
-tmux -CC new-session -s myapp
-tmux -CC attach-session -t myapp
+# later, from any terminal:
+rc ls
+rc attach myapp        # or: rc attach <id-prefix> / rc attach <child-pid>
 
-# share with rc (explicit and local; nothing is shared automatically)
-rc discover
-rc attach myapp
+# share with the remote daemon (explicit and local; nothing is shared automatically)
+rc share myapp
 rc list
 rc unshare myapp
+rc stop myapp          # stop the keeper + child (exact session only)
 ```
-
-Optional convenience: name sessions after the current directory with a shell
-function you control (rc does not modify your shell or tmux configuration).
-This uses normal tmux mode (no `-CC`):
-
-```sh
-tmc() { tmux new-session -d -s "$(basename "$PWD")" -c "$PWD" && tmux attach -t "$(basename "$PWD")"; }
-```
-
-For iTerm2 native control mode instead, create the session with
-`tmux -CC new-session -s "$(basename "$PWD")"` inside iTerm2.
-
-Optional personal tmux preference (not required by rc, and rc never changes
-your tmux configuration): if you prefer native terminal text selection over
-tmux mouse handling in normal macOS Terminal usage, you may set
-`set -g mouse off` in your own `~/.tmux.conf`.
 
 Multiple projects then look like `rc attach myapp`, `rc attach notes`, with one
-dashboard on the phone. `rc run --name myapp -- <command>` remains the shortcut
-when rc should create, share and attach the session in one step.
+dashboard on the phone. Local sessions work with no daemon, no tunnel and no
+network at all: `rc run`, `rc ls`, `rc attach`, `rc stop` are purely local.
 
 State lives in `~/.rc` (mode `0700`): `config.json` and `state.json` are `0600`;
 the local admin socket `~/.rc/rc.sock` is `0600`; logs go to `~/.rc/daemon.log`
@@ -226,7 +222,7 @@ last-seen time and expiry; `rc revoke <id-or-prefix>` removes one device and
 **immediately closes its active SSE streams** so no further output or input is
 accepted. `rc off` revokes all devices, clears shared sessions and pending
 enrollment codes, and disables direct exposure (gate, live direct
-connections and PCP mappings); running tmux sessions are never touched.
+connections and PCP mappings); running keeper sessions are never touched.
 
 **Face ID / Touch ID / passkeys:** WebAuthn/passkeys were evaluated but are not
 implemented in this release. Implementing WebAuthn correctly without adding a
@@ -252,8 +248,8 @@ The web API never exposes device/pair/share administration endpoints.
   (dimensions, updated time, paste mode). The header and composer are fixed
   bars that stay visible in both views (compact buttons; the page itself
   never scrolls).
-- Terminal output is tmux-rendered text (`<pre>`), selectable/copyable.
-  ANSI styling from the pane (standard/bright, 256-color and truecolor,
+- Terminal output is keeper-rendered snapshot text (`<pre>`), selectable/copyable.
+  ANSI styling from the terminal (standard/bright, 256-color and truecolor,
   bold, dim, italic, underline, inverse — e.g. agent prompts, syntax
   highlighting and Git diffs) is rendered with a small safe client-side
   parser: terminal bytes are treated as untrusted text, styled via text
@@ -301,10 +297,9 @@ The web API never exposes device/pair/share administration endpoints.
   literal text without Enter. Esc, Ctrl+C, Tab and arrow keys live in the
   expandable Keys row. Multiline paste requires the target application to enable
   bracketed paste; otherwise it is refused (`409`) rather than risking accidental
-  submission. CR and NUL are rejected. If the pane is in tmux copy mode,
-  Paste/keys exit it only when no local selection is active; with an active
-  selection input is refused (`409`) so remote text never becomes copy-mode
-  keystrokes and the selection survives.
+  submission. CR and NUL are rejected. Bracketed-paste markers inside
+  pasted text are refused at the server, backend and keeper, so a paste
+  can never break out of its frame into keystrokes.
 - Feedback distinguishes accepted (`Pasted without submitting`), rejected (server
   error message) and uncertain delivery (network failure: *check the terminal
   before retrying; input was not auto-retried*). The composer text is preserved
@@ -317,13 +312,14 @@ The web API never exposes device/pair/share administration endpoints.
   Clipboard, Page Visibility, Selection, IndexedDB (device key only),
   `crypto.randomUUID`/`getRandomValues` (for optional idempotency request ids).
 
-**Snapshot limitations:** rc is not a full terminal emulator. It renders the
-tmux-visible snapshot (last 2000 rows and 256 KiB by default, tail preserved)
-including SGR colors/attributes captured with `capture-pane -e`; cursor
-movement, alternate-screen semantics and other control sequences are not
-reproduced (styled runs are flattened into flowing text). Full-screen TUIs
-that redraw or use the alternate screen may collapse content or have no tmux
-scrollback. Snapshot text is held to a segment bound for styled rendering;
+**Snapshot limitations:** the remote view is a keeper-side terminal
+emulator snapshot (last 2000 rows and 256 KiB by default, tail preserved),
+not a raw byte stream: a real VT emulator in each keeper tracks cursor
+movement, alternate screen, erase and wide characters, and renders
+SGR-styled text for the phone. There is no line-rewrap on resize, ZWJ
+emoji are treated per codepoint, and there is no graphics/sixel support.
+Local attachment is unaffected — it is raw passthrough to your terminal.
+Snapshot text is held to a segment bound for styled rendering;
 beyond it, output falls back to plain text.
 
 ## Remote connectivity (optional, external)
@@ -766,8 +762,8 @@ Get the relay certificate fingerprint (pin this on the Mac):
 openssl x509 -in relay-cert.pem -outform DER | shasum -a 256
 ```
 
-On the Mac (foreground; Ctrl-C stops remote access, the daemon and tmux
-sessions keep running):
+On the Mac (foreground; Ctrl-C stops remote access; the daemon and
+managed sessions keep running):
 
 ```sh
 export RC_RELAY_TOKEN="$(openssl rand -base64 32)"
@@ -788,11 +784,11 @@ distinguish relay-arrived connections from local ones.
 ## Daily-use cheat sheet
 
 ```sh
-tmux new-session -d -s myapp -c ~/projects/myapp
-rc discover
+rc run --name myapp -- opencode
+rc ls
 rc attach myapp
 rc list
-rc run --name myapp -- opencode
+rc run --name notes -- opencode
 rc pair --qr
 rc pair --replace
 rc expose on --ttl 8h
@@ -813,10 +809,10 @@ rc off
 cloudflared tunnel --config ~/.cloudflared/config.yml run
 ```
 
-Notes: `tmux -CC new-session -s myapp` inside iTerm2 is the control-mode
-variant of the first line. `rc run --name myapp -- opencode` creates, shares
-and attaches in one step. `rc off` is the emergency stop (revokes all devices
-and shares and disables direct exposure; tmux sessions keep running). The last line is your external
+Notes: `rc run --name myapp -- opencode` creates, shares and attaches in one
+step; detach with `Ctrl+\`, reconnect with `rc attach myapp`. `rc off` is
+the emergency stop (revokes all devices and shares and disables direct
+exposure; managed sessions keep running). The last line is your external
 tunnel, only if you use one.
 
 ## Security and trust model
@@ -835,22 +831,24 @@ Key points:
   stolen cookie alone cannot read or control sessions; there is no
   cookie-only fallback, no downgrade, and losing the browser key means
   revoke + re-pair.
-  Authorization is re-checked against pinned tmux session identity
-  (tmux server PID + session ID + creation time + name) on every request/poll.
+  Authorization is re-checked against the pinned keeper session identity
+  (keeper PID + start token + session ID + creation time + name) on every
+  request/poll.
 - Remote access is optional and external: Cloudflare Tunnel (convenient, user
   owned; Cloudflare terminates browser TLS at its edge and is trusted there) or
   your own external OpenSSH reverse forward to rc's loopback HTTPS listener
   terminating TLS on the Mac. `rc` runs no tunnel supervisor and creates/exposes
   nothing automatically; it works fully without either.
-- Sessions are shared only explicitly via `rc run`, `rc attach`, or legacy
+- Sessions are shared only explicitly via `rc run`, `rc share`, or persisted
   state; a recreated/renamed session is **not** silently granted access.
 - Input operations are serialized per session, re-authorized immediately before
   execution, bounded in size/time and optionally deduplicated by
   `X-RC-Request-Id`; potentially executed input is never replayed.
-- The daemon never attaches, resizes, kills or renames tmux sessions; daemon
-  crash/restart/shutdown does not terminate them. **Machine reboot** does not
-  preserve tmux sessions (tmux itself is not persistent); devices, config and
-  shares persist in `~/.rc` and the daemon restarts via launchd.
+- The daemon never owns PTYs or child processes; daemon crash/restart/
+  shutdown does not terminate keeper sessions (keepers are independent
+  processes). **Machine reboot** does not preserve running sessions (no
+  process survives a reboot); devices, config and shares persist in
+  `~/.rc` and the daemon restarts via launchd.
 - Session allowlisting is not an OS sandbox: an authorized interactive terminal
   can execute arbitrary commands by design. Same-user processes are trusted.
 
@@ -877,16 +875,14 @@ token, `zone_id`/`webhook_url`, `publish_ipv4`, `poll_interval`),
 1–30), `max_connections` (`64`, ≥ max_clients). Non-loopback `public_hosts`
 require an `https` `public_url` with a local TLS listener; the TLS private key must be a
 regular file owned by you with no group/world permissions. Unknown fields,
-overly open permissions or invalid values fail closed. The daemon and
-`rc install` never modify your global tmux configuration.
+overly open permissions or invalid values fail closed.
 
 Runtime hints: `rc daemon` runs in the foreground for debugging; `RC_DEBUG=1`
-prints redacted tmux commands; `rc status` shows daemon/shared/devices; `rc
+enables extra diagnostics; `rc status` shows daemon/shared/devices; `rc
 devices` / `rc revoke` manage devices. `rc install` is idempotent: it copies the binary to
 `~/.local/bin/rc`, writes `~/Library/LaunchAgents/dev.rc.daemon.plist`
-(`RunAtLoad`, `KeepAlive`, `Umask 077`, PATH including the discovered tmux
-directory), and bootstraps the agent. It refuses to install if tmux is missing
-and prints remediation. It does not use sudo or modify system-wide files.
+(`RunAtLoad`, `KeepAlive`, `Umask 077`, fixed system PATH), and bootstraps
+the agent. It does not use sudo or modify system-wide files.
 
 ## Upgrading from earlier rc versions
 
@@ -953,9 +949,10 @@ rc pair --qr --replace   # scan with the iPhone (install the printed CA
 
 Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
 
-- **`tmux not found`** — install tmux (`brew install tmux`) and ensure it is in
-  PATH; `rc install` captures the directory containing tmux into the LaunchAgent
-  PATH. Daemon logs are in `~/.rc/daemon.log`.
+- **Keeper socket path too long** — `rc run` fails closed when `RC_HOME` is so
+  deep that the session socket path exceeds the OS limit (~104 bytes). Use a
+  shorter `RC_HOME`; the default `~/.rc` always fits. Daemon logs are in
+  `~/.rc/daemon.log`.
 - **`rc run` cannot find a command** — `rc run` resolves an executable using your
   current `PATH`; shell builtins/aliases are not executables. Use the actual
   command name or wrap it in a script.
@@ -989,7 +986,7 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
   does not supervise external tunnels. Never disable certificate or host-key
   verification.
 - **Locked out / lost devices** — `rc off` revokes all devices and clears shares
-  (tmux sessions remain); pair again with `rc pair`.
+  (managed sessions remain); pair again with `rc pair`.
 - **External tunnel keeps reconnecting** — for Cloudflare inspect your
   foreground `cloudflared tunnel run` output (or its LaunchAgent/service logs
   if you installed the optional step 9 service), credentials-file path, ingress
@@ -1005,9 +1002,9 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
 - **Permissions error** — `~/.rc` must be `0700`, config/state/socket `0600`;
   doctor prints the exact `chmod` command. Fix rather than loosening. TLS private
   keys must be regular files owned by you with no group/world bits.
-- **After Mac reboot** — tmux sessions do not survive a reboot; launchd restarts
-  the daemon, devices/config/shares remain, inactive shares are shown as
-  `inactive` by `rc list`; start sessions again and re-attach as needed.
+- **After Mac reboot** — running sessions do not survive a reboot; launchd
+  restarts the daemon, devices/config/shares remain, inactive shares are shown
+  as `inactive` by `rc list`; start sessions again with `rc run` as needed.
 
 ## Uninstall
 
@@ -1024,7 +1021,7 @@ only removes the default `~/.rc`, a direct `rc-*` child of home, or a dedicated
 `rc-*` leaf under a temporary root; custom `RC_HOME` locations elsewhere are
 refused safely (remove them manually if intended).
 
-Uninstall never terminates tmux sessions. Remove the relay config/certificate and
+Uninstall never terminates keeper sessions. Remove the relay config/certificate and
 DNS/firewall entries separately on the relay host.
 
 ## Development
@@ -1044,12 +1041,13 @@ make run CMD="opencode"
 `make check` runs the gofmt check, `go vet`, the test suite and the race
 detector. `make browser-test` is an optional, dev-only Chrome/CDP regression
 test for the terminal ANSI renderer (python3 stdlib plus a local
-Chrome/Chromium; isolated daemon and tmux, never your live sessions) and is
+Chrome/Chromium; isolated daemon and keepers, never your live sessions) and is
 deliberately not part of `make check`.
 
-Tests use isolated disposable `TMUX_TMPDIR` servers under `/tmp` and never touch
-existing user sessions. Automated Go tests cover the application, TLS origin,
-auth, stores, lifecycle, tmux integration and CLI helpers; there is **no
+Tests use isolated disposable `RC_HOME` directories under short `/tmp` prefixes
+and never touch existing user sessions. Automated Go tests cover the
+application, TLS origin, auth, stores, lifecycle, keeper/PTY/IPC and CLI
+helpers; there is **no
 automated test for external `cloudflared` or `sshd`** because those services are
 external and not supervised by rc. Validate them manually: run your tunnel,
 confirm `https://rc.example.com/` answers over valid TLS with no warnings
@@ -1063,10 +1061,9 @@ iPhone. `govulncheck` is not installed by this repository; if you have it, run
 initial implementation; remote requires your own external tunnel (Cloudflare
 Tunnel or external OpenSSH) plus DNS and a trusted TLS certificate, with no
 built-in tunnel supervisor; launchd install is macOS-only (Linux daemon/CLI works
-with manual running, systemd helper planned); snapshot-based terminal view (not a
-full emulator; alternate-screen scrollback may be unavailable); local HTTP
+with manual running, systemd helper planned); remote snapshot rendering is a
+documented VT subset (no rewrap on resize, no graphics); local HTTP
 loopback cookie is not `Secure` (loopback only; remote uses HTTPS); global rate
 limits can temporarily throttle legitimate users during abuse; same-user local
-processes are trusted; a hard crash can leave a transient `rc-*` tmux paste
-buffer or a `~/.rc/run/env-*` snapshot (mode `0600`, cleaned when older than an
-hour).
+processes are trusted (keeper IPC roles are self-asserted within the same-user
+boundary); if a keeper is killed, its child does not survive.

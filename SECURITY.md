@@ -14,14 +14,29 @@ not merged; its iOS Phase 0 validation is still pending real-device acceptance.
 Security checks fail closed; no telemetry, analytics, external assets or automatic
 updates exist.
 
+**Native runtime update (feat/native-runtime):** the tmux backend is gone.
+Each managed session runs under its own detached keeper process (private
+0700 runtime dir, 0600 IPC socket, PTY + child + terminal emulator owned by
+the keeper; see NATIVE.md). The threat rows below describe the current
+keeper model: share pinning is keeper PID + start token + session ID +
+creation time + name; paste markers are refused at server, backend and
+keeper; terminal output reaches the browser only as SGR-styled snapshot
+text from the keeper VT emulator (OSC/DCS dropped at the keeper). IPC
+roles are self-asserted by same-uid clients — the 0700/0600 filesystem
+boundary is the control, consistent with the same-user trust boundary
+below; a malicious same-user process gains no privilege it does not
+already have (it could signal sibling keepers directly). Managed
+children never inherit `RC_*` variables. Legacy tmux-pinned shares in
+old state files still load but never match and fail closed.
+
 ## Assets and trust boundaries
 
 - **Assets**: terminal output (may contain secrets/code), pasted prompts and
-  keystrokes, control over shared agent sessions, tmux server/paste buffers, device
+  keystrokes, control over shared agent sessions, keeper IPC sockets/state, device
   session tokens and state, integrity of the served UI/JS.
 - **Trusted**: local OS user account (same-user processes can already access the
-  tmux socket, `~/.rc`, keychain and this daemon's files); installed Go toolchain
-  and tmux/OpenSSH binaries; user's tmux config; local browser on the Mac; the
+  keeper sockets, `~/.rc`, keychain and this daemon's files); installed Go toolchain
+  and OpenSSH binaries; local browser on the Mac; the
   phone's OS/browser and passcode/biometric lock; user-provided relay host for
   **availability** (not plaintext, since TLS terminates on the Mac); user-provided
   TLS private key and trusted certificate chain.
@@ -31,7 +46,7 @@ updates exist.
   expired/revoked credentials; third-party websites attempting DNS rebinding/CSRF.
 - **Out of scope / not defended**: compromised Mac or iPhone, malicious browser
   extensions, root/kernel attackers, same-user malware already able to read memory/
-  files/tmux socket, tmux/OpenSSH/Go/browser vulnerabilities (patched system
+  files/keeper sockets, OpenSSH/Go/browser vulnerabilities (patched system
   packages/toolchain assumed), physical device access without OS lock.
 
 ## Threat model and controls
@@ -43,19 +58,19 @@ updates exist.
 | Enrollment brute force | Remote client / local process | 256-bit capability and secret + 5m TTL + 10/min global rate + 429; failed JSON/mutation headers folded into the same generic 404 before consume | Global limit can temporarily deny legitimate pairing during abuse (availability tradeoff); no per-IP due loopback tunnel source |
 | Device credential theft | Filesystem reader / log reader / XSS | Only SHA-256(token) in state.json 0600 in 0700 dir; raw token only in `HttpOnly; SameSite=Strict` cookie (Secure on TLS); no JS/localStorage/sessionStorage/service worker; no token in URLs/logs; strict CSP/no innerHTML; tests raw-token-not-in-state and log-secret scan | Same-user filesystem/browser compromise can read cookie/process memory; TLS terminates on Mac so relay cannot read cookie |
 | CSRF / cross-origin / DNS rebinding | Malicious website / malicious page / rebinding DNS | Host allowlist (loopback + configured public hosts, exact); Origin header required and exact on mutations; missing/mismatched Origin rejected; `X-RC-CSRF: 1` custom header forces CORS preflight; JSON Content-Type required; no CORS headers/OPTIONS; SameSite=Strict; tests Host/Origin/CSRF/CORS | P0-style local HTTP has no TLS; browser cross-origin protections still apply; local same-user curl can call API with stolen cookie only |
-| Session data leak / unauthorized session | Enrolled device asking for another session | Explicit share list; each share pinned to tmux server PID + session ID + creation time + name; revalidated from live metadata every request/poll and immediately before input; list filters; missing/unshared/renamed/recreated return 404; tests isolation+rename+reuse | Authorized device can read/control all explicitly shared sessions; share management is local CLI only |
-| Session/pane identity reuse | Session recreated/renamed or tmux server restarted | Identity includes server PID, session ID, session_created and name; recreated same-name session not auto-shared; reattach explicitly; pane derived from authorized session's live active pane (validated `%N`) | Pane switching within a shared session is allowed (active pane); same tmux server/session identity assumed trusted |
-| Command/argument injection | Session names, paste text, keys, PID, config paths, `__exec` env file | All subprocesses argv-only (`exec.CommandContext`); fixed daemon tmux command set; targets validated `$N`/`%N`; names compared in Go never interpolated; buffer names daemon-generated; stdin for paste; key whitelist; PID parsed integer; `__exec` validates private parent dir/file owner/mode; no shell APIs; tests malicious session name/paste/PID/env helper | tmux binaries trusted; config paths trusted user files; `rc run` user command/args intentional; same-user env files are within trust boundary |
-| Terminal escape/control injection | Pasted text / terminal output | tmux default vis sanitization retained (no `-S`): ESC/C0 rendered visible; CR and NUL rejected; multiline requires target bracketed paste; no raw text through `send-keys`; paste never appends Enter; tests ESC/CR/NUL/control bytes and bracketed markers | Target app receiving bracketed paste content is trusted to handle it; local terminal user can still type control chars directly |
+| Session data leak / unauthorized session | Enrolled device asking for another session | Explicit share list; each share pinned to keeper PID + start token + session ID + creation time + name; revalidated from live metadata every request/poll and immediately before input; list filters; missing/unshared/renamed/recreated return 404; tests isolation+rename+reuse | Authorized device can read/control all explicitly shared sessions; share management is local CLI only |
+| Session/pane identity reuse | Session recreated/renamed or keeper restarted (PID reuse) | Identity includes keeper PID + process-start token, session ID, session_created and name; recreated same-name session not auto-shared; re-share explicitly; stale metadata detected via token mismatch and never acted on | A recreated session reusing name+creation second is still distinguished by keeper PID/token; same-session identity assumed trusted |
+| Command/argument injection | Session names, paste text, keys, PID, config paths, launch env hand-off | All subprocesses argv-only (`exec.CommandContext`); `rc run` execs the user command directly with its original argv (no shell wrapper, no interpolation); session IDs validated (`24-hex`, legacy `$N` accepted only for state loading); names compared in Go never interpolated; paste/key input travels as framed IPC payloads; key whitelist; PID parsed integer and matched only against rc-managed sessions; keeper launch env travels in a one-shot 0600 file deleted at startup; tests malicious session name/paste/PID | Config paths trusted user files; `rc run` user command/args intentional; same-user processes are within the trust boundary |
+| Terminal escape/control injection | Pasted text / terminal output | Keeper VT emulator consumes OSC/DCS/APC (clipboard/hyperlink payloads dropped, never proxied); snapshots carry SGR CSI only; CR and NUL rejected server-side; multiline requires target bracketed paste; bracketed-paste markers in pasted text refused at server, backend and keeper (defense in depth); paste arrives as one atomic IPC unit, never appended Enter; tests ESC/CR/NUL/control bytes and bracketed markers | Target app receiving bracketed paste content is trusted to handle it; local terminal user can still type control chars directly |
 | Stored/reflected XSS in UI | Terminal output, session/device names, API errors | JSON encoding; all untrusted DOM writes via `textContent`/text nodes; ANSI SGR styling rendered only as validated `element.style` values on created spans (OSC/hyperlinks/clipboard ops dropped, malformed sequences ignored, segment-count fallback to plain text); no `innerHTML`/`eval`/`Function`/`document.write`; strict CSP `default-src 'self'`, `script-src 'self'`, no inline; `nosniff`; pair page/PWA static checks; tests untrusted `<script>`/img output and hostile ANSI fixtures | Browser/CSP engine trusted; no third-party scripts; no service worker cache |
-| Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); inputs queue outside `authGate` (deduper → input lock → gate order) so revoke never waits behind queued input — queued requests re-authenticate under the gate and are rejected before executing, while an input already executing inside tmux may complete (≤ its tmux timeout); revoke then removes the device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
+| Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); inputs queue outside `authGate` (deduper → input lock → gate order) so revoke never waits behind queued input — queued requests re-authenticate under the gate and are rejected before executing, while an input already executing in the keeper may complete (≤ its bounded write); revoke then removes the device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
 | Input replay / duplicate execution | Reconnect, retry, browser/network ambiguity | No persisted queues or automatic replay; UI never auto-retries; composer preserved; explicit feedback distinguishes rejected vs uncertain; optional `X-RC-Request-Id` bounded TTL deduper waits on concurrent duplicate and records only success; per-session input mutex; tests duplicate concurrent same-id executes once | If client loses response after execution and manually retries with a new id, text can duplicate; UI warns to check terminal; local input is not atomic with remote input |
-| Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon never attaches/resizes/kills/renames tmux sessions; only short-lived read/paste/key commands; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; no built-in tunnel supervisor; tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve tmux sessions; hard crash mid-paste can leave one `rc-*` tmux paste buffer or one `~/.rc/run/env-*` 0600 snapshot until cleanup (>1h opportunistic) |
+| Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon owns no PTYs or children; it only proxies IPC to keepers; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; no built-in tunnel supervisor; tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve sessions; killing a keeper kills its child (documented, accepted failure domain) |
 | Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only (plus configured direct listeners behind the exposure gate); the plain HTTP listener is bound only in local-only mode and accepts loopback Host names only; public Host names require a Mac-terminated HTTPS TLS 1.3 listener (`tls_listen` behind an opaque relay, or gated `direct_listen`) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`. TLS listener Host allowlists exclude loopback names. There is no reverse-proxy mode: no configuration derives scheme/`Secure` from forwarded headers, and `X-Forwarded-*`/`Cf-*` headers are never trusted. Remote listeners require `require_pop=true` and `max_devices=1`. **Cloudflare Tunnel (optional, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection. With `require_pop`, every API request (reads and streaming included) additionally requires a signature from the device's WebCrypto key, so a stolen cookie alone grants nothing; PoP does not encrypt payloads, so confidentiality against a terminating relay still requires the opaque-TLS (SSH/WireGuard) transports | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
-| Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; tmux command timeout 5s; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
-| Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug tmux logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
-| Lifecycle/install abuse | Local user / installer | Install no sudo/root; only `~/.local/bin/rc`, `~/Library/LaunchAgents/dev.rc.daemon.plist`, `~/.rc`; atomic binary copy; launchd runs user label with Umask 077; uninstall default preserves state; `--purge` preflights canonical path and refuses `/`, system roots, home/cwd ancestors, symlinks, unapproved names, and partial removal before validation; tmux config untouched; fake launchctl tests | User launching `rc install` trusts repo/binary and current PATH/Go toolchain; relay/DNS/cert setup external |
-| Supply chain/dependencies | Third-party code | Zero external Go modules (`go list -m all` = `rc`); zero npm/frontend packages; assets embedded; no CDN | Go stdlib/toolchain, tmux, OpenSSH, macOS are system trust; no `govulncheck` installed in environment |
+| Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; keeper snapshot clamp 256 KiB; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
+| Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
+| Lifecycle/install abuse | Local user / installer | Install no sudo/root; only `~/.local/bin/rc`, `~/Library/LaunchAgents/dev.rc.daemon.plist`, `~/.rc`; atomic binary copy; launchd runs user label with Umask 077; uninstall default preserves state; `--purge` preflights canonical path and refuses `/`, system roots, home/cwd ancestors, symlinks, unapproved names, and partial removal before validation; fake launchctl tests | User launching `rc install` trusts repo/binary and current PATH/Go toolchain; relay/DNS/cert setup external |
+| Supply chain/dependencies | Third-party code | Zero external Go modules (`go list -m all` = `rc`); zero npm/frontend packages; assets embedded; no CDN | Go stdlib/toolchain, OpenSSH, macOS are system trust; no `govulncheck` installed in environment |
 
 ## Authentication, authorization and credential lifecycle
 
@@ -132,13 +147,13 @@ updates exist.
    global) and returns 401/429. When PoP applies (point 10) the request must also
    carry a valid signature over method, path, body hash, device ID, challenge
    nonce and daemon boot ID; the nonce is single-use. Mutations re-auth under
-   `authGate.RLock` and again under session lock before tmux execution. Admin
+   `authGate.RLock` and again under session lock before keeper execution. Admin
    routes are not installed on TCP.
 5. **Revocation**: `rc revoke ID` (unique prefix/full) or `rc off` acquires
    `authGate.Lock` (waits for in-flight mutations), updates persisted state, closes
    matching stream channels (`revocationHub.revokeDevice/revokeAll`), returns.
    Active SSE handlers return immediately; token no longer authenticates. `rc off`
-   also clears shares and pending enrollments; tmux sessions remain.
+   also clears shares and pending enrollments; managed sessions remain.
 6. **Expiry**: devices fail auth after `ExpiresAt`; active SSE sets a timer until
    expiry and closes; `rc devices` marks expired. Re-pair/revoke removes records.
 7. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes
@@ -331,16 +346,22 @@ history. Machine-specific configuration and credentials live outside the repo.
    that never terminates TLS). Plain HTTP accepts loopback Host names only;
    public Host names require the TLS listener; local admin only on
    filesystem-protected Unix socket with a daemon flock.
-3. Session identity is pinned (tmux server PID + session ID + creation time + name)
-   and authorization is rechecked live before capture/paste/keys and on each poll;
-   `rc run` shares the exact captured identity, never a re-resolved name.
-4. No shell/interpolation of untrusted values; explicit argv; fixed daemon tmux
-   command set; no arbitrary tmux/shell/file/upload APIs.
-5. Never attach/resize/rename/kill/create unrelated tmux sessions; CLI `run` creates
-   and marks only its own session; daemon owns no session lifecycle.
-6. Paste: unique buffer, stdin load, `-p -r -d`, default tmux sanitization, no Enter
-   appended, CR/NUL rejected, multiline requires bracketed paste, buffer cleanup on
-   failure; keys only whitelisted names.
+3. Session identity is pinned (keeper PID + start token + session ID + creation
+   time + name) and authorization is rechecked live before capture/paste/keys
+   and on each poll; `rc run` shares the exact captured identity, never a
+   re-resolved name.
+4. No shell/interpolation of untrusted values; explicit argv (`rc run` execs
+   the user command directly); keepers expose no network surface and no
+   process-launch API — remote clients can only drive sessions the owner
+   launched locally with `rc run`.
+5. Never attach/resize/rename/kill/create unrelated sessions or processes;
+   each keeper owns exactly its own PTY + child; daemon owns no session
+   lifecycle and its death cannot terminate a managed CLI.
+6. Paste: one atomic IPC unit, keeper-side bracketed-paste wrap under lock,
+   marker payloads refused at server/backend/keeper, no Enter appended,
+   CR/NUL rejected, multiline requires bracketed paste; keys only
+   whitelisted names; every input unit is acked (accepted/refused) so
+   nothing is silently dropped as delivered.
 7. Untrusted output/names rendered only via JSON + `textContent`; CSP/no inline/no
    external assets; no service worker caching of terminal/auth data.
 8. No credentials in logs, state plaintext, query strings, browser storage or
@@ -356,7 +377,7 @@ history. Machine-specific configuration and credentials live outside the repo.
    action/session/payload fingerprint (different input => conflict), only
    successful results cached.
 10. Bounded resources everywhere: connections, SSE clients, body/capture size,
-    lines, tmux timeout, write deadlines, rate limits, channel size 1 latest-wins,
+    lines, keeper bounds (queue/ring/snapshot), write deadlines, rate limits, channel size 1 latest-wins,
     state/config/env/cover limits.
 11. TLS only via stdlib with MinVersion TLS 1.3, validated key/cert/host coverage,
     private key regular/current-owner/no group/world bits, no `InsecureSkipVerify`
@@ -368,7 +389,7 @@ history. Machine-specific configuration and credentials live outside the repo.
     ECDSA P-256 (device proof of possession) from stdlib/WebCrypto with
     server-issued single-use challenges; no application-layer encryption.
 12. Bounded shutdown/restart (short graceful drain + forced close; hub context)
-    does not touch tmux sessions; machine reboot limits documented honestly.
+    does not touch keeper sessions; machine reboot limits documented honestly.
 13. Automatic router mappings are opt-in (`pcp_enabled`) and exist only
     while exposure is on: RFC 6887 MAP requests to the default gateway with
     capped lifetimes (<=30m), persisted nonces (0600), epoch-divergence
@@ -406,7 +427,7 @@ history. Machine-specific configuration and credentials live outside the repo.
 | Session auth/isolation/identity pin/rename/reuse | `TestSessionsIsolationRenameAndReuse`, `TestStoreShareIdentityPin`, `TestMaliciousSessionNameIsData` |
 | CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, `TestDaemonStartReleasesLockOnUnixListenFailure`, `TestWaitForDaemonGoneStaleSocket` |
 | Terminal safety, injection, paste/control/bracket/keys, dedupe/concurrency, transactional state | `TestTmuxPasteKeysAndInjection`, `TestPasteAndKeysAPI`, `TestInputDedupeAndSerialization`, `TestConcurrentRequestsAndBuffers`, `TestTmuxCaptureBounds`, `TestTailBuffer`, `TestTrimTailLines`, `TestRedactDebugArgs`, `TestStoreMutationsRollbackOnPersistenceFailure`, `TestOffPersistenceFailureKeepsConsistentState`, `TestWriteFileAtomicDirSyncFailure`, `TestStoreDirSyncFailureCommitsVisibleState` |
-| XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+tmux end to end |
+| XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+keepers end to end |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, `TestRevokeDoesNotWaitForQueuedInputs`, `TestOffClearsPendingEnrollmentsAtomically`, `TestPairReplaceClearsPriorPendingEnrollments`, browser harness revocation copy/list/draft clearing checks, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
 | Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPChallengeExemptFromGlobalAPILimiter`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
@@ -491,25 +512,25 @@ history. Machine-specific configuration and credentials live outside the repo.
   visibility is unacceptable. Mac-terminated HTTPS (validated cert/key) is
   the only supported origin for public hosts; the plain HTTP listener is
   bound only in local-only mode, and there is no proxy mode.
-- Hard crash mid-operation can leave one `rc-*` tmux paste buffer (contains pasted
-  text) or one `~/.rc/run/env-*` 0600 env snapshot (contains environment) until
-  manual cleanup/opportunistic >1h cleanup; consider startup cleanup in P3.
+- A keeper killed mid-paste loses that input (fail-safe direction); the
+  one-shot launch file (0600, deleted at keeper startup) never persists
+  environment beyond startup.
 - Failed persistence makes revocation/share/off mutations fail with an error and
   leave in-memory/on-disk/stream state unchanged (transactional rollback); the
   operator must retry. Revocation is not claimed under an unwritable state dir.
 - A daemon shutdown context deadline can force-close HTTP/SSE connections after a
   short grace drain; in-flight HTTP requests may be interrupted. Tmux sessions
   are never affected.
-- Full-screen/alternate-screen TUIs may have no tmux scrollback or collapse content
-  in snapshots; rc is not a terminal emulator.
-- Machine reboot terminates tmux sessions (tmux limitation); launchd restarts
+- Remote snapshots come from a documented VT subset (no rewrap on resize,
+  no graphics); local attachment is raw passthrough and unaffected.
+- Machine reboot terminates all sessions (no process survives a reboot); launchd restarts
   daemon and persists devices/shares/config, but sessions must be restarted.
 - macOS launchd installation only; Linux daemon/CLI is best effort without a
   systemd installer. `govulncheck` was not available in the environment and was not
   installed (requires approval); run it in CI/review if available.
-- Environment snapshot file for `rc run` briefly stores environment (including any
-  secrets in env) at 0600 in 0700 `~/.rc/run`; deleted before exec; same-user
-  boundary; crash residue noted above.
+- The one-shot launch file for `rc run` briefly stores the child environment
+  (including any secrets in env) at 0600 in the 0700 session dir; the keeper
+  reads and deletes it at startup; same-user boundary.
 - UI clipboard behavior depends on iOS Safari permissions; no offline service
   worker by design (avoids caching sensitive data); PWA installability follows
   Safari Home Screen support.
