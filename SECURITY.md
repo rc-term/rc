@@ -4,13 +4,14 @@
 
 This is a feature-frozen release candidate. It implements device
 authentication, explicit pairing/revocation, loopback-only daemon listeners and
-optional external remote paths (Cloudflare Tunnel or OpenSSH reverse-forwarded
-TLS 1.3). Independent adversarial reviews and real-device acceptance are
-complete for the V1 baseline; publication remains pending the maintainer's
-explicit approval (the repository is not yet tagged or published). The local
-`impl/relay-confidentiality` branch (device proof of possession, Mac identity
-pinning, `require_pop`) is **not** part of the accepted V1 baseline and has
-not merged; its iOS Phase 0 validation is still pending real-device acceptance.
+optional remote paths (rc-managed or owner-run Cloudflare Tunnel with
+end-to-end encryption, OpenSSH reverse-forwarded TLS 1.3, direct, or a
+self-hosted relay). Three independent whole-system audits, two delta
+reviews, and two closure delta reviews have been run against it;
+physical iPhone acceptance is performed by the maintainer on their own
+device before any stable release. Publication remains pending the
+maintainer's explicit approval (the repository is not yet tagged or
+published).
 Security checks fail closed; no telemetry, analytics, external assets or automatic
 updates exist.
 
@@ -28,6 +29,18 @@ below; a malicious same-user process gains no privilege it does not
 already have (it could signal sibling keepers directly). Managed
 children never inherit `RC_*` variables. Legacy tmux-pinned shares in
 old state files still load but never match and fail closed.
+
+## Reporting vulnerabilities
+
+Please report suspected vulnerabilities privately — do not open a
+public issue with exploit details. Preferred channel: GitHub
+Security Advisories/private vulnerability reporting on the public
+repository. If that is unavailable, open a minimal public issue
+asking for a private contact channel (no technical details in the
+issue itself). Reports covering authentication/E2EE, the keeper IPC
+boundary, tunnel process ownership, or the verifier/bundle trust
+chain are especially valuable. There is no bug-bounty program; credit
+is given in release notes with the reporter's permission.
 
 ## Assets and trust boundaries
 

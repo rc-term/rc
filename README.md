@@ -952,3 +952,12 @@ loopback cookie is not `Secure` (loopback only; remote uses HTTPS); global rate
 limits can temporarily throttle legitimate users during abuse; same-user local
 processes are trusted (keeper IPC roles are self-asserted within the same-user
 boundary); if a keeper is killed, its child does not survive.
+
+## License
+
+Copyright 2026 Gabriele Mastrapasqua. Licensed under the Apache
+License, Version 2.0 (see `LICENSE`). Third-party components are
+listed with their required notices in `THIRD-PARTY-NOTICES.md`
+(coder/websocket, flynn/noise, golang.org/x/crypto, golang.org/x/sys;
+the Go standard library ships inside the binary under Go's own
+license). RC does not relicense third-party code.
