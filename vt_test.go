@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func vtSnap(t *testing.T, v *VT) string {
@@ -260,5 +261,39 @@ func TestVTCombiningCap(t *testing.T) {
 	text, _ := v.Snapshot(5, 1<<20)
 	if n := len([]rune(text)); n > 64 {
 		t.Fatalf("combining cluster unbounded: %d runes", n)
+	}
+}
+
+// Regression (M1): snapshot cost must stay proportional to the byte
+// budget, not quadratic in total scrollback (probe: ~2s for SGR-dense
+// full-width lines before the fix).
+func TestVTSnapshotCostBounded(t *testing.T) {
+	v := NewVT(1000, 50)
+	line := "\x1b[31m" + strings.Repeat("x", 1000) + "\x1b[0m\r\n"
+	chunk := []byte(strings.Repeat(line, 500))
+	for i := 0; i < 6; i++ { // 3000 lines into scrollback+screen
+		v.Write(chunk)
+	}
+	start := time.Now()
+	text, _ := v.Snapshot(10000, 1<<20)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("snapshot took %v for 1MiB budget (quadratic re-join?)", elapsed)
+	}
+	if len(text) > 1<<20 {
+		t.Fatalf("snapshot exceeds byte budget: %d", len(text))
+	}
+}
+
+// Regression (L3): REP amplification is budgeted per Write chunk.
+func TestVTREPAmplificationBounded(t *testing.T) {
+	v := NewVT(80, 24)
+	var b strings.Builder
+	b.WriteString("a")
+	b.WriteString(strings.Repeat("\x1b[10000b", 20000))
+	start := time.Now()
+	v.Write([]byte(b.String()))
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("REP flood took %v (unbounded repeat work)", elapsed)
 	}
 }

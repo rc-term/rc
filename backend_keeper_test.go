@@ -235,3 +235,18 @@ func TestKeeperBackendPrunesDeadSession(t *testing.T) {
 	}, "dead session pruned from List")
 	b.Close() // must not panic or hang (Cleanup also calls it)
 }
+
+// Regression (L5): backend PasteText itself refuses bracketed-paste
+// markers, independently of server-side validation.
+func TestKeeperBackendPasteMarkerRefused(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "pb", "/bin/cat")
+	ctx := context.Background()
+	err := b.PasteText(ctx, sess.Meta.SID, "x\x1b[200~y")
+	if err == nil || !strings.Contains(err.Error(), "markers") {
+		t.Fatalf("marker paste err = %v, want markers refusal", err)
+	}
+	if err := b.PasteText(ctx, sess.Meta.SID, "clean\n"); err != nil {
+		t.Fatalf("clean paste after refusal: %v", err)
+	}
+}

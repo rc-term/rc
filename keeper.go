@@ -5,6 +5,7 @@ package main
 // See NATIVE.md sections 2, 5, 6.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -285,6 +286,12 @@ func filterKeeperEnv(env []string) []string {
 	hasTerm := false
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "RC_") {
+			// Never leak RC's own configuration (RC_HOME etc.)
+			// into the managed CLI: a nested rc there would
+			// silently target the wrong runtime directory.
+			continue
+		}
 		switch key {
 		case "TMUX", "TMUX_PANE", "TMUX_TMPDIR":
 			continue
@@ -357,19 +364,27 @@ func (k *keeper) broadcastExited(code int) {
 		conns = append(conns, c)
 	}
 	k.mu.Unlock()
+	// Fan out concurrently under one global deadline: sequential
+	// 2s-per-conn retries could delay shutdown by ~2s × conn count.
+	deadline := time.Now().Add(2 * time.Second)
+	var wg sync.WaitGroup
 	for _, c := range conns {
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			if c.enqueue(frameExited, payload) {
-				break
+		wg.Add(1)
+		go func(c *kconn) {
+			defer wg.Done()
+			for {
+				if c.enqueue(frameExited, payload) {
+					return
+				}
+				if time.Now().After(deadline) {
+					c.close()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
-			if time.Now().After(deadline) {
-				c.close()
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		}(c)
 	}
+	wg.Wait()
 }
 
 func (k *keeper) inputWriter() {
@@ -495,12 +510,6 @@ func (k *keeper) fanoutOutput(chunk []byte) {
 		}
 	}
 	k.ringMu.Unlock()
-}
-
-func (k *keeper) writePTY(data []byte) {
-	k.inputMu.Lock()
-	defer k.inputMu.Unlock()
-	k.enqueueInputLocked(data)
 }
 
 // writePTYLocked writes all of data to the master; inputMu must be held.
@@ -666,7 +675,7 @@ func (k *keeper) handleConn(conn net.Conn) {
 		}(stolen)
 	}
 	if isLocal {
-		k.applyResize(hello.Cols, hello.Rows)
+		k.applyControllerResize(c, hello.Cols, hello.Rows)
 		k.writeMeta(true) // attach transitions are rare: never throttle
 	}
 	go c.writer()
@@ -762,13 +771,19 @@ func (k *keeper) handleInput(c *kconn, payload []byte) {
 	switch c.role {
 	case "local":
 		if isController {
-			k.enqueueInputLocked(payload)
-			status = inputAckAccepted
+			if k.enqueueInputLocked(payload) {
+				status = inputAckAccepted
+			} else {
+				status = inputAckRefusedFull
+			}
 		}
 	case "remote":
 		if !hasController {
-			k.enqueueInputLocked(payload)
-			status = inputAckAccepted
+			if k.enqueueInputLocked(payload) {
+				status = inputAckAccepted
+			} else {
+				status = inputAckRefusedFull
+			}
 		} else {
 			status = inputAckRefusedOwned
 		}
@@ -818,7 +833,14 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 		data = wrapped
 	}
 	if status == inputAckAccepted {
-		k.enqueueInputLocked(data)
+		// Defense in depth: the wrap above must never be broken
+		// out of by marker bytes in the payload itself (the server
+		// validates too, but the keeper is the last line).
+		if bytes.Contains(payload, pasteStartMarker) || bytes.Contains(payload, pasteEndMarker) {
+			status = inputAckRefusedPaste
+		} else if !k.enqueueInputLocked(data) {
+			status = inputAckRefusedFull
+		}
 	}
 	k.inputMu.Unlock()
 	k.vtMu.Unlock()
@@ -837,7 +859,10 @@ func (k *keeper) handleSnapshotReq(c *kconn, payload []byte) {
 		maxLines = 2000
 	}
 	maxBytes := req.MaxBytes
-	if maxBytes < (4<<10) || maxBytes > (1<<20) {
+	// Cap accepted snapshot bytes well below maxFrameBytes: JSON
+	// escaping of ESC-dense text can nearly double the frame size,
+	// and an oversized frame gets the connection dropped.
+	if maxBytes < (4<<10) || maxBytes > (256<<10) {
 		maxBytes = 256 << 10
 	}
 	k.vtMu.Lock()
@@ -864,10 +889,6 @@ func (k *keeper) handleMetaReq(c *kconn) {
 	k.mu.Unlock()
 	payload, _ := marshalFrame(resp)
 	c.enqueue(frameMeta, payload)
-}
-
-func (k *keeper) applyResize(cols, rows int) {
-	k.applyControllerResize(nil, cols, rows)
 }
 
 // applyControllerResize applies dimensions only if c is still the
@@ -1036,8 +1057,12 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 		meta, metaOK := readVerifiedMeta(dir, sid)
 		_ = cmd.Process.Kill()
 		<-procDone
-		if metaOK && meta.ChildPID > 1 &&
-			(meta.ChildStarted == 0 || pidStartToken(meta.ChildPID) == meta.ChildStarted) {
+		// Token 0 means identity unverifiable (child already gone
+		// when recorded): never group-kill on a guess — PID reuse
+		// could make an unrelated group the target. Killing the
+		// keeper closes the PTY master and the child gets SIGHUP.
+		if metaOK && meta.ChildPID > 1 && meta.ChildStarted != 0 &&
+			pidStartToken(meta.ChildPID) == meta.ChildStarted {
 			_ = syscall.Kill(-meta.ChildPID, syscall.SIGKILL)
 		}
 		cleanupDir()

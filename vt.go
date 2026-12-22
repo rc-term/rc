@@ -105,6 +105,7 @@ type VT struct {
 	state       vtState
 	pending     []byte // incomplete UTF-8 tail in ground state
 	scrollCells int    // running cell count of scrollback (incremental trim)
+	repBudget   int    // remaining REP expansions allowed this Write (amplification bound)
 	csiParam    []byte
 	csiInter    []byte
 	csiPriv     byte // '?', '>', '=', '<' or 0
@@ -174,6 +175,7 @@ func (v *VT) queueResponse(b []byte) {
 
 // Write feeds one raw PTY output chunk through the parser.
 func (v *VT) Write(p []byte) {
+	v.repBudget = 65536
 	data := append(v.pending, p...)
 	v.pending = nil
 	for len(data) > 0 {
@@ -933,6 +935,9 @@ func (v *VT) dispatchCSI(final byte) {
 		v.cx = clampInt(col-1, 0, v.cols-1)
 		v.wrapPending = false
 	case 'I':
+		if n1 > v.cols { // tabs beyond the right edge are no-ops
+			n1 = v.cols
+		}
 		for i := 0; i < n1; i++ {
 			next := (v.cx/8 + 1) * 8
 			v.cx = next
@@ -940,6 +945,9 @@ func (v *VT) dispatchCSI(final byte) {
 		v.wrapPending = false
 		v.clampCursor()
 	case 'Z':
+		if n1 > v.cols {
+			n1 = v.cols
+		}
 		for i := 0; i < n1; i++ {
 			v.cx -= 8
 		}
@@ -974,10 +982,16 @@ func (v *VT) dispatchCSI(final byte) {
 		}
 	case 'b':
 		if v.lastChar != "" {
-			// Bounded repeat work per sequence (documented subset).
+			// Bounded repeat work per sequence and per Write
+			// chunk (documented subset): REP is the classic
+			// amplification vector (bytes in -> runes processed).
 			if n1 > 10000 {
 				n1 = 10000
 			}
+			if n1 > v.repBudget {
+				n1 = v.repBudget
+			}
+			v.repBudget -= n1
 			for i := 0; i < n1; i++ {
 				v.putRune([]rune(v.lastChar)[0])
 			}
@@ -1409,16 +1423,29 @@ func (v *VT) Snapshot(maxLines, maxBytes int) (string, bool) {
 		refs = refs[len(refs)-maxLines:]
 		truncated = true
 	}
-	lines := make([]string, len(refs))
-	for i, l := range refs {
-		lines[i] = renderLine(l)
+	// Render from the tail under the byte budget and join once:
+	// cost stays proportional to the returned size, never to total
+	// scrollback, and vtMu is not held for quadratic re-joins.
+	var rev []string
+	used := 0
+	for i := len(refs) - 1; i >= 0; i-- {
+		line := renderLine(refs[i])
+		sep := 0
+		if len(rev) > 0 {
+			sep = 1
+		}
+		if len(rev) > 0 && used+sep+len(line) > maxBytes {
+			truncated = true
+			break
+		}
+		rev = append(rev, line)
+		used += sep + len(line)
+	}
+	lines := make([]string, len(rev))
+	for j, l := range rev {
+		lines[len(rev)-1-j] = l
 	}
 	text := strings.Join(lines, "\n")
-	for len(text) > maxBytes && len(lines) > 1 {
-		lines = lines[1:]
-		text = strings.Join(lines, "\n")
-		truncated = true
-	}
 	if len(text) > maxBytes {
 		// Single oversized line (e.g. huge combining cluster):
 		// hard-truncate at a rune boundary.

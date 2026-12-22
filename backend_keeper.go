@@ -232,6 +232,9 @@ func (b *KeeperBackend) callOn(ctx context.Context, c *keeperCachedConn, reqTyp 
 		case frameInputAck:
 			continue // stale ack for an earlier input on this conn
 		case frameExited:
+			// Drop the conn (see sendInputFrame): a late ack must
+			// never satisfy a later write on a redialed stream.
+			b.dropConn(c)
 			return nil, errNotFound
 		case frameError:
 			var em errorMsg
@@ -288,6 +291,11 @@ func (b *KeeperBackend) Snapshot(ctx context.Context, id string, maxLines, maxBy
 }
 
 func (b *KeeperBackend) PasteText(ctx context.Context, id, text string) error {
+	// Defense in depth (server validates too): markers in the text
+	// would break out of the keeper's bracketed-paste wrap.
+	if strings.Contains(text, "\x1b[200~") || strings.Contains(text, "\x1b[201~") {
+		return errors.New("bracketed-paste markers not allowed in text")
+	}
 	sess, err := b.find(id)
 	if err != nil {
 		return err
@@ -335,10 +343,17 @@ func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSessi
 				return nil
 			case inputAckRefusedOwned:
 				return errInputOwned
+			case inputAckRefusedFull:
+				return errors.New("keeper input queue full; retry")
+			case inputAckRefusedPaste:
+				return errors.New("bracketed-paste markers not allowed in text")
 			default:
 				return errors.New("keeper refused input (role)")
 			}
 		case frameExited:
+			// Drop the conn so a late ack queued after Exited can
+			// never be misread as the next write's result.
+			b.dropConn(c)
 			return errNotFound
 		case frameError:
 			var em errorMsg

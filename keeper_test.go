@@ -396,3 +396,82 @@ func TestKeeperStolenControllerClosedPromptly(t *testing.T) {
 		}
 	}
 }
+
+// Regression (L5): paste payloads containing bracketed-paste markers
+// are refused by the keeper itself (defense in depth behind server
+// validation), never delivered to the child.
+func TestKeeperPasteMarkerRefused(t *testing.T) {
+	script := heartbeatScript(t)
+	sess, _ := startTestKeeper(t, "pastemark", "/bin/sh", script)
+	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := keeperHello(conn, "remote", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(conn, framePaste, []byte("hi\x1b[201~echo pwned\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		typ, p, err := readFrame(conn)
+		if err != nil {
+			t.Fatalf("reading ack: %v", err)
+		}
+		if typ == frameInputAck {
+			if len(p) != 1 || p[0] != inputAckRefusedPaste {
+				t.Fatalf("paste-marker ack = %v, want refusedPaste", p)
+			}
+			return
+		}
+	}
+}
+
+// Regression (M3): when the bounded input queue is full, input must
+// be acked RefusedFull — never silently dropped as Accepted. Tested
+// at unit level with a pre-filled queue (a wedged-PTY integration
+// variant is OS-buffer-dependent: Darwin's line discipline absorbs
+// megabytes of unread input).
+func TestKeeperInputQueueFullRefused(t *testing.T) {
+	k := &keeper{inputQueue: make(chan []byte, 32)}
+	for i := 0; i < 32; i++ {
+		k.inputQueue <- []byte("x")
+	}
+	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
+	k.handleInput(c, []byte("hello"))
+	select {
+	case f := <-c.out:
+		if f.typ != frameInputAck || len(f.payload) != 1 || f.payload[0] != inputAckRefusedFull {
+			t.Fatalf("full-queue ack = %v/%v, want RefusedFull", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no ack enqueued")
+	}
+	// Paste path has the same contract.
+	k.vt = NewVT(80, 24)
+	k.handlePaste(c, []byte("paste-data"))
+	select {
+	case f := <-c.out:
+		if f.typ != frameInputAck || len(f.payload) != 1 || f.payload[0] != inputAckRefusedFull {
+			t.Fatalf("full-queue paste ack = %v/%v, want RefusedFull", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no paste ack enqueued")
+	}
+}
+
+// Regression (L7): RC_* variables never reach the managed child.
+func TestFilterKeeperEnvStripsRC(t *testing.T) {
+	got := filterKeeperEnv([]string{"RC_HOME=/secret", "RC_TOKEN=x", "TMUX=/tmp/x", "PATH=/bin", "TERM=xterm"})
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "RC_") || strings.HasPrefix(kv, "TMUX") {
+			t.Fatalf("leaked into child env: %q", kv)
+		}
+	}
+	joined := strings.Join(got, "\n")
+	if !strings.Contains(joined, "PATH=/bin") || !strings.Contains(joined, "TERM=xterm") {
+		t.Fatalf("kept vars missing: %v", got)
+	}
+}
