@@ -115,15 +115,21 @@ func TestKeeperLifecycleAndOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	typ, payload, err := readFrame(conn)
-	conn.Close()
-	if err != nil || typ != frameError {
-		t.Fatalf("expected ownership error frame, got typ=%d err=%v", typ, err)
-	}
-	var em errorMsg
-	_ = json.Unmarshal(payload, &em)
-	if !strings.Contains(em.Msg, "local terminal") {
-		t.Fatalf("unexpected ownership msg: %q", em.Msg)
+	// Ownership refusal is reported as a refused InputAck (every
+	// input gets exactly one ack); skip any interleaved frames.
+	for {
+		typ, payload, err := readFrame(conn)
+		if err != nil {
+			conn.Close()
+			t.Fatalf("expected ownership refusal ack, got err=%v", err)
+		}
+		if typ == frameInputAck {
+			conn.Close()
+			if len(payload) != 1 || payload[0] != inputAckRefusedOwned {
+				t.Fatalf("ownership ack = %v, want refusedOwned", payload)
+			}
+			break
+		}
 	}
 
 	// Local stdin EOF detaches the client; keeper and child survive.
@@ -313,5 +319,80 @@ func TestResolveSelector(t *testing.T) {
 	amb := []discoveredSession{mk("dup", "aaaa1111bbbb2222cccc3333", 1, 2), mk("dup", "bbbb1111cccc2222dddd3333", 3, 4)}
 	if _, err := resolveSelector(amb, "dup"); err != errAmbiguousSession && !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("duplicate name err = %v", err)
+	}
+}
+
+// Regression (B1): exit notification must follow full PTY drain — a
+// fast-exiting child that printed then exited with code 42 must
+// deliver its tail output before the Exited frame.
+func TestKeeperExitTailBeforeExited(t *testing.T) {
+	sess, _ := startTestKeeper(t, "tail", "/bin/sh", "-c", "seq 1 200; echo TAILMARK; exit 42")
+	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := keeperHello(conn, "local", 80, 24); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var out strings.Builder
+	code := -1
+	for {
+		typ, p, err := readFrame(conn)
+		if err != nil {
+			break
+		}
+		switch typ {
+		case frameOutput:
+			out.Write(p)
+		case frameExited:
+			var em exitedMsg
+			_ = json.Unmarshal(p, &em)
+			code = em.Code
+		}
+		if code >= 0 {
+			break
+		}
+	}
+	if code != 42 {
+		t.Fatalf("exit code = %d, want 42 (output %d bytes)", code, out.Len())
+	}
+	if !strings.Contains(out.String(), "TAILMARK") || !strings.Contains(out.String(), "200") {
+		t.Fatalf("exit tail lost: %q", out.String()[:min(200, out.Len())])
+	}
+}
+
+// Regression (B2): a stolen controller's close must be delivered
+// promptly (own goroutine), not after the next input write.
+func TestKeeperStolenControllerClosedPromptly(t *testing.T) {
+	script := heartbeatScript(t)
+	sess, _ := startTestKeeper(t, "steal", "/bin/sh", script)
+	a, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, err := keeperHello(a, "local", 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	b, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	// A new local attach steals control from the previous local one.
+	if _, err := keeperHello(b, "local", 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		typ, _, err := readFrame(a)
+		if err != nil {
+			t.Fatalf("stolen conn ended without close frame: %v", err)
+		}
+		if typ == frameError {
+			return
+		}
 	}
 }

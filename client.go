@@ -115,31 +115,67 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			}
 		}
 	}()
-	defer signal.Stop(winCh)
+	defer func() {
+		signal.Stop(winCh)
+		close(winCh)
+	}()
 
 	// Input goroutine: stdin -> Input frames, Ctrl+\ detach aware.
-	inputDone := make(chan struct{})
+	// Reads run on their own goroutine so a lone ESC (held as a
+	// possible paste-marker prefix) can be flushed after a short
+	// idle timeout instead of sticking in the client (vim Esc).
+	var stdinEOF atomic.Bool
 	go func() {
-		defer close(inputDone)
 		defer conn.Close()
-		scanner := &detachScanner{}
-		buf := make([]byte, 8192)
-		for {
-			n, rerr := stdin.Read(buf)
-			if n > 0 {
-				forward, detach := scanner.feed(buf[:n], termFile != nil)
-				if len(forward) > 0 {
-					if err := writeLocked(frameInput, forward); err != nil {
-						return
-					}
+		type readRes struct {
+			data []byte
+			err  error
+		}
+		reads := make(chan readRes, 4)
+		go func() {
+			buf := make([]byte, 8192)
+			for {
+				n, rerr := stdin.Read(buf)
+				var cp []byte
+				if n > 0 {
+					cp = append([]byte{}, buf[:n]...)
 				}
-				if detach {
-					detached.Store(true)
+				reads <- readRes{data: cp, err: rerr}
+				if rerr != nil {
 					return
 				}
 			}
-			if rerr != nil {
-				return
+		}()
+		scanner := &detachScanner{}
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		var lastFeed time.Time
+		for {
+			select {
+			case r := <-reads:
+				if len(r.data) > 0 {
+					lastFeed = time.Now()
+					forward, detach := scanner.feed(r.data, termFile != nil)
+					if len(forward) > 0 {
+						if err := writeLocked(frameInput, forward); err != nil {
+							return
+						}
+					}
+					if detach {
+						detached.Store(true)
+						return
+					}
+				}
+				if r.err != nil {
+					stdinEOF.Store(true)
+					return
+				}
+			case <-ticker.C:
+				if !scanner.inPaste && len(scanner.pending) > 0 && time.Since(lastFeed) > 50*time.Millisecond {
+					if err := writeLocked(frameInput, scanner.flushPending()); err != nil {
+						return
+					}
+				}
 			}
 		}
 	}()
@@ -186,16 +222,21 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		fmt.Fprintf(stderr, "\nrc: detached: %s\n", fatalMsg)
 		return 1
 	}
-	if detached.Load() {
+	if detached.Load() || stdinEOF.Load() {
 		fmt.Fprintln(stderr, "rc: detached (session keeps running)")
 		return 0
 	}
-	if termFile != nil {
-		fmt.Fprintln(stderr, "rc: detached (session keeps running)")
-		return 0
-	}
-	fmt.Fprintln(stderr, "rc: connection closed (session keeps running)")
-	return 0
+	// Connection ended while stdin was still open: the keeper died
+	// or the session ended abnormally. Never report this as a
+	// clean detach.
+	fmt.Fprintln(stderr, "rc: connection lost (session may have ended; see 'rc ls')")
+	return 1
+}
+
+func (s *detachScanner) flushPending() []byte {
+	out := s.pending
+	s.pending = nil
+	return out
 }
 
 var (

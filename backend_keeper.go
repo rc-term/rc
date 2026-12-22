@@ -65,10 +65,21 @@ func (b *KeeperBackend) List(ctx context.Context) ([]backendSession, error) {
 		return nil, err
 	}
 	found := discoverSessions(b.RunDir)
+	live := make(map[string]bool, len(found))
 	out := make([]backendSession, 0, len(found))
 	for _, s := range found {
+		live[s.Meta.SID] = true
 		out = append(out, keeperToBackend(s))
 	}
+	// Prune cached conns for sessions that no longer exist.
+	b.mu.Lock()
+	for sid, c := range b.conns {
+		if !live[sid] {
+			delete(b.conns, sid)
+			c.conn.Close()
+		}
+	}
+	b.mu.Unlock()
 	return out, nil
 }
 
@@ -76,12 +87,13 @@ func (b *KeeperBackend) find(id string) (discoveredSession, error) {
 	if !keeperSIDRe.MatchString(id) {
 		return discoveredSession{}, errInvalidID
 	}
-	for _, s := range discoverSessions(b.RunDir) {
-		if s.Meta.SID == id {
-			return s, nil
-		}
+	// Verify only the target session (one ps token check, not N).
+	dir := b.RunDir + "/" + id
+	meta, ok := readVerifiedMeta(dir, id)
+	if !ok {
+		return discoveredSession{}, errNotFound
 	}
-	return discoveredSession{}, errNotFound
+	return discoveredSession{Meta: meta, Dir: dir, SocketPath: dir + "/" + socketFileName()}, nil
 }
 
 func (b *KeeperBackend) Meta(ctx context.Context, id string) (backendSession, error) {
@@ -115,29 +127,46 @@ func (b *KeeperBackend) ResolveSelector(ctx context.Context, selector string) (b
 	return b.Meta(ctx, sess.ID)
 }
 
-// cachedConn returns ( dialing if needed ) the per-session remote conn.
+// cachedConn returns (dialing if needed) the per-session remote
+// conn. Dial+hello happen outside b.mu so one slow keeper cannot
+// stall every other session; the hello ack is bound to the
+// discovered identity (SID + keeper PID) before caching.
 func (b *KeeperBackend) cachedConn(sess discoveredSession) (*keeperCachedConn, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.conns == nil {
 		b.conns = make(map[string]*keeperCachedConn)
 	}
 	if c, ok := b.conns[sess.Meta.SID]; ok {
+		b.mu.Unlock()
 		return c, nil
 	}
+	b.mu.Unlock()
+
 	conn, err := dialKeeper(sess.SocketPath, b.timeout())
 	if err != nil {
 		return nil, err
 	}
-	if _, err := keeperHello(conn, "remote", 0, 0); err != nil {
+	ack, err := keeperHello(conn, "remote", 0, 0)
+	if err != nil {
 		conn.Close()
 		if errors.Is(err, errKeeperIncompatible) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %v", errBackendUnavailable, err)
 	}
+	if ack.SID != sess.Meta.SID || ack.KeeperPID != sess.Meta.KeeperPID {
+		conn.Close()
+		return nil, fmt.Errorf("%w: keeper identity mismatch for session %s", errBackendUnavailable, sess.Meta.SID)
+	}
 	c := &keeperCachedConn{conn: conn, sid: sess.Meta.SID, sock: sess.SocketPath}
+	b.mu.Lock()
+	if existing, ok := b.conns[sess.Meta.SID]; ok {
+		b.mu.Unlock()
+		conn.Close()
+		return existing, nil
+	}
 	b.conns[sess.Meta.SID] = c
+	b.mu.Unlock()
 	return c, nil
 }
 
@@ -200,6 +229,8 @@ func (b *KeeperBackend) callOn(ctx context.Context, c *keeperCachedConn, reqTyp 
 		switch typ {
 		case wantTyp:
 			return p, nil
+		case frameInputAck:
+			continue // stale ack for an earlier input on this conn
 		case frameExited:
 			return nil, errNotFound
 		case frameError:
@@ -261,17 +292,15 @@ func (b *KeeperBackend) PasteText(ctx context.Context, id, text string) error {
 	if err != nil {
 		return err
 	}
-	data := []byte(text)
-	if meta, merr := b.metaCall(ctx, sess); merr == nil && meta.BracketedPaste {
-		data = append([]byte("\x1b[200~"), data...)
-		data = append(data, []byte("\x1b[201~")...)
-	}
-	return b.sendInput(ctx, sess, data)
+	// framePaste: the keeper reads bracketed state and wraps
+	// atomically under vtMu+inputMu (no metaCall TOCTOU).
+	return b.sendInputFrame(ctx, sess, framePaste, []byte(text))
 }
 
-// sendInput writes one input frame and briefly polls for an ownership
-// refusal (the keeper has no success reply for input).
-func (b *KeeperBackend) sendInput(ctx context.Context, sess discoveredSession, data []byte) error {
+// sendInputFrame writes one input/paste frame and waits for its
+// InputAck. Outcomes are exact: accepted, refused-owned, refused-
+// role, session-gone, or transport failure (conn dropped).
+func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSession, typ byte, data []byte) error {
 	c, err := b.cachedConn(sess)
 	if err != nil {
 		return err
@@ -281,35 +310,49 @@ func (b *KeeperBackend) sendInput(ctx context.Context, sess discoveredSession, d
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.conn.SetDeadline(deadline)
 		defer c.conn.SetDeadline(time.Time{})
+	} else {
+		_ = c.conn.SetDeadline(time.Now().Add(b.timeout()))
+		defer c.conn.SetDeadline(time.Time{})
 	}
-	if err := writeFrame(c.conn, frameInput, data); err != nil {
+	if err := writeFrame(c.conn, typ, data); err != nil {
 		b.dropConn(c)
 		return fmt.Errorf("%w: %v", errBackendUnavailable, err)
 	}
-	// The keeper answers ownership refusals with an immediate Error
-	// frame; poll briefly for one without blocking the common path.
-	// A refusal arriving after this window is skipped by callOn.
-	_ = c.conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
-	typ, p, rerr := readFrame(c.conn)
-	_ = c.conn.SetReadDeadline(time.Time{})
-	if rerr != nil {
-		return nil // timeout = accepted (no reply expected)
-	}
-	if typ == frameError {
-		var em errorMsg
-		_ = json.Unmarshal(p, &em)
-		if strings.Contains(em.Msg, errInputOwned.Error()) {
-			return errInputOwned
+	for {
+		rtyp, p, rerr := readFrame(c.conn)
+		if rerr != nil {
+			b.dropConn(c)
+			return fmt.Errorf("%w: %v", errBackendUnavailable, rerr)
 		}
-		return errors.New(em.Msg)
+		switch rtyp {
+		case frameInputAck:
+			if len(p) == 0 {
+				b.dropConn(c)
+				return errBackendUnavailable
+			}
+			switch p[0] {
+			case inputAckAccepted:
+				return nil
+			case inputAckRefusedOwned:
+				return errInputOwned
+			default:
+				return errors.New("keeper refused input (role)")
+			}
+		case frameExited:
+			return errNotFound
+		case frameError:
+			var em errorMsg
+			_ = json.Unmarshal(p, &em)
+			if em.Fatal {
+				b.dropConn(c)
+				return fmt.Errorf("%w: %s", errKeeperIncompatible, em.Msg)
+			}
+			return errors.New(em.Msg)
+		default:
+			b.dropConn(c)
+			return errBackendUnavailable
+		}
 	}
-	if typ == frameExited {
-		return errNotFound
-	}
-	// Any other frame (e.g. delayed Pong) is not expected on this
-	// conn; treat as transport desync and redial next time.
-	b.dropConn(c)
-	return errBackendUnavailable
 }
 
 func keyBytes(key string, appCursor bool) ([]byte, bool) {
@@ -359,5 +402,5 @@ func (b *KeeperBackend) SendKey(ctx context.Context, id, key string) error {
 	if !ok {
 		return errInvalidKey
 	}
-	return b.sendInput(ctx, sess, data)
+	return b.sendInputFrame(ctx, sess, frameInput, data)
 }

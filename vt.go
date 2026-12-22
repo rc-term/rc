@@ -102,13 +102,14 @@ type VT struct {
 	lastChar    string
 	lastWidth   int
 
-	state     vtState
-	pending   []byte // incomplete UTF-8 tail in ground state
-	csiParam  []byte
-	csiInter  []byte
-	csiPriv   byte // '?', '>', '=', '<' or 0
-	oscEsc    bool
-	responses [][]byte
+	state       vtState
+	pending     []byte // incomplete UTF-8 tail in ground state
+	scrollCells int    // running cell count of scrollback (incremental trim)
+	csiParam    []byte
+	csiInter    []byte
+	csiPriv     byte // '?', '>', '=', '<' or 0
+	oscEsc      bool
+	responses   [][]byte
 
 	scrollCapLines int
 }
@@ -166,7 +167,7 @@ func (v *VT) TakeResponses() [][]byte {
 }
 
 func (v *VT) queueResponse(b []byte) {
-	if len(v.responses) < 64 {
+	if len(v.responses) < 1024 {
 		v.responses = append(v.responses, b)
 	}
 }
@@ -199,6 +200,12 @@ func (v *VT) Write(p []byte) {
 				v.oscEsc = false
 				if b == '\\' {
 					v.state = vtGround
+				} else {
+					// ESC inside OSC not followed by '\' aborts
+					// the sequence (xterm behavior); reprocess
+					// the byte as an escape initiator.
+					v.state = vtEsc
+					v.escStep(b)
 				}
 				continue
 			}
@@ -280,6 +287,19 @@ func (v *VT) groundStep(data []byte) int {
 		v.putRune(0xFFFD)
 		return 1
 	}
+	// Single-byte C1 forms arriving as UTF-8 runes: CSI/OSC entry.
+	if r == 0x9B {
+		v.state = vtCSI
+		v.csiParam = v.csiParam[:0]
+		v.csiInter = nil
+		v.csiPriv = 0
+		return size
+	}
+	if r == 0x9D {
+		v.state = vtOSC
+		v.oscEsc = false
+		return size
+	}
 	v.putRune(r)
 	return size
 }
@@ -306,6 +326,9 @@ func (v *VT) putRune(r rune) {
 		if mapped, ok := decSpecial[r]; ok {
 			r = mapped
 		}
+	}
+	if isUnicodeControl(r) {
+		r = 0xFFFD
 	}
 	if isCombining(r) {
 		v.appendCombining(r)
@@ -380,7 +403,28 @@ func (v *VT) appendCombining(r rune) {
 	if c.width == 0 {
 		return
 	}
+	// Bound combining growth per cell (a hostile stream of millions
+	// of marks after one glyph must not grow keeper memory).
+	if utf8.RuneCountInString(c.text) >= 24 {
+		return
+	}
 	c.text += string(r)
+}
+
+// isUnicodeControl reports C1 controls and bidi/format controls that
+// must never reach snapshot text verbatim (visual spoofing).
+func isUnicodeControl(r rune) bool {
+	switch {
+	case r >= 0x80 && r <= 0x9F:
+		return true
+	case r == 0x061C || r == 0x200E || r == 0x200F:
+		return true
+	case r >= 0x202A && r <= 0x202E:
+		return true
+	case r >= 0x2066 && r <= 0x206F:
+		return true
+	}
+	return false
 }
 
 func isCombining(r rune) bool {
@@ -506,6 +550,9 @@ func (v *VT) scrollUpRegion(top, bot, n int) {
 	if top < 0 || bot >= v.rows || top > bot {
 		return
 	}
+	if n > bot-top+1 {
+		n = bot - top + 1 // work bound: at most region height
+	}
 	toScrollback := top == 0 && bot == v.rows-1 && v.alt == nil
 	for i := 0; i < n; i++ {
 		if toScrollback {
@@ -520,6 +567,9 @@ func (v *VT) scrollUpRegion(top, bot, n int) {
 func (v *VT) scrollDownRegion(top, bot, n int) {
 	if top < 0 || bot >= v.rows || top > bot {
 		return
+	}
+	if n > bot-top+1 {
+		n = bot - top + 1 // work bound: at most region height
 	}
 	for i := 0; i < n; i++ {
 		copy(v.screen[top+1:bot+1], v.screen[top:bot])
@@ -539,20 +589,20 @@ func (v *VT) pushScrollback(line []vtCell) {
 	cp := make([]vtCell, len(line))
 	copy(cp, line)
 	v.scroll = append(v.scroll, cp)
+	v.scrollCells += len(cp)
 	v.trimScrollback()
 }
 
 func (v *VT) trimScrollback() {
-	for len(v.scroll) > v.scrollCapLines {
+	for len(v.scroll) > v.scrollCapLines || v.scrollCells > vtMaxScrollbackCells {
+		if len(v.scroll) == 0 {
+			break
+		}
+		v.scrollCells -= len(v.scroll[0])
 		v.scroll = v.scroll[1:]
 	}
-	cells := 0
-	for _, l := range v.scroll {
-		cells += len(l)
-	}
-	for cells > vtMaxScrollbackCells && len(v.scroll) > 0 {
-		cells -= len(v.scroll[0])
-		v.scroll = v.scroll[1:]
+	if len(v.scroll) == 0 {
+		v.scrollCells = 0
 	}
 }
 
@@ -659,6 +709,9 @@ func (v *VT) fullReset() {
 
 func (v *VT) enterAlt(saveCursor bool) {
 	if v.alt != nil {
+		if saveCursor {
+			v.saveCursor()
+		}
 		return
 	}
 	if saveCursor {
@@ -712,6 +765,7 @@ func (v *VT) eraseDisplay(mode int) {
 		v.eraseRange(0, 0, v.cols-1, v.rows-1)
 		if mode == 3 {
 			v.scroll = nil
+			v.scrollCells = 0
 		}
 	}
 }
@@ -752,8 +806,7 @@ func (v *VT) csiStep(b byte) {
 	case b == 0x1b:
 		v.state = vtEsc
 	default:
-		// Stray control byte inside CSI: abort the sequence.
-		v.state = vtGround
+		// C0/DEL inside CSI: ignored, sequence continues (xterm).
 	}
 }
 
@@ -912,13 +965,19 @@ func (v *VT) dispatchCSI(final byte) {
 		}
 		normalizeLine(v.screen[v.cy])
 	case 'S':
-		v.scrollUpRegion(v.scrollTop, v.scrollBot, n1)
+		if v.csiPriv == 0 {
+			v.scrollUpRegion(v.scrollTop, v.scrollBot, n1)
+		}
 	case 'T':
 		if v.csiPriv == 0 {
 			v.scrollDownRegion(v.scrollTop, v.scrollBot, n1)
 		}
 	case 'b':
 		if v.lastChar != "" {
+			// Bounded repeat work per sequence (documented subset).
+			if n1 > 10000 {
+				n1 = 10000
+			}
 			for i := 0; i < n1; i++ {
 				v.putRune([]rune(v.lastChar)[0])
 			}
@@ -1000,7 +1059,11 @@ func (v *VT) setModes(params []int, on bool) {
 				v.appCursor = on
 			case 6:
 				v.originMode = on
-				v.cx, v.cy = 0, v.scrollTop
+				if on {
+					v.cx, v.cy = 0, v.scrollTop
+				} else {
+					v.cx, v.cy = 0, 0
+				}
 				v.wrapPending = false
 			case 7:
 				v.autowrap = on
@@ -1062,8 +1125,14 @@ func (v *VT) setMargins(params []int) {
 	if bot-top >= 1 {
 		v.scrollTop = top - 1
 		v.scrollBot = bot - 1
+	} else {
+		v.scrollTop, v.scrollBot = 0, v.rows-1
 	}
-	v.cx, v.cy = 0, v.scrollTop
+	if v.originMode {
+		v.cx, v.cy = 0, v.scrollTop
+	} else {
+		v.cx, v.cy = 0, 0
+	}
 	v.wrapPending = false
 }
 
@@ -1159,9 +1228,11 @@ func extColor(args []int) vtColor {
 		return vtColor{kind: 2, idx: uint8(clampInt(args[1], 0, 255))}
 	}
 	if len(args) >= 4 && args[0] == 2 {
-		// Skip optional colorspace id when 5 values are present.
+		// Colon form: 38:2:<cs>:r:g:b (cs may be empty = -1), or
+		// the short 38:2:r:g:b. Four values after the mode means
+		// the first is the colorspace id and must be skipped.
 		rest := args[1:]
-		if len(rest) == 5 {
+		if len(rest) == 4 {
 			rest = rest[1:]
 		}
 		return vtColor{kind: 3, r: uint8(clampInt(rest[0], 0, 255)), g: uint8(clampInt(rest[1], 0, 255)), b: uint8(clampInt(rest[2], 0, 255))}
@@ -1261,11 +1332,12 @@ func sgrCodes(s vtSGR) string {
 }
 
 func renderLine(line []vtCell) string {
-	// Trim trailing blank (empty-text, width-1) cells.
+	// Trim trailing blank cells only when they carry default SGR;
+	// erase-background blanks (styled) are meaningful content.
 	end := len(line)
 	for end > 0 {
 		c := line[end-1]
-		if c.width == 1 && c.text == "" {
+		if c.width == 1 && c.text == "" && c.sgr == (vtSGR{}) {
 			end--
 			continue
 		}
@@ -1305,7 +1377,7 @@ func renderLine(line []vtCell) string {
 
 func lineBlank(line []vtCell) bool {
 	for _, c := range line {
-		if c.width != 1 || c.text != "" {
+		if c.width != 1 || c.text != "" || c.sgr != (vtSGR{}) {
 			return false
 		}
 	}
@@ -1313,7 +1385,9 @@ func lineBlank(line []vtCell) bool {
 }
 
 // Snapshot renders scrollback + screen (main) or screen only (alt) as
-// SGR-only styled text, tail-bounded by lines/bytes.
+// SGR-only styled text, tail-bounded by lines/bytes. The tail window
+// is selected before rendering so cost stays proportional to the
+// requested bound, not to total scrollback.
 func (v *VT) Snapshot(maxLines, maxBytes int) (string, bool) {
 	if maxLines < 1 {
 		maxLines = 1
@@ -1321,28 +1395,37 @@ func (v *VT) Snapshot(maxLines, maxBytes int) (string, bool) {
 	if maxBytes < 1 {
 		maxBytes = 1 << 20
 	}
-	var lines []string
+	var refs [][]vtCell
 	if v.alt == nil {
-		for _, l := range v.scroll {
-			lines = append(lines, renderLine(l))
-		}
+		refs = append(refs, v.scroll...)
 	}
-	for _, l := range v.screen {
-		lines = append(lines, renderLine(l))
-	}
-	// Drop trailing blank screen lines (scrollback blanks are kept).
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	refs = append(refs, v.screen...)
+	// Drop trailing blank lines (all-default SGR only).
+	for len(refs) > 0 && lineBlank(refs[len(refs)-1]) {
+		refs = refs[:len(refs)-1]
 	}
 	truncated := false
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
+	if len(refs) > maxLines {
+		refs = refs[len(refs)-maxLines:]
 		truncated = true
+	}
+	lines := make([]string, len(refs))
+	for i, l := range refs {
+		lines[i] = renderLine(l)
 	}
 	text := strings.Join(lines, "\n")
 	for len(text) > maxBytes && len(lines) > 1 {
 		lines = lines[1:]
 		text = strings.Join(lines, "\n")
+		truncated = true
+	}
+	if len(text) > maxBytes {
+		// Single oversized line (e.g. huge combining cluster):
+		// hard-truncate at a rune boundary.
+		text = text[:maxBytes]
+		for len(text) > 0 && !utf8.ValidString(text) {
+			text = text[:len(text)-1]
+		}
 		truncated = true
 	}
 	return text, truncated
@@ -1388,6 +1471,10 @@ func (v *VT) Resize(cols, rows int) {
 		}
 	}
 	// Scrollback lines keep their original widths (rendering trims).
+	if rows < v.rows && v.alt == nil {
+		// Content shifted up by the shrink; keep the cursor with it.
+		v.cy -= v.rows - rows
+	}
 	v.cols, v.rows = cols, rows
 	v.scrollTop, v.scrollBot = 0, rows-1
 	v.cx = clampInt(v.cx, 0, cols-1)

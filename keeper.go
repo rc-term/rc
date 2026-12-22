@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -43,6 +44,8 @@ type keeper struct {
 
 	metaMu        sync.Mutex
 	metaLastWrite time.Time
+	metaTimer     *time.Timer
+	resizeMu      sync.Mutex
 
 	listener  net.Listener
 	stopOnce  sync.Once
@@ -50,6 +53,13 @@ type keeper struct {
 	exited    chan struct{}
 	exitCode  int
 	drainDone chan struct{}
+
+	// Dedicated PTY input writer: check-and-enqueue is atomic under
+	// inputMu, but the (potentially blocking) master write happens
+	// only here, never on the drain loop.
+	inputQueue chan []byte
+	inputDone  chan struct{}
+	pending    atomic.Int64 // accepted conns pre-hello (cap accounting)
 }
 
 type kconn struct {
@@ -89,7 +99,12 @@ func (c *kconn) writer() {
 		case <-c.done:
 			return
 		case f := <-c.out:
-			if err := writeFrame(c.conn, f.typ, f.payload); err != nil {
+			// Bounded write: a wedged reader must not hold this
+			// goroutine (or its conn slot) forever.
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err := writeFrame(c.conn, f.typ, f.payload)
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			if err != nil {
 				c.close()
 				return
 			}
@@ -200,6 +215,16 @@ func startKeeperProcess(dir string) (*keeper, error) {
 	}
 	childPID := cmd.Process.Pid
 	pair.closeSlave()
+	keeperStarted := pidStartTokenRetry(os.Getpid())
+	if keeperStarted == 0 {
+		// Fail closed: without a start token discovery could not
+		// distinguish this keeper from a future PID reuse.
+		cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		pair.master.Close()
+		return nil, errors.New("cannot determine keeper start token (ps unavailable?)")
+	}
+	childStarted := pidStartTokenRetry(childPID) // may be 0 if child already exited
 
 	sockPath := filepath.Join(dir, socketFileName())
 	if !socketPathValid(sockPath) {
@@ -219,11 +244,13 @@ func startKeeperProcess(dir string) (*keeper, error) {
 		dir: dir, pty: pair, cmd: cmd, vt: NewVT(cols, rows),
 		conns:    make(map[*kconn]struct{}),
 		listener: ln, exited: make(chan struct{}), drainDone: make(chan struct{}),
+		inputQueue: make(chan []byte, 32), inputDone: make(chan struct{}),
 	}
 	k.meta = sessionMeta{
 		V: 1, SID: sid, Name: lc.Name, Command: filepath.Base(lc.Command),
-		Cwd: lc.Cwd, KeeperPID: os.Getpid(), KeeperStarted: pidStartToken(os.Getpid()),
-		ChildPID: childPID, Created: time.Now().Unix(), Cols: cols, Rows: rows,
+		Cwd: lc.Cwd, KeeperPID: os.Getpid(), KeeperStarted: keeperStarted,
+		ChildPID: childPID, ChildStarted: childStarted,
+		Created: time.Now().Unix(), Cols: cols, Rows: rows,
 		Attached: 0, Proto: keeperProto,
 	}
 	k.writeMeta(true)
@@ -285,6 +312,7 @@ func (k *keeper) run() int {
 
 	go k.acceptLoop()
 	go k.drainLoop()
+	go k.inputWriter()
 
 	waitCh := make(chan int, 1)
 	go func() {
@@ -293,27 +321,84 @@ func (k *keeper) run() int {
 	}()
 
 	code := <-waitCh
-	// Broadcast exit now, then keep the listener + ring alive for a
-	// short grace window so a launcher/attacher racing a fast-exiting
-	// child still completes its handshake (ack + replay + Exited).
 	k.mu.Lock()
 	k.childExited = true
 	k.exitCodeVal = code
+	k.mu.Unlock()
+	// Drain BEFORE broadcasting Exited: the final output chunk must
+	// reach every conn queue ahead of the exit frame (a client that
+	// breaks on Exited would otherwise drop the tail). EOF arrives
+	// when the last slave fd closes; grandchildren holding the slave
+	// can delay it, hence the bounded wait.
+	select {
+	case <-k.drainDone:
+	case <-time.After(3 * time.Second):
+	}
+	k.broadcastExited(code)
+	// Short grace with the listener still open so a launcher or
+	// attacher racing a fast-exiting child can complete its
+	// handshake (ack + replay + Exited).
+	select {
+	case <-time.After(time.Second):
+	}
+	k.shutdown(code)
+	<-k.exited
+	return code
+}
+
+// broadcastExited delivers the exit frame with a bounded retry per
+// conn (a slow reader's queue may be full of output; the exit code
+// is priority data). Conns that stay wedged are closed.
+func (k *keeper) broadcastExited(code int) {
+	payload, _ := marshalFrame(exitedMsg{Code: code})
+	k.mu.Lock()
 	conns := make([]*kconn, 0, len(k.conns))
 	for c := range k.conns {
 		conns = append(conns, c)
 	}
 	k.mu.Unlock()
-	payload, _ := marshalFrame(exitedMsg{Code: code})
 	for _, c := range conns {
-		c.enqueue(frameExited, payload)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if c.enqueue(frameExited, payload) {
+				break
+			}
+			if time.Now().After(deadline) {
+				c.close()
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
+}
+
+func (k *keeper) inputWriter() {
+	for {
+		select {
+		case <-k.inputDone:
+			return
+		case data := <-k.inputQueue:
+			// Sole writer to the master: blocks here (wedged
+			// child) without ever stalling the drain loop.
+			k.writePTYLocked(data)
+		}
+	}
+}
+
+// enqueueInputLocked queues one input frame; inputMu must be held so
+// check-and-enqueue stays atomic and frames stay in order. Drops
+// (returns false) when the bounded queue is full.
+func (k *keeper) enqueueInputLocked(data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	cp := append([]byte{}, data...)
 	select {
-	case <-time.After(2 * time.Second):
+	case k.inputQueue <- cp:
+		return true
+	default:
+		return false
 	}
-	k.shutdown(code)
-	<-k.exited
-	return code
 }
 
 func exitCodeOf(state *os.ProcessState, err error) int {
@@ -337,10 +422,12 @@ func (k *keeper) acceptLoop() {
 		if err != nil {
 			return
 		}
+		k.pending.Add(1)
 		k.mu.Lock()
-		full := len(k.conns) >= maxConnsPerKeeper
+		full := int64(len(k.conns))+k.pending.Load()-1 >= maxConnsPerKeeper
 		k.mu.Unlock()
 		if full {
+			k.pending.Add(-1)
 			payload, _ := marshalFrame(errorMsg{Msg: "too many connections", Fatal: true})
 			_ = writeFrame(conn, frameError, payload)
 			conn.Close()
@@ -360,18 +447,23 @@ func (k *keeper) drainLoop() {
 			copy(chunk, buf[:n])
 			k.vtMu.Lock()
 			k.vt.Write(chunk)
-			var responses [][]byte
-			k.mu.Lock()
-			hasController := k.controller != nil
-			k.mu.Unlock()
-			if !hasController {
-				responses = k.vt.TakeResponses()
-			} else {
-				k.vt.TakeResponses() // local terminal answers; discard
-			}
+			responses := k.vt.TakeResponses()
 			k.vtMu.Unlock()
-			for _, r := range responses {
-				k.writePTY(r)
+			if len(responses) > 0 {
+				// Answer queries only with no local controller.
+				// Check-and-write is atomic under inputMu (the
+				// local-register steal takes inputMu too), so a
+				// racing attach cannot produce duplicate answers.
+				k.inputMu.Lock()
+				k.mu.Lock()
+				hasController := k.controller != nil
+				k.mu.Unlock()
+				if !hasController {
+					for _, r := range responses {
+						k.enqueueInputLocked(r)
+					}
+				}
+				k.inputMu.Unlock()
 			}
 			k.fanoutOutput(chunk)
 		}
@@ -390,11 +482,11 @@ func (k *keeper) fanoutOutput(chunk []byte) {
 		k.ring = append([]byte{}, k.ring[len(k.ring)-keeperRingCap:]...)
 	}
 	k.mu.Lock()
-	targets := make([]*kconn, 0, len(k.conns))
-	for c := range k.conns {
-		if c.role == "local" {
-			targets = append(targets, c)
-		}
+	// Only the current controller receives live output: a stolen
+	// (not yet closed) predecessor must not keep streaming.
+	var targets []*kconn
+	if k.controller != nil {
+		targets = append(targets, k.controller)
 	}
 	k.mu.Unlock()
 	for _, c := range targets {
@@ -406,11 +498,13 @@ func (k *keeper) fanoutOutput(chunk []byte) {
 }
 
 func (k *keeper) writePTY(data []byte) {
-	if len(data) == 0 {
-		return
-	}
 	k.inputMu.Lock()
 	defer k.inputMu.Unlock()
+	k.enqueueInputLocked(data)
+}
+
+// writePTYLocked writes all of data to the master; inputMu must be held.
+func (k *keeper) writePTYLocked(data []byte) {
 	for len(data) > 0 {
 		n, err := k.pty.master.Write(data)
 		if n > 0 {
@@ -431,6 +525,12 @@ func (k *keeper) initiateStop() {
 func (k *keeper) escalateStop() {
 	pid := k.meta.ChildPID
 	if pid <= 1 {
+		return
+	}
+	// Never signal a process group whose leader identity no longer
+	// verifies (PID-reuse guard; a token of 0 means the child was
+	// already gone when recorded, so there is nothing to signal).
+	if k.meta.ChildStarted == 0 || pidStartToken(pid) != k.meta.ChildStarted {
 		return
 	}
 	killGroup(pid, syscall.SIGHUP)
@@ -462,20 +562,20 @@ func (k *keeper) shutdown(code int) {
 	k.doneOnce.Do(func() {
 		k.exitCode = code
 		k.listener.Close()
-		payload, _ := marshalFrame(exitedMsg{Code: code})
 		k.mu.Lock()
 		conns := make([]*kconn, 0, len(k.conns))
 		for c := range k.conns {
 			conns = append(conns, c)
 		}
 		k.mu.Unlock()
-		for _, c := range conns {
-			c.enqueue(frameExited, payload)
-		}
-		// Brief grace for the Exited frame to flush, then drain the
-		// master tail before closing it (closing discards buffers).
+		// Exited was already broadcast by run() after the drain
+		// finished; give writer goroutines a brief flush window,
+		// then close the master (unblocks drain + input writer).
+		// Closing the master discards unread kernel buffer, which
+		// is why run() drains to EOF before reaching here.
 		time.Sleep(150 * time.Millisecond)
 		k.pty.master.Close()
+		close(k.inputDone)
 		select {
 		case <-k.drainDone:
 		case <-time.After(time.Second):
@@ -490,6 +590,12 @@ func (k *keeper) shutdown(code int) {
 }
 
 func (k *keeper) handleConn(conn net.Conn) {
+	registered := false
+	defer func() {
+		if !registered {
+			k.pending.Add(-1)
+		}
+	}()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	typ, payload, err := readFrame(conn)
 	if err != nil || typ != frameHello {
@@ -525,8 +631,16 @@ func (k *keeper) handleConn(conn net.Conn) {
 		k.ringMu.Lock()
 	}
 
+	if isLocal {
+		// Controller assignment is serialized with input check-and-
+		// writes and query answering under inputMu (lock order:
+		// ringMu -> inputMu -> mu).
+		k.inputMu.Lock()
+	}
 	k.mu.Lock()
 	k.conns[c] = struct{}{}
+	registered = true
+	k.pending.Add(-1)
 	var stolen *kconn
 	if isLocal {
 		if k.controller != nil && k.controller != c {
@@ -538,10 +652,18 @@ func (k *keeper) handleConn(conn net.Conn) {
 	childExited := k.childExited
 	exitCodeVal := k.exitCodeVal
 	k.mu.Unlock()
+	if isLocal {
+		k.inputMu.Unlock()
+	}
 	if stolen != nil {
 		em, _ := marshalFrame(errorMsg{Msg: "replaced by another local attach", Fatal: true})
 		stolen.enqueue(frameError, em)
-		defer stolen.close()
+		// Close promptly (after a flush beat for the Error frame) —
+		// never deferred: this handler lives as long as the NEW conn.
+		go func(c *kconn) {
+			time.Sleep(50 * time.Millisecond)
+			c.close()
+		}(stolen)
 	}
 	if isLocal {
 		k.applyResize(hello.Cols, hello.Rows)
@@ -594,15 +716,12 @@ func (k *keeper) handleConn(conn net.Conn) {
 		switch typ {
 		case frameInput:
 			k.handleInput(c, payload)
+		case framePaste:
+			k.handlePaste(c, payload)
 		case frameResize:
 			var rm resizeMsg
-			if err := json.Unmarshal(payload, &rm); err == nil {
-				k.mu.Lock()
-				isController := k.controller == c
-				k.mu.Unlock()
-				if c.role == "local" && isController {
-					k.applyResize(rm.Cols, rm.Rows)
-				}
+			if err := json.Unmarshal(payload, &rm); err == nil && c.role == "local" {
+				k.applyControllerResize(c, rm.Cols, rm.Rows)
 			}
 		case framePing:
 			c.enqueue(framePong, nil)
@@ -631,26 +750,79 @@ func (k *keeper) handleInput(c *kconn, payload []byte) {
 		c.close()
 		return
 	}
+	// Check-and-enqueue is atomic under inputMu: a local steal
+	// landing concurrently cannot let one remote frame slip through
+	// after the steal. Every input gets exactly one InputAck.
+	k.inputMu.Lock()
 	k.mu.Lock()
 	isController := k.controller == c
 	hasController := k.controller != nil
 	k.mu.Unlock()
+	status := byte(inputAckRefusedRole)
 	switch c.role {
 	case "local":
 		if isController {
-			k.writePTY(payload)
+			k.enqueueInputLocked(payload)
+			status = inputAckAccepted
 		}
 	case "remote":
-		if hasController {
-			em, _ := marshalFrame(errorMsg{Msg: errInputOwned.Error()})
-			c.enqueue(frameError, em)
-			return
+		if !hasController {
+			k.enqueueInputLocked(payload)
+			status = inputAckAccepted
+		} else {
+			status = inputAckRefusedOwned
 		}
-		k.writePTY(payload)
-	case "control":
-		em, _ := marshalFrame(errorMsg{Msg: "control role cannot send input"})
-		c.enqueue(frameError, em)
 	}
+	k.inputMu.Unlock()
+	c.enqueue(frameInputAck, []byte{status})
+}
+
+// handlePaste atomically wraps bracketed paste: the emulator mode is
+// read and the frame enqueued under vtMu+inputMu, so the mode cannot
+// flip between check and delivery. Ownership follows handleInput.
+func (k *keeper) handlePaste(c *kconn, payload []byte) {
+	if len(payload) > maxInputBytes {
+		em, _ := marshalFrame(errorMsg{Msg: "paste too large", Fatal: true})
+		c.enqueue(frameError, em)
+		c.close()
+		return
+	}
+	k.vtMu.Lock()
+	bracketed := k.vt.BracketedPaste()
+	k.inputMu.Lock()
+	k.mu.Lock()
+	isController := k.controller == c
+	hasController := k.controller != nil
+	k.mu.Unlock()
+	status := byte(inputAckRefusedRole)
+	var data []byte
+	switch c.role {
+	case "local":
+		if isController {
+			data = payload
+			status = inputAckAccepted
+		}
+	case "remote":
+		if !hasController {
+			data = payload
+			status = inputAckAccepted
+		} else {
+			status = inputAckRefusedOwned
+		}
+	}
+	if status == inputAckAccepted && bracketed {
+		wrapped := make([]byte, 0, len(data)+12)
+		wrapped = append(wrapped, []byte("\x1b[200~")...)
+		wrapped = append(wrapped, data...)
+		wrapped = append(wrapped, []byte("\x1b[201~")...)
+		data = wrapped
+	}
+	if status == inputAckAccepted {
+		k.enqueueInputLocked(data)
+	}
+	k.inputMu.Unlock()
+	k.vtMu.Unlock()
+	c.enqueue(frameInputAck, []byte{status})
 }
 
 func (k *keeper) handleSnapshotReq(c *kconn, payload []byte) {
@@ -695,11 +867,28 @@ func (k *keeper) handleMetaReq(c *kconn) {
 }
 
 func (k *keeper) applyResize(cols, rows int) {
+	k.applyControllerResize(nil, cols, rows)
+}
+
+// applyControllerResize applies dimensions only if c is still the
+// input controller (nil = unconditional, used right after a local
+// hello registers c as controller).
+func (k *keeper) applyControllerResize(c *kconn, cols, rows int) {
+	k.resizeMu.Lock()
+	defer k.resizeMu.Unlock()
+	k.applyResizeLocked(c, cols, rows)
+}
+
+func (k *keeper) applyResizeLocked(c *kconn, cols, rows int) {
 	if cols < 1 || rows < 1 {
 		return
 	}
 	cols, rows = clampSize(cols, rows)
 	k.mu.Lock()
+	if c != nil && k.controller != c {
+		k.mu.Unlock()
+		return
+	}
 	same := k.meta.Cols == cols && k.meta.Rows == rows
 	k.mu.Unlock()
 	if same {
@@ -722,7 +911,21 @@ func (k *keeper) writeMeta(force bool) {
 	defer k.metaMu.Unlock()
 	now := time.Now()
 	if !force && now.Sub(k.metaLastWrite) < time.Second {
+		// Throttled: schedule one trailing write at window expiry
+		// (coalesced) so the final resize is never lost.
+		if k.metaTimer == nil {
+			k.metaTimer = time.AfterFunc(time.Second-now.Sub(k.metaLastWrite), func() {
+				k.metaMu.Lock()
+				k.metaTimer = nil
+				k.metaMu.Unlock()
+				k.writeMeta(true)
+			})
+		}
 		return
+	}
+	if k.metaTimer != nil {
+		k.metaTimer.Stop()
+		k.metaTimer = nil
 	}
 	k.mu.Lock()
 	meta := k.meta
@@ -828,9 +1031,15 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 		close(procDone)
 	}()
 	fail := func(err error) (discoveredSession, error) {
-		// Kill only the exact process we just started.
+		// Verify identity BEFORE killing the keeper (verification
+		// needs the live pid), then kill only exact processes.
+		meta, metaOK := readVerifiedMeta(dir, sid)
 		_ = cmd.Process.Kill()
 		<-procDone
+		if metaOK && meta.ChildPID > 1 &&
+			(meta.ChildStarted == 0 || pidStartToken(meta.ChildPID) == meta.ChildStarted) {
+			_ = syscall.Kill(-meta.ChildPID, syscall.SIGKILL)
+		}
 		cleanupDir()
 		return discoveredSession{}, err
 	}
@@ -849,6 +1058,10 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 		if ack, herr := controlPing(sockPath); herr == nil && ack.SID == sid {
 			sess := discoveredSession{Dir: dir, SocketPath: sockPath}
 			if meta, ok := readVerifiedMeta(dir, sid); ok {
+				if ack.KeeperPID != meta.KeeperPID {
+					time.Sleep(25 * time.Millisecond)
+					continue // identity mismatch: keep polling bounded by deadline
+				}
 				sess.Meta = meta
 			} else {
 				sess.Meta = sessionMeta{SID: sid, Name: ack.Name, KeeperPID: ack.KeeperPID,
@@ -863,23 +1076,20 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 }
 
 func keeperProcessEnv() []string {
-	env := os.Environ()
-	out := env[:0]
-	hasMemLimit := false
-	for _, kv := range env {
-		key, _, _ := strings.Cut(kv, "=")
-		if key == "TMUX" || key == "TMUX_PANE" || key == "TMUX_TMPDIR" {
-			continue
+	// Minimal keeper environment: the keeper needs no user env
+	// (child env travels in the one-shot launch file), and not
+	// inheriting the launcher's full environment avoids leaking
+	// secrets into a long-lived process's /proc environ.
+	out := []string{}
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOMEMLIMIT=") {
+			out = append(out, kv)
+			break
 		}
-		if key == "GOMEMLIMIT" {
-			hasMemLimit = true
-		}
-		out = append(out, kv)
 	}
-	if !hasMemLimit {
-		// Soft heap ceiling for the long-lived keeper process only:
-		// scrollback/ring caps bound the live set well below this;
-		// the limit just stops GC retention from hoarding churn.
+	if len(out) == 0 {
+		// Soft heap ceiling: scrollback/ring caps bound the live
+		// set well below this; the limit stops GC retention of churn.
 		out = append(out, "GOMEMLIMIT=256MiB")
 	}
 	return out

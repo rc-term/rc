@@ -39,6 +39,7 @@ const (
 	frameStop        byte = 5
 	frameSnapshotReq byte = 6
 	frameMetaReq     byte = 7
+	framePaste       byte = 8
 	frameHelloAck    byte = 16
 	frameOutput      byte = 17
 	frameSnapshot    byte = 18
@@ -46,6 +47,14 @@ const (
 	frameError       byte = 20
 	framePong        byte = 21
 	frameMeta        byte = 22
+	frameInputAck    byte = 23
+)
+
+// InputAck status bytes.
+const (
+	inputAckAccepted     = 0
+	inputAckRefusedOwned = 1
+	inputAckRefusedRole  = 2
 )
 
 var keeperSIDRe = regexp.MustCompile(`^[0-9a-f]{24}$`)
@@ -115,6 +124,7 @@ type sessionMeta struct {
 	KeeperPID     int    `json:"keeper_pid"`
 	KeeperStarted int64  `json:"keeper_started"`
 	ChildPID      int    `json:"child_pid"`
+	ChildStarted  int64  `json:"child_started,omitempty"`
 	Created       int64  `json:"created"`
 	Cols          int    `json:"cols"`
 	Rows          int    `json:"rows"`
@@ -262,15 +272,28 @@ func readVerifiedMeta(dir, sid string) (sessionMeta, bool) {
 	if meta.SID != sid || meta.KeeperPID <= 0 || meta.Name == "" {
 		return sessionMeta{}, false
 	}
-	// PID-reuse guard: keeper start token must still match. A token
-	// of 0 (keeper could not determine it) degrades to liveness only.
-	if meta.KeeperStarted != 0 && pidStartToken(meta.KeeperPID) != meta.KeeperStarted {
-		return sessionMeta{}, false
-	}
-	if meta.KeeperStarted == 0 && !pidAlive(meta.KeeperPID) {
+	// PID-reuse guard: keeper start token must exist and still match.
+	// Token 0 is never accepted (fail closed): a keeper that cannot
+	// establish its token refuses to start (see startKeeperProcess).
+	if meta.KeeperStarted == 0 || pidStartToken(meta.KeeperPID) != meta.KeeperStarted {
 		return sessionMeta{}, false
 	}
 	return meta, true
+}
+
+// pidStartTokenRetry polls pidStartToken briefly (a just-forked
+// process can be momentarily invisible to ps). Returns 0 on failure.
+func pidStartTokenRetry(pid int) int64 {
+	for i := 0; i < 10; i++ {
+		if tok := pidStartToken(pid); tok != 0 {
+			return tok
+		}
+		if !pidAlive(pid) {
+			return 0
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return 0
 }
 
 func pidAlive(pid int) bool {

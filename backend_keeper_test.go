@@ -221,3 +221,17 @@ func TestKeeperHelloIncompatibleProto(t *testing.T) {
 	}
 	_ = os.Getpid
 }
+
+// Regression (S2): a dead keeper connection is pruned from the
+// backend cache on List; Close is safe afterwards.
+func TestKeeperBackendPrunesDeadSession(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "gone-soon", "/bin/sh", "-c", "exit 0")
+	ctx := context.Background()
+	_ = sess
+	waitFor(t, 10*time.Second, func() bool {
+		list, err := b.List(ctx)
+		return err == nil && len(list) == 0
+	}, "dead session pruned from List")
+	b.Close() // must not panic or hang (Cleanup also calls it)
+}

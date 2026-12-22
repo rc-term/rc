@@ -219,6 +219,7 @@ func (s *WebServer) CloseContext(ctx context.Context) error {
 		close(s.done)
 		s.revocations.revokeAll()
 		s.closeErr = s.hub.closeContext(ctx)
+		s.backend.Close()
 	})
 	return s.closeErr
 }
@@ -1004,6 +1005,11 @@ func validatePasteText(text string) (int, string) {
 	}
 	if strings.ContainsRune(text, '\r') {
 		return http.StatusBadRequest, "CR not allowed; use LF"
+	}
+	// Bracketed-paste markers inside user text would break out of
+	// the wrapped paste frame; refuse them outright.
+	if strings.Contains(text, "\x1b[200~") || strings.Contains(text, "\x1b[201~") {
+		return http.StatusBadRequest, "bracketed-paste markers not allowed in text"
 	}
 	return 0, ""
 }

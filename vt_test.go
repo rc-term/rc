@@ -218,3 +218,47 @@ func TestVTStaysBoundedOnFlood(t *testing.T) {
 		t.Fatalf("snapshot unbounded: %d bytes", len(text))
 	}
 }
+
+// Regression: ESC inside OSC not followed by '\' aborts into the new
+// escape sequence (xterm); ESC X (SOS) then consumes until ST.
+func TestVTOSCEscAbortsIntoSOS(t *testing.T) {
+	v := NewVT(40, 5)
+	v.Write([]byte("\x1b]0;ti\x1bXtle\x07after\x1b\\done"))
+	text, _ := v.Snapshot(10, 1<<20)
+	if !strings.Contains(text, "done") || strings.Contains(text, "tle") || strings.Contains(text, "after") {
+		t.Fatalf("OSC ESC abort wrong: %q", text)
+	}
+}
+
+// Regression: DECSTBM + origin mode homes to the scroll-region top.
+func TestVTDecstbmOriginHome(t *testing.T) {
+	v := NewVT(20, 6)
+	v.Write([]byte("\x1b[3;5r\x1b[?6h\x1b[HX"))
+	lines := strings.Split(vtSnap(t, v), "\n")
+	if len(lines) < 3 || lines[2] != "X" {
+		t.Fatalf("origin home wrong: %q", strings.Join(lines, "|"))
+	}
+}
+
+// Regression: colon-separated RGB SGR (38:2::r:g:b) parses.
+func TestVTColonRGB(t *testing.T) {
+	v := NewVT(20, 3)
+	v.Write([]byte("\x1b[38:2::10:20:30mX\x1b[0m\x1b[48:2::1:2:3mY"))
+	text, _ := v.Snapshot(5, 1<<20)
+	if !strings.Contains(text, "38;2;10;20;30") || !strings.Contains(text, "48;2;1;2;3") {
+		t.Fatalf("colon RGB wrong: %q", text)
+	}
+}
+
+// Regression: unbounded combining-char accumulation is capped.
+func TestVTCombiningCap(t *testing.T) {
+	v := NewVT(20, 3)
+	v.Write([]byte("e"))
+	for i := 0; i < 200; i++ {
+		v.Write([]byte("́"))
+	}
+	text, _ := v.Snapshot(5, 1<<20)
+	if n := len([]rune(text)); n > 64 {
+		t.Fatalf("combining cluster unbounded: %d runes", n)
+	}
+}
