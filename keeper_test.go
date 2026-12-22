@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -624,5 +625,141 @@ func TestKeeperSnapshotFrameFitsLimit(t *testing.T) {
 		}
 	default:
 		t.Fatal("no snapshot frame enqueued")
+	}
+}
+
+// Regression: frameKey delivery resolves application-cursor mode
+// in the keeper at delivery time; invalid keys are fatal without
+// reaching the input queue.
+func TestKeeperHandleKeyAtomicMode(t *testing.T) {
+	k := &keeper{
+		inputQueue: make(chan []byte, 32),
+		vt:         NewVT(80, 24),
+	}
+	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
+
+	k.handleKey(c, []byte("up"))
+	select {
+	case f := <-c.out:
+		if f.typ != frameInputAck || len(f.payload) != 1 || f.payload[0] != inputAckAccepted {
+			t.Fatalf("key ack = %v/%v, want Accepted", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no key ack")
+	}
+	select {
+	case data := <-k.inputQueue:
+		if string(data) != "\x1b[A" {
+			t.Fatalf("normal-mode up = %q, want ESC[A", data)
+		}
+	default:
+		t.Fatal("key not queued")
+	}
+
+	// Application-cursor mode on: same key must produce ESC OA.
+	k.vt.Write([]byte("\x1b[?1h"))
+	k.handleKey(c, []byte("up"))
+	select {
+	case f := <-c.out:
+		if len(f.payload) != 1 || f.payload[0] != inputAckAccepted {
+			t.Fatalf("app-cursor key ack = %v/%v", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no app-cursor key ack")
+	}
+	select {
+	case data := <-k.inputQueue:
+		if string(data) != "\x1bOA" {
+			t.Fatalf("app-cursor up = %q, want ESC OA", data)
+		}
+	default:
+		t.Fatal("app-cursor key not queued")
+	}
+
+	// Bogus key: fatal error, conn closed, nothing queued.
+	pipeA, pipeB := net.Pipe()
+	defer pipeB.Close()
+	bad := &kconn{conn: pipeA, role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
+	k.handleKey(bad, []byte("rm-rf"))
+	select {
+	case f := <-bad.out:
+		if f.typ != frameError {
+			t.Fatalf("bogus key frame = %v, want error", f.typ)
+		}
+	default:
+		t.Fatal("no error frame for bogus key")
+	}
+	select {
+	case <-bad.done:
+	default:
+		t.Fatal("conn not closed after bogus key")
+	}
+	if len(k.inputQueue) != 0 {
+		t.Fatal("bogus key reached input queue")
+	}
+}
+
+// Regression: discovery rejects session dirs/files with group/world
+// permissions instead of silently accepting a loosened chmod.
+func TestReadVerifiedMetaPerms(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sid := "aaaaaaaaaaaaaaaaaaaaaaaa"
+	dir := filepath.Join(root, sid)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok := pidStartTokenRetry(os.Getpid())
+	if tok == 0 {
+		t.Skip("no start token for own pid on this platform")
+	}
+	meta := sessionMeta{
+		V: 1, SID: sid, Name: "permtest",
+		KeeperPID: os.Getpid(), KeeperStarted: tok,
+		ChildPID: os.Getpid(), Created: 1, Proto: keeperProto,
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mpath := filepath.Join(dir, metaFileName())
+	if err := os.WriteFile(mpath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readVerifiedMeta(dir, sid); !ok {
+		t.Fatal("0700/0600 verified meta rejected")
+	}
+	if err := os.Chmod(mpath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readVerifiedMeta(dir, sid); ok {
+		t.Fatal("0644 meta.json accepted")
+	}
+	if err := os.Chmod(mpath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readVerifiedMeta(dir, sid); ok {
+		t.Fatal("0755 session dir accepted")
+	}
+}
+
+func TestPidStartTokenBasics(t *testing.T) {
+	tok := pidStartToken(os.Getpid())
+	if tok <= 0 {
+		t.Fatalf("own pid token = %d, want > 0", tok)
+	}
+	if again := pidStartToken(os.Getpid()); again != tok {
+		t.Fatalf("token unstable: %d vs %d", tok, again)
+	}
+	if pidStartToken(0) != 0 || pidStartToken(-1) != 0 {
+		t.Fatal("nonpositive pid must yield 0")
+	}
+	if pidStartToken(2147483647) != 0 {
+		t.Fatal("nonexistent pid must yield 0")
 	}
 }

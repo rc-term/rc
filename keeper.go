@@ -955,6 +955,8 @@ func (k *keeper) handleConn(conn net.Conn) {
 			k.handleInput(c, payload)
 		case framePaste:
 			k.handlePaste(c, payload)
+		case frameKey:
+			k.handleKey(c, payload)
 		case frameResize:
 			var rm resizeMsg
 			if err := json.Unmarshal(payload, &rm); err == nil && c.role == "local" {
@@ -1079,6 +1081,51 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 			if !k.enqueueInputLocked(data) {
 				status = inputAckRefusedFull
 			}
+		}
+	}
+	k.inputMu.Unlock()
+	k.vtMu.Unlock()
+	c.enqueue(frameInputAck, []byte{status})
+}
+
+// handleKey delivers one whitelisted key. The application-cursor
+// mode is read under vtMu+inputMu at delivery time, so the byte
+// sequence can never be chosen from a stale mode snapshot (the
+// old metaCall-then-input pair raced mode toggles).
+func (k *keeper) handleKey(c *kconn, payload []byte) {
+	key := string(payload)
+	if !ValidKey(key) {
+		em, _ := marshalFrame(errorMsg{Msg: "invalid key", Fatal: true})
+		c.enqueue(frameError, em)
+		c.close()
+		return
+	}
+	k.vtMu.Lock()
+	appCursor := k.vt.AppCursorKeys()
+	k.inputMu.Lock()
+	k.mu.Lock()
+	isController := k.controller == c
+	hasController := k.controller != nil
+	k.mu.Unlock()
+	status := byte(inputAckRefusedRole)
+	switch c.role {
+	case "local":
+		if isController {
+			status = inputAckAccepted
+		}
+	case "remote":
+		if !hasController {
+			status = inputAckAccepted
+		} else {
+			status = inputAckRefusedOwned
+		}
+	}
+	if status == inputAckAccepted {
+		data, ok := keyBytes(key, appCursor)
+		if !ok {
+			status = inputAckRefusedRole
+		} else if !k.enqueueInputLocked(data) {
+			status = inputAckRefusedFull
 		}
 	}
 	k.inputMu.Unlock()

@@ -234,6 +234,9 @@ func ensurePrivateDir(path string) error {
 	if info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("directory %s has permissions %o; require 0700 (run: chmod 700 %s)", path, info.Mode().Perm(), path)
 	}
+	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+		return fmt.Errorf("directory %s is not owned by the current user", path)
+	}
 	return nil
 }
 

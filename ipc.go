@@ -40,6 +40,7 @@ const (
 	frameSnapshotReq byte = 6
 	frameMetaReq     byte = 7
 	framePaste       byte = 8
+	frameKey         byte = 9 // whitelisted key name; keeper resolves cursor modes atomically
 	frameHelloAck    byte = 16
 	frameOutput      byte = 17
 	frameSnapshot    byte = 18
@@ -254,12 +255,18 @@ func readVerifiedMeta(dir, sid string) (sessionMeta, bool) {
 	if uid, ok := fileOwnerUID(dinfo); !ok || int(uid) != os.Geteuid() {
 		return sessionMeta{}, false
 	}
+	if dinfo.Mode().Perm()&0o077 != 0 {
+		return sessionMeta{}, false
+	}
 	mpath := filepath.Join(dir, metaFileName())
 	minfo, err := os.Lstat(mpath)
 	if err != nil || !minfo.Mode().IsRegular() || minfo.Mode()&os.ModeSymlink != 0 {
 		return sessionMeta{}, false
 	}
 	if uid, ok := fileOwnerUID(minfo); !ok || int(uid) != os.Geteuid() {
+		return sessionMeta{}, false
+	}
+	if minfo.Mode().Perm()&0o077 != 0 {
 		return sessionMeta{}, false
 	}
 	if minfo.Size() > 64<<10 {

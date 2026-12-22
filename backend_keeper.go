@@ -443,13 +443,11 @@ func (b *KeeperBackend) SendKey(ctx context.Context, id, key string) error {
 	if err != nil {
 		return err
 	}
-	appCursor := false
-	if meta, merr := b.metaCall(ctx, sess); merr == nil {
-		appCursor = meta.AppCursorKeys
-	}
-	data, ok := keyBytes(key, appCursor)
-	if !ok {
+	if !ValidKey(key) {
 		return errInvalidKey
 	}
-	return b.sendInputFrame(ctx, sess, frameInput, data)
+	// The keeper resolves application-cursor mode atomically
+	// under vtMu+inputMu at delivery time (frameKey), instead of
+	// a racy metaCall-then-input pair from here.
+	return b.sendInputFrame(ctx, sess, frameKey, []byte(key))
 }

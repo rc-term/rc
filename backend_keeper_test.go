@@ -97,6 +97,12 @@ func TestKeeperBackendOwnershipRefusal(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("local client did not detach")
 	}
+	// The client exiting does not prove the keeper has processed
+	// the socket EOF yet; observe the controller release itself.
+	waitFor(t, 3*time.Second, func() bool {
+		m, err := b.Meta(ctx, sess.Meta.SID)
+		return err == nil && m.Attached == 0
+	}, "keeper controller released")
 	if err := b.PasteText(ctx, sess.Meta.SID, "now-ok\n"); err != nil {
 		t.Fatalf("PasteText after detach: %v", err)
 	}
