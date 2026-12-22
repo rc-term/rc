@@ -1,5 +1,11 @@
 # rc
 
+> **Pre-release candidate.** RC has completed independent security
+> reviews and automated acceptance testing; physical iPhone
+> acceptance is still pending. Do not treat this as a stable
+> release yet. Official repository: <https://github.com/rc-term/rc>;
+> official verifier: <https://rc-term.github.io/rc/>.
+
 `rc` is a small, self-hosted persistent runtime for interactive terminal
 applications — especially AI coding agents such as Pi, OpenCode, Codex, Claude
 Code, Hermes or any other CLI. Wrap any command with `rc run -- <command>` and
@@ -350,7 +356,7 @@ fake it):
 
 ```sh
 brew install cloudflared
-rc setup e2ee --verifier https://YOUR-GITHUB-USER.github.io/YOUR-REPO --public-url https://rc.example.com --create-tunnel
+rc setup e2ee --verifier https://rc-term.github.io/rc --public-url https://rc.example.com --create-tunnel
 rc restart && rc on && rc pair --qr
 ```
 

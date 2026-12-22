@@ -4,7 +4,7 @@
   "require_pop": true,
   "max_devices": 1,
   "e2ee_listen": "127.0.0.1:8787",
-  "verifier_url": "https://YOUR-GITHUB-USER.github.io/YOUR-REPO",
+  "verifier_url": "https://rc-term.github.io/rc",
   "tunnel_mode": "managed",
   "cloudflared_path": "/opt/homebrew/bin/cloudflared",
   "tunnel_config": "/absolute/path/to/.rc/cloudflared.yml",

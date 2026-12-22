@@ -428,7 +428,7 @@ func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
 func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
 		fmt.Fprintf(stderr, "rc: usage: rc setup e2ee --verifier URL --public-url URL [--listen ADDR] [--tunnel managed|external] [--create-tunnel [--tunnel-name NAME]] [--tunnel-config PATH] [--cloudflared PATH]\n")
-		fmt.Fprintf(stderr, "  --verifier      independent static verifier origin (https), e.g. https://you.github.io/rc-verifier\n")
+		fmt.Fprintf(stderr, "  --verifier      independent static verifier origin (https), official: https://rc-term.github.io/rc\n")
 		fmt.Fprintf(stderr, "  --public-url    public tunnel URL of this Mac, e.g. https://rc.example.com\n")
 		fmt.Fprintf(stderr, "  --tunnel        managed: rc starts/stops cloudflared itself; external: your own tunnel points at e2ee_listen\n")
 		fmt.Fprintf(stderr, "  --create-tunnel guided: cloudflared login (browser), create/find tunnel, route DNS, write cloudflared.yml\n")

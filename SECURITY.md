@@ -297,9 +297,14 @@ history. Machine-specific configuration and credentials live outside the repo.
   read/overwrite this origin's IndexedDB (`rc-verifier` pins and
   the `rc-device-key` store holding the device signing key
   handle) and can register a Service Worker that intercepts the
-  verifier. Use a `*.github.io` project site only when the account
-  hosts no other Pages sites; otherwise bind a dedicated custom
-  domain (or a dedicated single-purpose account/host). `rc doctor`
+  verifier. The official verifier is served from the dedicated
+  single-purpose `rc-term` organization
+  (`https://rc-term.github.io/rc/`); no unrelated or untrusted
+  Pages content may be hosted under that organization, ever.
+  Self-hosters must apply the same rule to their own origin: use a
+  `*.github.io` project site only when the account hosts no other
+  Pages sites; otherwise bind a dedicated custom domain (or a
+  dedicated single-purpose account/host). `rc doctor`
   warns when `verifier_url` is on `*.github.io`:
   no server-side code, headers, or cookies are required by the
   page itself (the meta CSP in `index.html` carries the policy;
