@@ -236,7 +236,7 @@ func (s *WebServer) RevokeDevice(id string) (DeviceView, error) {
 }
 
 // Off revokes every device, clears pending enrollments and shared sessions, and
-// terminates active streams. It never touches tmux sessions.
+// terminates active streams. It never touches keeper processes.
 func (s *WebServer) Off() (devices int, shares int, err error) {
 	s.authGate.Lock()
 	defer s.authGate.Unlock()
@@ -267,7 +267,7 @@ func setSecurityHeaders(w http.ResponseWriter, tlsConn bool) {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	// Refresh the write deadline at response time: handlers may
 	// have spent most of the ServeHTTP budget queued on input
-	// locks or in tmux calls before writing.
+	// locks or in backend calls before writing.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)

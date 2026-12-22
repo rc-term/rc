@@ -38,7 +38,6 @@ type AdminSession struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	Created       int64  `json:"created"`
-	ServerPID     int    `json:"tmux_server_pid,omitempty"`
 	KeeperPID     int    `json:"keeper_pid,omitempty"`
 	KeeperStarted int64  `json:"keeper_started,omitempty"`
 	Active        bool   `json:"active"`
@@ -117,7 +116,7 @@ func (d *Daemon) adminSessions(ctx context.Context) ([]AdminSession, error) {
 	}
 	out := make([]AdminSession, 0, len(shares))
 	for _, sh := range shares {
-		row := AdminSession{ID: sh.SessionID, Name: sh.Name, Created: sh.Created, ServerPID: sh.ServerPID, KeeperPID: sh.KeeperPID, KeeperStarted: sh.KeeperStarted}
+		row := AdminSession{ID: sh.SessionID, Name: sh.Name, Created: sh.Created, KeeperPID: sh.KeeperPID, KeeperStarted: sh.KeeperStarted}
 		if rs, ok := byID[sh.SessionID]; ok && d.store.MatchShare(rs) {
 			row.Active = true
 			row.Attached = rs.Attached
@@ -152,11 +151,11 @@ func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, ex
 	case pid != 0:
 		meta, err = d.backend.ResolveSelector(ctx, strconv.Itoa(pid))
 	default:
-		if !validBackendSessionID(exact.ID) || exact.Name == "" || exact.Created <= 0 || (exact.KeeperPID <= 0 && exact.ServerPID <= 0) {
+		if !validBackendSessionID(exact.ID) || exact.Name == "" || exact.Created <= 0 || exact.KeeperPID <= 0 {
 			return AdminShareResponse{}, &adminError{http.StatusBadRequest, "incomplete exact session identity"}
 		}
 		meta, err = d.backend.Meta(ctx, exact.ID)
-		if err == nil && (meta.Name != exact.Name || meta.Created != exact.Created || meta.KeeperPID != exact.KeeperPID || meta.KeeperStarted != exact.KeeperStarted || meta.ServerPID != exact.ServerPID) {
+		if err == nil && (meta.Name != exact.Name || meta.Created != exact.Created || meta.KeeperPID != exact.KeeperPID || meta.KeeperStarted != exact.KeeperStarted) {
 			return AdminShareResponse{}, &adminError{http.StatusConflict, "session identity changed; refusing to share"}
 		}
 	}
@@ -278,7 +277,6 @@ func (d *Daemon) adminHandler() http.Handler {
 				SessionID     string `json:"session_id"`
 				Name          string `json:"name"`
 				Created       int64  `json:"created"`
-				ServerPID     int    `json:"server_pid"`
 				KeeperPID     int    `json:"keeper_pid"`
 				KeeperStarted int64  `json:"keeper_started"`
 			}
@@ -287,8 +285,8 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			var exact *backendSession
-			if req.SessionID != "" || req.Name != "" || req.Created != 0 || req.ServerPID != 0 || req.KeeperPID != 0 || req.KeeperStarted != 0 {
-				exact = &backendSession{ID: req.SessionID, Name: req.Name, Created: req.Created, ServerPID: req.ServerPID, KeeperPID: req.KeeperPID, KeeperStarted: req.KeeperStarted}
+			if req.SessionID != "" || req.Name != "" || req.Created != 0 || req.KeeperPID != 0 || req.KeeperStarted != 0 {
+				exact = &backendSession{ID: req.SessionID, Name: req.Name, Created: req.Created, KeeperPID: req.KeeperPID, KeeperStarted: req.KeeperStarted}
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			defer cancel()

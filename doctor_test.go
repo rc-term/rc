@@ -57,7 +57,7 @@ func TestDoctorBaselineAndProblems(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("baseline doctor code=%d\n%s", code, out)
 	}
-	for _, want := range []string{"OK   tmux", "OK   config", "OK   state", "WARN daemon"} {
+	for _, want := range []string{"WARN keeper runtime", "OK   config", "OK   state", "WARN daemon"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("doctor output missing %q:\n%s", want, out)
 		}

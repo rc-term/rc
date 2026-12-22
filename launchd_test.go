@@ -47,7 +47,7 @@ func TestRenderPlistAndPathEnv(t *testing.T) {
 			t.Fatalf("plutil -lint failed: %v: %s", err, out)
 		}
 	}
-	env := plistPathEnv("/opt/homebrew/bin/tmux")
+	env := plistPathEnv()
 	if !strings.Contains(env, "/opt/homebrew/bin") || !strings.Contains(env, "/usr/bin") {
 		t.Fatalf("path env = %q", env)
 	}
@@ -105,16 +105,10 @@ func TestLaunchdInstallLifecycleFake(t *testing.T) {
 		return "", errors.New("unexpected launchctl args")
 	}
 	l := &launchd{
-		paths: paths,
-		uid:   501,
-		goos:  "darwin",
-		run:   runner,
-		lookPath: func(name string) (string, error) {
-			if name == "tmux" {
-				return "/opt/homebrew/bin/tmux", nil
-			}
-			return "", errors.New("not found")
-		},
+		paths:    paths,
+		uid:      501,
+		goos:     "darwin",
+		run:      runner,
 		execPath: func() (string, error) { return src, nil },
 		homeDir:  func() (string, error) { return home, nil },
 	}
@@ -213,11 +207,6 @@ func TestLaunchdInstallLifecycleFake(t *testing.T) {
 		t.Fatal("purge did not remove data dir")
 	}
 
-	// Missing tmux gives clear remediation.
-	l.lookPath = func(string) (string, error) { return "", errors.New("missing") }
-	if err := l.Install(); err == nil || !strings.Contains(err.Error(), "tmux not found") || !strings.Contains(err.Error(), "brew install tmux") {
-		t.Fatalf("missing tmux error = %v", err)
-	}
 	// Non-darwin fails clearly.
 	l2 := *l
 	l2.goos = "linux"
@@ -226,7 +215,6 @@ func TestLaunchdInstallLifecycleFake(t *testing.T) {
 	}
 	// Start without plist errors with install hint.
 	nopl := *l
-	nopl.lookPath = func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil }
 	if err := nopl.Start(); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatalf("Start without plist error = %v", err)
 	}
@@ -258,7 +246,6 @@ func TestLaunchdConfigPermissions(t *testing.T) {
 	l := &launchd{
 		paths: paths, uid: 1, goos: "darwin",
 		run:      func(string, ...string) (string, error) { return "", nil },
-		lookPath: func(string) (string, error) { return "/usr/bin/tmux", nil },
 		execPath: func() (string, error) { return src, nil },
 		homeDir:  func() (string, error) { return root, nil },
 	}
@@ -299,7 +286,6 @@ func TestLaunchdBootoutFailureFailsClosed(t *testing.T) {
 			}
 			return "", errors.New("unexpected")
 		},
-		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
 		execPath: func() (string, error) { return paths.Bin, nil },
 		homeDir:  func() (string, error) { return root, nil },
 	}
@@ -344,7 +330,6 @@ func TestLaunchdPrintErrorFailsClosed(t *testing.T) {
 			}
 			return "", errors.New("unexpected launchctl call")
 		},
-		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
 		execPath: func() (string, error) { return paths.Bin, nil },
 		homeDir:  func() (string, error) { return root, nil },
 	}
@@ -450,7 +435,6 @@ func TestUninstallPurgePreflightPreservesInstall(t *testing.T) {
 			}
 			return "", errors.New("unexpected launchctl call")
 		},
-		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
 		execPath: func() (string, error) { return paths.Bin, nil },
 		homeDir:  func() (string, error) { return root, nil },
 	}
@@ -495,7 +479,6 @@ func TestUninstallPurgePreservesFilesWhileDaemonLockHeld(t *testing.T) {
 			}
 			return "", errors.New("unexpected launchctl call")
 		},
-		lookPath: func(string) (string, error) { return "/opt/homebrew/bin/tmux", nil },
 		execPath: func() (string, error) { return paths.Bin, nil },
 		homeDir:  func() (string, error) { return root, nil },
 	}

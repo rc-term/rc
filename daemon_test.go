@@ -240,7 +240,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if resp.StatusCode != 401 {
 		t.Fatalf("revoked cookie status=%d", resp.StatusCode)
 	}
-	// Off clears shares and pending access; tmux session remains.
+	// Off clears shares and pending access; session remains.
 	out.Reset()
 	if code := cmdOff(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "remote access off") {
 		t.Fatalf("cmdOff code=%d out=%q err=%q", code, out.String(), errOut.String())
@@ -249,9 +249,9 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 		t.Fatalf("shares after off: %+v err=%v", listResp.Sessions, err)
 	}
 	if _, err := e.fake.Meta(context.Background(), sid); err != nil {
-		t.Fatalf("tmux session lost after off: %v", err)
+		t.Fatalf("session lost after off: %v", err)
 	}
-	// Stop removes socket and preserves tmux session.
+	// Stop removes socket and preserves the session.
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stopCancel()
 	if err := d.Stop(stopCtx); err != nil {
@@ -262,7 +262,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	}
 	meta, err := e.fake.Meta(context.Background(), sid)
 	if err != nil || meta.Width != 100 || meta.Height != 30 {
-		t.Fatalf("tmux session changed/lost after daemon stop: %+v err=%v", meta, err)
+		t.Fatalf("session changed/lost after daemon stop: %+v err=%v", meta, err)
 	}
 	if _, err := newAdminClient(paths); err == nil {
 		t.Fatal("admin client connected after stop")
@@ -438,7 +438,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	}
 	cancel()
 
-	// Restart daemon on same data/config; tmux session never touched.
+	// Restart daemon on same data/config; the session is never touched.
 	// The Mac identity file (paths.MacIdentity) must persist across restart
 	// so previously pinned pairings keep verifying.
 	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
@@ -469,7 +469,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	}
 	meta, err := e.fake.Meta(context.Background(), sid)
 	if err != nil || meta.Width != 95 || meta.Height != 25 {
-		t.Fatalf("tmux session changed after daemon restart: %+v err=%v", meta, err)
+		t.Fatalf("session changed after daemon restart: %+v err=%v", meta, err)
 	}
 }
 
@@ -939,7 +939,7 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	cfg.PublicHosts = []string{"rc.test"}
 	d := startTestDaemon(t, e, paths, cfg)
 	// Share the fixture session through the store directly (the
-	// daemon's tmux handle is the same test env).
+	// daemon's backend is the same test env).
 	meta, err := e.fake.ResolveSelector(context.Background(), "gatecat")
 	if err != nil {
 		t.Fatal(err)

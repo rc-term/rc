@@ -32,14 +32,6 @@ func TestCLIHelpVersionAndDispatch(t *testing.T) {
 	if code := runCLI([]string{"daemon", "extra"}, &out, &errOut); code != 2 {
 		t.Fatalf("daemon extra args code=%d", code)
 	}
-	errOut.Reset()
-	if code := runCLI([]string{"__exec"}, &out, &errOut); code != 2 {
-		t.Fatalf("__exec no args code=%d err=%q", code, errOut.String())
-	}
-	errOut.Reset()
-	if code := runCLI([]string{"__exec", "/etc/passwd", "/bin/true"}, &out, &errOut); code != 2 {
-		t.Fatalf("__exec bad path code=%d err=%q", code, errOut.String())
-	}
 }
 
 func TestResolvePathsEnvOverrides(t *testing.T) {
@@ -178,7 +170,7 @@ func TestNewDaemonErrorPaths(t *testing.T) {
 	// The native keeper backend needs no tmux in PATH: daemon
 	// construction succeeds with an empty PATH.
 	if d0, err := NewDaemon(paths, cfg); err != nil {
-		t.Fatalf("daemon without tmux in PATH: %v", err)
+		t.Fatalf("daemon construction with empty PATH: %v", err)
 	} else {
 		d0.web.Close()
 	}

@@ -21,12 +21,8 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
-func plistPathEnv(tmuxBin string) string {
-	parts := []string{}
-	if tmuxBin != "" {
-		parts = append(parts, filepath.Dir(tmuxBin))
-	}
-	parts = append(parts, "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+func plistPathEnv() string {
+	parts := []string{"/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
 	seen := map[string]bool{}
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -134,7 +130,6 @@ type launchd struct {
 	uid      int
 	goos     string
 	run      commandRunner
-	lookPath func(string) (string, error)
 	execPath func() (string, error)
 	homeDir  func() (string, error)
 }
@@ -149,7 +144,6 @@ func defaultLaunchd(paths Paths) *launchd {
 			out, err := cmd.CombinedOutput()
 			return string(out), err
 		},
-		lookPath: exec.LookPath,
 		execPath: os.Executable,
 		homeDir:  os.UserHomeDir,
 	}
@@ -228,10 +222,6 @@ func (l *launchd) Install() error {
 	if err := l.requireDarwin(); err != nil {
 		return err
 	}
-	tmuxBin, err := l.lookPath("tmux")
-	if err != nil {
-		return errors.New("tmux not found in PATH; install tmux first (e.g. brew install tmux) and retry")
-	}
 	if err := ensurePrivateDir(l.paths.DataDir); err != nil {
 		return err
 	}
@@ -255,7 +245,7 @@ func (l *launchd) Install() error {
 	if err != nil || home == "" {
 		home = "/"
 	}
-	plist, err := renderPlist(l.paths, l.paths.Bin, l.paths.Log, home, plistPathEnv(tmuxBin))
+	plist, err := renderPlist(l.paths, l.paths.Bin, l.paths.Log, home, plistPathEnv())
 	if err != nil {
 		return err
 	}

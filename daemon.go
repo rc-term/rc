@@ -1132,7 +1132,7 @@ func (d *Daemon) reportFatal(err error) {
 
 // shutdownHTTPServer attempts a short graceful drain, then force-closes the
 // server so daemon shutdown is always bounded. Daemon stop never needs to keep
-// HTTP clients connected; tmux sessions are unaffected either way.
+// HTTP clients connected; keeper sessions are unaffected either way.
 func shutdownHTTPServer(s *http.Server, ctx context.Context) {
 	s.SetKeepAlivesEnabled(false)
 	if err := ctx.Err(); err != nil {

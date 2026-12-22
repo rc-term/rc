@@ -1,8 +1,8 @@
 package main
 
 // Terminal backend seam between the remote server (HTTP/SSE/E2EE) and
-// session providers. The keeper backend is the production backend;
-// the tmux adapter exists only until Phase 5 removal (see NATIVE.md).
+// session providers. The keeper backend is the only production
+// backend (see NATIVE.md); tests substitute FakeBackend.
 
 import (
 	"context"
@@ -40,14 +40,10 @@ type backendSession struct {
 	Command        string
 	Cwd            string
 
-	// Keeper identity (keeper backend; zero for tmux adapter).
+	// Keeper identity: the per-session keeper process and its child.
 	KeeperPID     int
 	KeeperStarted int64
 	ChildPID      int
-
-	// Tmux identity (tmux adapter only; zero for keeper backend).
-	PaneID    string
-	ServerPID int
 }
 
 type Backend interface {

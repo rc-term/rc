@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"time"
@@ -40,16 +39,19 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		r.line("WARN", "platform", "unsupported OS; macOS is primary, Linux is best effort")
 	}
 
-	tmuxBin, err := exec.LookPath("tmux")
-	if err != nil {
-		r.line("FAIL", "tmux", "not found in PATH; install tmux for macOS (e.g. brew install tmux) and retry")
-	} else {
-		out, err := exec.Command(tmuxBin, "-V").Output()
-		if err != nil {
-			r.line("FAIL", "tmux", fmt.Sprintf("%s is not runnable: %v", tmuxBin, err))
+	runInfo, runErr := os.Stat(paths.RunDir)
+	if runErr != nil {
+		if errors.Is(runErr, os.ErrNotExist) {
+			r.line("WARN", "keeper runtime", paths.RunDir+" does not exist yet (created by rc run)")
 		} else {
-			r.line("OK", "tmux", fmt.Sprintf("%s (%s)", sanitizeLogLine(string(out)), tmuxBin))
+			r.line("FAIL", "keeper runtime", runErr.Error())
 		}
+	} else if !runInfo.IsDir() {
+		r.line("FAIL", "keeper runtime", paths.RunDir+" is not a directory")
+	} else if runInfo.Mode().Perm()&0o077 != 0 {
+		r.line("FAIL", "keeper runtime", fmt.Sprintf("%s has permissions %o; require 0700 (chmod 700 %s)", paths.RunDir, runInfo.Mode().Perm(), paths.RunDir))
+	} else {
+		r.line("OK", "keeper runtime", fmt.Sprintf("%s (0700)", paths.RunDir))
 	}
 
 	dirInfo, dirErr := os.Stat(paths.DataDir)

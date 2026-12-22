@@ -27,7 +27,7 @@ const usageText = `rc — run any CLI persistently; detach, reconnect, control i
 USAGE
   rc <command> [flags]
 
-DAILY USE (native sessions, no daemon or tmux required)
+DAILY USE (native sessions, no daemon required)
   rc run [--name NAME] [--detach] -- <command> [args...]
   rc ls
   rc attach [<session>|<session-id-prefix>|<pid>]
@@ -62,7 +62,7 @@ Setup:  go build -trimpath -o rc . && ./rc install
 Then:   rc run <agent>   &&   rc pair
 `
 
-// cliStdin, stdinIsTTY and newLocalTmux are overridable in tests.
+// cliStdin and stdinIsTTY are overridable in tests.
 var cliStdin io.Reader = os.Stdin
 
 var stdinIsTTY = func() bool {
@@ -72,21 +72,13 @@ var stdinIsTTY = func() bool {
 	return err == nil
 }
 
-var newLocalTmux = func() (*Tmux, error) {
-	bin, err := exec.LookPath("tmux")
-	if err != nil {
-		return nil, errors.New("tmux not found in PATH; install tmux (e.g. brew install tmux)")
-	}
-	return &Tmux{Bin: bin, Timeout: defaultTmuxTimeout}, nil
-}
-
 func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprint(stdout, usageText)
 		return 0
 	}
 	paths, err := ResolvePaths()
-	if err != nil && (args[0] == "version" || args[0] == "__exec") == false {
+	if err != nil && args[0] != "version" {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
@@ -162,8 +154,6 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdUnshare(paths, args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(paths, args[1:], stdout, stderr)
-	case "__exec":
-		return cmdExecHelper(args[1:], stderr)
 	case "__keep":
 		return cmdKeep(args[1:], stderr)
 	default:
@@ -271,7 +261,7 @@ func cmdUninstall(paths Paths, args []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stdout, "preserved state at %s (use 'rc uninstall --purge' to remove devices and config)\n", paths.DataDir)
 	}
-	fmt.Fprintf(stdout, "tmux sessions were not modified\n")
+	fmt.Fprintf(stdout, "keeper sessions were not modified\n")
 	return 0
 }
 
@@ -310,7 +300,7 @@ func cmdRestart(paths Paths, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	fmt.Fprintln(stdout, "rc daemon restarted; tmux sessions are unchanged")
+	fmt.Fprintln(stdout, "rc daemon restarted; running sessions are unchanged")
 	return 0
 }
 
@@ -739,7 +729,7 @@ func cmdOff(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "remote access off: revoked %d device(s), cleared %d shared session(s); tmux sessions left running\n", resp.Devices, resp.Shares)
+	fmt.Fprintf(stdout, "remote access off: revoked %d device(s), cleared %d shared session(s); managed sessions left running\n", resp.Devices, resp.Shares)
 	return 0
 }
 
@@ -1174,57 +1164,4 @@ func deriveSessionName(cwd, cmdPath string, live []discoveredSession) string {
 			return cand
 		}
 	}
-}
-
-func cmdExecHelper(args []string, stderr io.Writer) int {
-	if len(args) < 2 {
-		fmt.Fprintf(stderr, "rc: __exec: usage: __exec <env-file> <command> [args...]\n")
-		return 2
-	}
-	envFile, command, cmdArgs := args[0], args[1], args[2:]
-	if !filepath.IsAbs(envFile) || !strings.HasPrefix(filepath.Base(envFile), "env-") || hasControl(envFile) {
-		fmt.Fprintf(stderr, "rc: __exec: invalid environment file\n")
-		return 2
-	}
-	if !filepath.IsAbs(command) || hasControl(command) {
-		fmt.Fprintf(stderr, "rc: __exec: invalid command\n")
-		return 2
-	}
-	info, err := os.Lstat(envFile)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Mode().Perm() != 0o600 {
-		fmt.Fprintf(stderr, "rc: __exec: unsafe environment file\n")
-		return 2
-	}
-	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
-		fmt.Fprintf(stderr, "rc: __exec: environment file owner mismatch\n")
-		return 2
-	}
-	parent := filepath.Dir(envFile)
-	pinfo, err := os.Lstat(parent)
-	if err != nil || !pinfo.IsDir() || pinfo.Mode().Perm()&0o077 != 0 {
-		fmt.Fprintf(stderr, "rc: __exec: unsafe environment directory\n")
-		return 2
-	}
-	if uid, ok := fileOwnerUID(pinfo); !ok || int(uid) != os.Geteuid() {
-		fmt.Fprintf(stderr, "rc: __exec: environment directory owner mismatch\n")
-		return 2
-	}
-	data, err := os.ReadFile(envFile)
-	_ = os.Remove(envFile)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: __exec: read environment: %v\n", err)
-		return 1
-	}
-	env, err := decodeEnv(data)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: __exec: %v\n", err)
-		return 1
-	}
-	env = mergePaneEnv(env, os.LookupEnv)
-	argv := append([]string{command}, cmdArgs...)
-	if err := execReplace(command, argv, env); err != nil {
-		fmt.Fprintf(stderr, "rc: __exec: %v\n", err)
-		return 127
-	}
-	return 0
 }
