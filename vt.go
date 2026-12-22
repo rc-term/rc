@@ -1,0 +1,1403 @@
+package main
+
+// Keeper-side terminal emulator: one instance per session owns the
+// screen grid + bounded scrollback between the PTY and all remote
+// observers. Local attach bypasses it (raw passthrough); the emulator
+// still observes the stream so remote snapshots stay correct, and it
+// is the single answerer of terminal queries (CPR/DA) when no local
+// client is attached. Snapshots render as SGR-only styled text,
+// compatible with the existing browser renderer (see NATIVE.md §4).
+
+import (
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	vtDefaultScrollbackLines = 5000
+	vtMaxScrollbackCells     = 1 << 20
+	vtMaxCols                = 1000
+	vtMaxRows                = 1000
+)
+
+type vtColor struct {
+	kind byte // 0 default, 1 basic(0-15), 2 indexed256, 3 rgb
+	idx  uint8
+	r    uint8
+	g    uint8
+	b    uint8
+}
+
+type vtSGR struct {
+	fg        vtColor
+	bg        vtColor
+	bold      bool
+	dim       bool
+	italic    bool
+	underline bool
+	blink     bool
+	reverse   bool
+	strike    bool
+}
+
+type vtCell struct {
+	text  string // rune cluster; "" = wide continuation or blank
+	width int    // 1 or 2; 0 = continuation
+	sgr   vtSGR
+}
+
+func blankCell(sgr vtSGR) vtCell { return vtCell{text: "", width: 1, sgr: sgr} }
+
+type savedCursor struct {
+	x, y      int
+	sgr       vtSGR
+	origin    bool
+	autowrap  bool
+	wrapPend  bool
+	charsetG1 bool
+	g0, g1    int
+}
+
+type vtState int
+
+const (
+	vtGround vtState = iota
+	vtEsc
+	vtCSI
+	vtOSC
+	vtStr     // DCS/APC/PM/SOS body, ends at ST
+	vtStrEsc  // ESC inside a string body
+	vtCharset // after ESC ( ) * + : next byte designates
+	vtHash    // after ESC #: next byte is the selector
+)
+
+type VT struct {
+	cols, rows int
+
+	screen  [][]vtCell
+	alt     [][]vtCell // non-nil while alt screen active (saved main grid)
+	mainScr [][]vtCell // saved main grid while in alt
+	scroll  [][]vtCell // scrollback lines (main screen only)
+
+	cx, cy      int
+	wrapPending bool
+	sgr         vtSGR
+	insertMode  bool
+	originMode  bool
+	autowrap    bool
+	bracketed   bool
+	appCursor   bool
+	mouseMode   int
+	cursorVis   bool
+	g0, g1      int
+	g1Active    bool
+	saved       savedCursor
+	savedAlt    savedCursor
+	scrollTop   int
+	scrollBot   int
+	lastChar    string
+	lastWidth   int
+
+	state     vtState
+	pending   []byte // incomplete UTF-8 tail in ground state
+	csiParam  []byte
+	csiInter  []byte
+	csiPriv   byte // '?', '>', '=', '<' or 0
+	oscEsc    bool
+	responses [][]byte
+
+	scrollCapLines int
+}
+
+func clampSize(cols, rows int) (int, int) {
+	if cols < 1 {
+		cols = 80
+	}
+	if rows < 1 {
+		rows = 24
+	}
+	if cols > vtMaxCols {
+		cols = vtMaxCols
+	}
+	if rows > vtMaxRows {
+		rows = vtMaxRows
+	}
+	return cols, rows
+}
+
+func newGrid(cols, rows int) [][]vtCell {
+	g := make([][]vtCell, rows)
+	for y := range g {
+		line := make([]vtCell, cols)
+		for x := range line {
+			line[x] = blankCell(vtSGR{})
+		}
+		g[y] = line
+	}
+	return g
+}
+
+func NewVT(cols, rows int) *VT {
+	cols, rows = clampSize(cols, rows)
+	v := &VT{
+		cols: cols, rows: rows,
+		autowrap: true, cursorVis: true,
+		scrollCapLines: vtDefaultScrollbackLines,
+	}
+	v.screen = newGrid(cols, rows)
+	v.scrollBot = rows - 1
+	return v
+}
+
+func (v *VT) Size() (int, int)     { return v.cols, v.rows }
+func (v *VT) BracketedPaste() bool { return v.bracketed }
+func (v *VT) AppCursorKeys() bool  { return v.appCursor }
+func (v *VT) InAltScreen() bool    { return v.alt != nil }
+
+// TakeResponses drains queued terminal-query answers (CPR/DA/...).
+func (v *VT) TakeResponses() [][]byte {
+	out := v.responses
+	v.responses = nil
+	return out
+}
+
+func (v *VT) queueResponse(b []byte) {
+	if len(v.responses) < 64 {
+		v.responses = append(v.responses, b)
+	}
+}
+
+// Write feeds one raw PTY output chunk through the parser.
+func (v *VT) Write(p []byte) {
+	data := append(v.pending, p...)
+	v.pending = nil
+	for len(data) > 0 {
+		switch v.state {
+		case vtGround:
+			n := v.groundStep(data)
+			if n == 0 { // incomplete UTF-8 at chunk end
+				v.pending = append(v.pending, data...)
+				return
+			}
+			data = data[n:]
+		case vtEsc:
+			b := data[0]
+			data = data[1:]
+			v.escStep(b)
+		case vtCSI:
+			b := data[0]
+			data = data[1:]
+			v.csiStep(b)
+		case vtOSC:
+			b := data[0]
+			data = data[1:]
+			if v.oscEsc {
+				v.oscEsc = false
+				if b == '\\' {
+					v.state = vtGround
+				}
+				continue
+			}
+			if b == 0x07 {
+				v.state = vtGround
+			} else if b == 0x1b {
+				v.oscEsc = true
+			}
+		case vtStr:
+			b := data[0]
+			data = data[1:]
+			if b == 0x1b {
+				v.state = vtStrEsc
+			}
+		case vtStrEsc:
+			b := data[0]
+			data = data[1:]
+			if b == '\\' {
+				v.state = vtGround
+			} else {
+				v.state = vtEsc
+				v.escStep(b)
+			}
+		case vtCharset:
+			b := data[0]
+			data = data[1:]
+			v.charsetStep(b)
+			v.state = vtGround
+		case vtHash:
+			b := data[0]
+			data = data[1:]
+			if b == '8' {
+				v.decaln()
+			}
+			v.state = vtGround
+		}
+	}
+}
+
+// groundStep consumes one unit (control byte or rune) from the head of
+// data; returns 0 only for an incomplete UTF-8 sequence at the tail.
+func (v *VT) groundStep(data []byte) int {
+	b := data[0]
+	if b < 0x80 {
+		switch {
+		case b == 0x1b:
+			v.state = vtEsc
+		case b == '\r':
+			v.cx = 0
+			v.wrapPending = false
+		case b == '\n' || b == 0x0b || b == 0x0c:
+			v.linefeed()
+		case b == '\b':
+			if v.cx > 0 {
+				v.cx--
+			}
+			v.wrapPending = false
+		case b == '\t':
+			next := (v.cx/8 + 1) * 8
+			if next > v.cols-1 {
+				next = v.cols - 1
+			}
+			v.cx = next
+			v.wrapPending = false
+		case b == 0x0e: // SO: G1 charset
+			v.g1Active = true
+		case b == 0x0f: // SI: G0 charset
+			v.g1Active = false
+		case b >= 0x20 && b != 0x7f:
+			v.putRune(rune(b))
+		}
+		return 1
+	}
+	if !utf8.FullRune(data) {
+		return 0
+	}
+	r, size := utf8.DecodeRune(data)
+	if r == utf8.RuneError && size == 1 {
+		v.putRune(0xFFFD)
+		return 1
+	}
+	v.putRune(r)
+	return size
+}
+
+var decSpecial = map[rune]rune{
+	'`': '◆', 'a': '▒', 'b': '␉', 'c': '␌', 'd': '␍', 'e': '␊',
+	'f': '°', 'g': '±', 'h': '␤', 'i': '␋', 'j': '┘', 'k': '┐',
+	'l': '┌', 'm': '└', 'n': '┼', 'o': '⎺', 'p': '⎻', 'q': '─',
+	'r': '⎼', 's': '⎽', 't': '├', 'u': '┤', 'v': '┴', 'w': '┬',
+	'x': '│', 'y': '≤', 'z': '≥', '{': 'π', '|': '≠', '}': '£', '~': '·',
+	'_': ' ',
+}
+
+func (v *VT) activeCharset() int {
+	if v.g1Active {
+		return v.g1
+	}
+	return v.g0
+}
+
+// putRune places one decoded rune (post charset mapping) at the cursor.
+func (v *VT) putRune(r rune) {
+	if cs := v.activeCharset(); cs == 1 {
+		if mapped, ok := decSpecial[r]; ok {
+			r = mapped
+		}
+	}
+	if isCombining(r) {
+		v.appendCombining(r)
+		return
+	}
+	w := runeWidth(r)
+	if w == 0 {
+		v.appendCombining(r)
+		return
+	}
+	if v.wrapPending {
+		if v.autowrap {
+			v.cx = 0
+			v.wrapPending = false
+			v.linefeed()
+		} else {
+			v.wrapPending = false
+			v.cx = v.cols - 1
+			if w == 2 && v.cols >= 2 {
+				v.cx = v.cols - 2
+			}
+		}
+	}
+	if w == 2 && v.cx >= v.cols-1 {
+		// Wide char at the last column: blank it and wrap (xterm rule).
+		if v.cols >= 1 {
+			v.setCell(v.cx, v.cy, blankCell(v.sgr))
+		}
+		if v.autowrap {
+			v.cx = 0
+			v.linefeed()
+		} else {
+			return
+		}
+	}
+	if v.insertMode {
+		v.insertCells(v.cx, v.cy, w)
+	}
+	text := string(r)
+	v.setCell(v.cx, v.cy, vtCell{text: text, width: w, sgr: v.sgr})
+	if w == 2 && v.cx+1 < v.cols {
+		v.setCell(v.cx+1, v.cy, vtCell{text: "", width: 0, sgr: v.sgr})
+	}
+	v.lastChar = text
+	v.lastWidth = w
+	v.cx += w
+	if v.cx >= v.cols {
+		v.cx = v.cols - 1
+		v.wrapPending = v.autowrap
+		if w == 2 && v.cx == v.cols-2 {
+			// Wide char filled the last two cells; xterm keeps the
+			// cursor on the last cell with wrap pending.
+			v.cx = v.cols - 1
+		}
+	}
+}
+
+func (v *VT) appendCombining(r rune) {
+	// Attach to the most recently placed cell on the cursor line.
+	y := v.cy
+	x := v.cx - 1
+	if v.wrapPending {
+		x = v.cols - 1
+	}
+	for x > 0 && v.screen[y][x].width == 0 {
+		x--
+	}
+	if x < 0 || x >= v.cols {
+		return
+	}
+	c := &v.screen[y][x]
+	if c.width == 0 {
+		return
+	}
+	c.text += string(r)
+}
+
+func isCombining(r rune) bool {
+	if r == 0x200D || (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF) {
+		return true
+	}
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
+}
+
+func runeWidth(r rune) int {
+	if r == 0 {
+		return 0
+	}
+	if isWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+func isWideRune(r rune) bool {
+	switch {
+	case r < 0x1100:
+		return false
+	case r <= 0x115F, // Hangul Jamo
+		r == 0x2329, r == 0x232A,
+		r >= 0x2E80 && r <= 0x303E,
+		r >= 0x3040 && r <= 0xA4CF,
+		r >= 0xAC00 && r <= 0xD7A3,
+		r >= 0xF900 && r <= 0xFAFF,
+		r >= 0xFE10 && r <= 0xFE19,
+		r >= 0xFE30 && r <= 0xFE6F,
+		r >= 0xFF00 && r <= 0xFF60,
+		r >= 0xFFE0 && r <= 0xFFE6,
+		r >= 0x1F300 && r <= 0x1F64F,
+		r >= 0x1F900 && r <= 0x1F9FF,
+		r >= 0x20000 && r <= 0x2FFFD,
+		r >= 0x30000 && r <= 0x3FFFD:
+		return true
+	}
+	return false
+}
+
+func (v *VT) setCell(x, y int, c vtCell) {
+	if x < 0 || y < 0 || x >= v.cols || y >= v.rows {
+		return
+	}
+	line := v.screen[y]
+	// Clear a wide partner orphaned by overwriting either half.
+	if line[x].width == 2 && x+1 < v.cols && line[x+1].width == 0 {
+		line[x+1] = blankCell(line[x+1].sgr)
+	}
+	if line[x].width == 0 && x-1 >= 0 && line[x-1].width == 2 {
+		line[x-1] = blankCell(line[x-1].sgr)
+	}
+	line[x] = c
+}
+
+func normalizeLine(line []vtCell) {
+	for x := 0; x < len(line); x++ {
+		if line[x].width == 0 {
+			if x == 0 || line[x-1].width != 2 {
+				line[x] = vtCell{text: "", width: 1, sgr: line[x].sgr}
+			}
+		}
+		if line[x].width == 2 && x+1 >= len(line) {
+			line[x] = vtCell{text: "", width: 1, sgr: line[x].sgr}
+		}
+	}
+}
+
+func (v *VT) insertCells(x, y, n int) {
+	if x < 0 || y < 0 || y >= v.rows || n < 1 {
+		return
+	}
+	line := v.screen[y]
+	for i := len(line) - 1; i >= x; i-- {
+		if i+n < len(line) {
+			line[i+n] = line[i]
+		}
+	}
+	for i := x; i < x+n && i < len(line); i++ {
+		line[i] = blankCell(v.sgr)
+	}
+	normalizeLine(line)
+}
+
+func (v *VT) deleteCells(x, y, n int) {
+	if x < 0 || y < 0 || y >= v.rows || n < 1 {
+		return
+	}
+	line := v.screen[y]
+	for i := x; i < len(line); i++ {
+		if i+n < len(line) {
+			line[i] = line[i+n]
+		} else {
+			line[i] = blankCell(v.sgr)
+		}
+	}
+	normalizeLine(line)
+}
+
+func (v *VT) linefeed() {
+	v.wrapPending = false
+	if v.cy == v.scrollBot {
+		v.scrollUpRegion(v.scrollTop, v.scrollBot, 1)
+	} else if v.cy < v.rows-1 {
+		v.cy++
+	}
+}
+
+func (v *VT) reverseIndex() {
+	v.wrapPending = false
+	if v.cy == v.scrollTop {
+		v.scrollDownRegion(v.scrollTop, v.scrollBot, 1)
+	} else if v.cy > 0 {
+		v.cy--
+	}
+}
+
+// scrollUpRegion moves lines up within [top,bot]; lines leaving the
+// top enter scrollback only in the main screen with full margins.
+func (v *VT) scrollUpRegion(top, bot, n int) {
+	if top < 0 || bot >= v.rows || top > bot {
+		return
+	}
+	toScrollback := top == 0 && bot == v.rows-1 && v.alt == nil
+	for i := 0; i < n; i++ {
+		if toScrollback {
+			v.pushScrollback(v.screen[top])
+		}
+		copy(v.screen[top:bot], v.screen[top+1:bot+1])
+		botLine := newLineCells(v.cols, v.sgr)
+		v.screen[bot] = botLine
+	}
+}
+
+func (v *VT) scrollDownRegion(top, bot, n int) {
+	if top < 0 || bot >= v.rows || top > bot {
+		return
+	}
+	for i := 0; i < n; i++ {
+		copy(v.screen[top+1:bot+1], v.screen[top:bot])
+		v.screen[top] = newLineCells(v.cols, v.sgr)
+	}
+}
+
+func newLineCells(cols int, sgr vtSGR) []vtCell {
+	line := make([]vtCell, cols)
+	for i := range line {
+		line[i] = blankCell(sgr)
+	}
+	return line
+}
+
+func (v *VT) pushScrollback(line []vtCell) {
+	cp := make([]vtCell, len(line))
+	copy(cp, line)
+	v.scroll = append(v.scroll, cp)
+	v.trimScrollback()
+}
+
+func (v *VT) trimScrollback() {
+	for len(v.scroll) > v.scrollCapLines {
+		v.scroll = v.scroll[1:]
+	}
+	cells := 0
+	for _, l := range v.scroll {
+		cells += len(l)
+	}
+	for cells > vtMaxScrollbackCells && len(v.scroll) > 0 {
+		cells -= len(v.scroll[0])
+		v.scroll = v.scroll[1:]
+	}
+}
+
+func (v *VT) escStep(b byte) {
+	switch b {
+	case '[':
+		v.state = vtCSI
+		v.csiParam = v.csiParam[:0]
+		v.csiInter = nil
+		v.csiPriv = 0
+	case ']':
+		v.state = vtOSC
+		v.oscEsc = false
+	case 'P', 'X', '^', '_':
+		v.state = vtStr
+	case '(', ')', '*', '+':
+		v.state = vtCharset
+		v.csiPriv = b // remember which set is designated
+	case '#':
+		v.state = vtHash
+	case '7':
+		v.saveCursor()
+		v.state = vtGround
+	case '8':
+		v.restoreCursor()
+		v.state = vtGround
+	case 'c':
+		v.fullReset()
+		v.state = vtGround
+	case 'D':
+		v.linefeed()
+		v.state = vtGround
+	case 'E':
+		v.cx = 0
+		v.linefeed()
+		v.state = vtGround
+	case 'M':
+		v.reverseIndex()
+		v.state = vtGround
+	case 0x1b:
+		// ESC ESC: stay in escape state.
+	case '\\':
+		v.state = vtGround
+	default:
+		v.state = vtGround
+	}
+}
+
+func (v *VT) charsetStep(b byte) {
+	kind := 0 // 0 = ASCII/DEC supplemental default, 1 = DEC special
+	if b == '0' {
+		kind = 1
+	}
+	switch v.csiPriv {
+	case '(':
+		v.g0 = kind
+	case ')':
+		v.g1 = kind
+	}
+}
+
+func (v *VT) decaln() {
+	for y := range v.screen {
+		for x := range v.screen[y] {
+			v.screen[y][x] = vtCell{text: "E", width: 1, sgr: v.sgr}
+		}
+	}
+}
+
+func (v *VT) saveCursor() {
+	v.saved = savedCursor{
+		x: v.cx, y: v.cy, sgr: v.sgr, origin: v.originMode,
+		autowrap: v.autowrap, wrapPend: v.wrapPending,
+		charsetG1: v.g1Active, g0: v.g0, g1: v.g1,
+	}
+}
+
+func (v *VT) restoreCursor() {
+	s := v.saved
+	v.cx = clampInt(s.x, 0, v.cols-1)
+	v.cy = clampInt(s.y, 0, v.rows-1)
+	v.sgr = s.sgr
+	v.originMode = s.origin
+	v.autowrap = s.autowrap
+	v.wrapPending = s.wrapPend
+	v.g1Active = s.charsetG1
+	v.g0, v.g1 = s.g0, s.g1
+}
+
+func clampInt(x, lo, hi int) int {
+	if x < lo {
+		return lo
+	}
+	if x > hi {
+		return hi
+	}
+	return x
+}
+
+func (v *VT) fullReset() {
+	cols, rows := v.cols, v.rows
+	*v = *NewVT(cols, rows)
+}
+
+func (v *VT) enterAlt(saveCursor bool) {
+	if v.alt != nil {
+		return
+	}
+	if saveCursor {
+		v.saveCursor()
+	}
+	v.mainScr = v.screen
+	v.alt = newGrid(v.cols, v.rows)
+	v.screen = v.alt
+}
+
+func (v *VT) exitAlt(restoreCursor bool) {
+	if v.alt == nil {
+		return
+	}
+	v.screen = v.mainScr
+	v.alt = nil
+	v.mainScr = nil
+	if restoreCursor {
+		v.restoreCursor()
+	}
+}
+
+func (v *VT) eraseRange(x0, y0, x1, y1 int) {
+	for y := y0; y <= y1 && y < v.rows; y++ {
+		if y < 0 {
+			continue
+		}
+		lo, hi := 0, v.cols-1
+		if y == y0 {
+			lo = x0
+		}
+		if y == y1 {
+			hi = x1
+		}
+		for x := lo; x <= hi && x < v.cols; x++ {
+			if x >= 0 {
+				v.screen[y][x] = blankCell(v.sgr)
+			}
+		}
+		normalizeLine(v.screen[y])
+	}
+}
+
+func (v *VT) eraseDisplay(mode int) {
+	switch mode {
+	case 0:
+		v.eraseRange(v.cx, v.cy, v.cols-1, v.rows-1)
+	case 1:
+		v.eraseRange(0, 0, v.cx, v.cy)
+	case 2, 3:
+		v.eraseRange(0, 0, v.cols-1, v.rows-1)
+		if mode == 3 {
+			v.scroll = nil
+		}
+	}
+}
+
+func (v *VT) eraseLine(mode int) {
+	switch mode {
+	case 0:
+		for x := v.cx; x < v.cols; x++ {
+			v.screen[v.cy][x] = blankCell(v.sgr)
+		}
+	case 1:
+		for x := 0; x <= v.cx && x < v.cols; x++ {
+			v.screen[v.cy][x] = blankCell(v.sgr)
+		}
+	case 2:
+		for x := 0; x < v.cols; x++ {
+			v.screen[v.cy][x] = blankCell(v.sgr)
+		}
+	}
+	normalizeLine(v.screen[v.cy])
+}
+
+func (v *VT) csiStep(b byte) {
+	switch {
+	case b >= 0x30 && b <= 0x3f:
+		if len(v.csiParam) == 0 && (b == '?' || b == '>' || b == '=' || b == '<') {
+			v.csiPriv = b
+		} else if len(v.csiParam) < 128 {
+			v.csiParam = append(v.csiParam, b)
+		}
+	case b >= 0x20 && b <= 0x2f:
+		if len(v.csiInter) < 16 {
+			v.csiInter = append(v.csiInter, b)
+		}
+	case b >= 0x40 && b <= 0x7e:
+		v.dispatchCSI(b)
+		v.state = vtGround
+	case b == 0x1b:
+		v.state = vtEsc
+	default:
+		// Stray control byte inside CSI: abort the sequence.
+		v.state = vtGround
+	}
+}
+
+// csiSegments parses params as ';'-separated segments, each a list of
+// ':'-separated subparams (-1 = missing). Leading private byte excluded.
+func (v *VT) csiSegments() [][]int {
+	s := string(v.csiParam)
+	if v.csiPriv != 0 {
+		s = string(v.csiParam) // private byte never stored in csiParam
+	}
+	if s == "" {
+		return nil
+	}
+	var segs [][]int
+	for _, seg := range strings.Split(s, ";") {
+		var subs []int
+		for _, p := range strings.Split(seg, ":") {
+			if p == "" {
+				subs = append(subs, -1)
+				continue
+			}
+			n := 0
+			ok := true
+			for _, c := range p {
+				if c < '0' || c > '9' {
+					ok = false
+					break
+				}
+				n = n*10 + int(c-'0')
+				if n > 100000 {
+					n = 100000
+				}
+			}
+			if !ok {
+				subs = append(subs, -1)
+			} else {
+				subs = append(subs, n)
+			}
+		}
+		segs = append(segs, subs)
+	}
+	return segs
+}
+
+func flattenSegs(segs [][]int) []int {
+	var out []int
+	for _, s := range segs {
+		out = append(out, s...)
+	}
+	return out
+}
+
+func paramOr(params []int, i, def int) int {
+	if i >= len(params) || params[i] < 0 {
+		return def
+	}
+	return params[i]
+}
+
+func (v *VT) clampCursor() {
+	v.cx = clampInt(v.cx, 0, v.cols-1)
+	lo, hi := 0, v.rows-1
+	if v.originMode {
+		lo, hi = v.scrollTop, v.scrollBot
+	}
+	v.cy = clampInt(v.cy, lo, hi)
+}
+
+func (v *VT) originRow(r int) int {
+	// r is 1-based row param (already defaulted to >=1 by caller).
+	base := 0
+	hi := v.rows - 1
+	if v.originMode {
+		base = v.scrollTop
+		hi = v.scrollBot
+	}
+	return clampInt(base+r-1, base, hi)
+}
+
+func (v *VT) dispatchCSI(final byte) {
+	segs := v.csiSegments()
+	params := flattenSegs(segs)
+	n1 := paramOr(params, 0, 1)
+	switch final {
+	case '@':
+		v.insertCells(v.cx, v.cy, n1)
+	case 'A':
+		v.cy -= n1
+		v.wrapPending = false
+		v.clampCursor()
+	case 'B', 'e':
+		v.cy += n1
+		v.wrapPending = false
+		v.clampCursor()
+	case 'C', 'a':
+		v.cx += n1
+		v.wrapPending = false
+		v.clampCursor()
+	case 'D':
+		v.cx -= n1
+		v.wrapPending = false
+		v.clampCursor()
+	case 'E':
+		v.cy += n1
+		v.cx = 0
+		v.wrapPending = false
+		v.clampCursor()
+	case 'F':
+		v.cy -= n1
+		v.cx = 0
+		v.wrapPending = false
+		v.clampCursor()
+	case 'G':
+		v.cx = n1 - 1
+		v.wrapPending = false
+		v.clampCursor()
+	case 'd':
+		v.cy = v.originRow(n1)
+		v.wrapPending = false
+	case 'H', 'f':
+		row := paramOr(params, 0, 1)
+		col := paramOr(params, 1, 1)
+		v.cy = v.originRow(row)
+		v.cx = clampInt(col-1, 0, v.cols-1)
+		v.wrapPending = false
+	case 'I':
+		for i := 0; i < n1; i++ {
+			next := (v.cx/8 + 1) * 8
+			v.cx = next
+		}
+		v.wrapPending = false
+		v.clampCursor()
+	case 'Z':
+		for i := 0; i < n1; i++ {
+			v.cx -= 8
+		}
+		v.wrapPending = false
+		v.clampCursor()
+	case 'J':
+		v.eraseDisplay(paramOr(params, 0, 0))
+	case 'K':
+		v.eraseLine(paramOr(params, 0, 0))
+	case 'L':
+		if v.cy >= v.scrollTop && v.cy <= v.scrollBot {
+			v.scrollDownRegion(v.cy, v.scrollBot, n1)
+		}
+	case 'M':
+		if v.cy >= v.scrollTop && v.cy <= v.scrollBot {
+			v.scrollUpRegion(v.cy, v.scrollBot, n1)
+		}
+	case 'P':
+		v.deleteCells(v.cx, v.cy, n1)
+	case 'X':
+		for x := v.cx; x < v.cx+n1 && x < v.cols; x++ {
+			v.screen[v.cy][x] = blankCell(v.sgr)
+		}
+		normalizeLine(v.screen[v.cy])
+	case 'S':
+		v.scrollUpRegion(v.scrollTop, v.scrollBot, n1)
+	case 'T':
+		if v.csiPriv == 0 {
+			v.scrollDownRegion(v.scrollTop, v.scrollBot, n1)
+		}
+	case 'b':
+		if v.lastChar != "" {
+			for i := 0; i < n1; i++ {
+				v.putRune([]rune(v.lastChar)[0])
+			}
+		}
+	case 'c':
+		v.answerDeviceAttrs(params)
+	case 'g':
+		// Tab clear: ignore (fixed tab stops).
+	case 'h':
+		v.setModes(params, true)
+	case 'l':
+		v.setModes(params, false)
+	case 'm':
+		if len(v.csiInter) == 0 {
+			v.applySGR(segs)
+		}
+	case 'n':
+		v.answerDSR(params)
+	case 'q':
+		// DECLL / cursor style (space intermediate): ignore.
+	case 'r':
+		v.setMargins(params)
+	case 's':
+		v.saveCursor()
+	case 'u':
+		v.restoreCursor()
+	case 't':
+		v.answerWinOps(params)
+	default:
+		// Unknown CSI final: consumed and ignored (fail-safe).
+	}
+}
+
+func (v *VT) answerDeviceAttrs(params []int) {
+	switch v.csiPriv {
+	case '>':
+		v.queueResponse([]byte("\x1b[>0;277;0c"))
+	case '=':
+		// Tertiary DA: no response (documented subset limit).
+	case '?':
+		// '?' prefix on DA is not standard; ignore.
+	default:
+		if len(v.csiInter) == 0 {
+			v.queueResponse([]byte("\x1b[?62;22c"))
+		}
+	}
+	_ = params
+}
+
+func (v *VT) answerDSR(params []int) {
+	switch paramOr(params, 0, 0) {
+	case 5:
+		v.queueResponse([]byte("\x1b[0n"))
+	case 6:
+		v.queueResponse([]byte(fmt.Sprintf("\x1b[%d;%dR", v.cy+1, v.cx+1)))
+	}
+}
+
+func (v *VT) answerWinOps(params []int) {
+	switch paramOr(params, 0, 0) {
+	case 11:
+		v.queueResponse([]byte("\x1b[1t"))
+	case 14:
+		// Pixel size is approximate (8x16 cells); char size via
+		// ioctl is authoritative for local clients.
+		v.queueResponse([]byte(fmt.Sprintf("\x1b[4;%d;%dt", v.rows*16, v.cols*8)))
+	case 18:
+		v.queueResponse([]byte(fmt.Sprintf("\x1b[8;%d;%dt", v.rows, v.cols)))
+	}
+	// Resize requests (8;h;w t) are refused: the PTY owner (local
+	// terminal or keeper defaults) controls size.
+}
+
+func (v *VT) setModes(params []int, on bool) {
+	if v.csiPriv == '?' {
+		for _, m := range params {
+			switch m {
+			case 1:
+				v.appCursor = on
+			case 6:
+				v.originMode = on
+				v.cx, v.cy = 0, v.scrollTop
+				v.wrapPending = false
+			case 7:
+				v.autowrap = on
+			case 12:
+				// cursor blinking: tracked nowhere (rendering only)
+			case 25:
+				v.cursorVis = on
+			case 47, 1047:
+				if on {
+					v.enterAlt(false)
+				} else {
+					v.exitAlt(false)
+				}
+			case 1048:
+				if on {
+					v.saveCursor()
+				} else {
+					v.restoreCursor()
+				}
+			case 1049:
+				if on {
+					v.enterAlt(true)
+				} else {
+					v.exitAlt(true)
+				}
+			case 2004:
+				v.bracketed = on
+			case 1000, 1002, 1003, 1006, 1004, 1005, 1015, 1016:
+				if on {
+					v.mouseMode = m
+				} else if v.mouseMode == m {
+					v.mouseMode = 0
+				}
+			}
+		}
+		return
+	}
+	for _, m := range params {
+		switch m {
+		case 4:
+			v.insertMode = on
+		case 20:
+			// LNM newline mode: ignore (subset).
+		case 12:
+			// SRM echo mode: ignore.
+		}
+	}
+}
+
+func (v *VT) setMargins(params []int) {
+	top := paramOr(params, 0, 1)
+	bot := paramOr(params, 1, v.rows)
+	if top < 1 {
+		top = 1
+	}
+	if bot > v.rows {
+		bot = v.rows
+	}
+	if bot-top >= 1 {
+		v.scrollTop = top - 1
+		v.scrollBot = bot - 1
+	}
+	v.cx, v.cy = 0, v.scrollTop
+	v.wrapPending = false
+}
+
+// applySGR consumes SGR segments. Plain ';' segments carry one value
+// each (extended colors consume following segments); ':' segments
+// carry subparams in one token (38:2:r:g:b, 4:3, 58:...).
+func (v *VT) applySGR(segs [][]int) {
+	if len(segs) == 0 {
+		v.sgr = vtSGR{}
+		return
+	}
+	i := 0
+	for i < len(segs) {
+		seg := segs[i]
+		i++
+		if len(seg) == 0 {
+			v.sgr = vtSGR{}
+			continue
+		}
+		if len(seg) > 1 {
+			// Colon form in a single token.
+			switch seg[0] {
+			case 38:
+				v.sgr.fg = extColor(seg[1:])
+			case 48:
+				v.sgr.bg = extColor(seg[1:])
+			case 58:
+				// underline color: consumed, not rendered.
+			case 4:
+				v.sgr.underline = true
+			}
+			continue
+		}
+		code := seg[0]
+		if code < 0 {
+			code = 0
+		}
+		switch {
+		case code == 0:
+			v.sgr = vtSGR{}
+		case code == 1:
+			v.sgr.bold = true
+		case code == 2:
+			v.sgr.dim = true
+		case code == 3:
+			v.sgr.italic = true
+		case code == 4:
+			v.sgr.underline = true
+		case code == 5:
+			v.sgr.blink = true
+		case code == 7:
+			v.sgr.reverse = true
+		case code == 9:
+			v.sgr.strike = true
+		case code == 22:
+			v.sgr.bold, v.sgr.dim = false, false
+		case code == 23:
+			v.sgr.italic = false
+		case code == 24:
+			v.sgr.underline = false
+		case code == 25:
+			v.sgr.blink = false
+		case code == 27:
+			v.sgr.reverse = false
+		case code == 29:
+			v.sgr.strike = false
+		case code >= 30 && code <= 37:
+			v.sgr.fg = vtColor{kind: 1, idx: uint8(code - 30)}
+		case code == 38:
+			v.sgr.fg, i = consumeExtColor(segs, i)
+		case code == 39:
+			v.sgr.fg = vtColor{}
+		case code >= 40 && code <= 47:
+			v.sgr.bg = vtColor{kind: 1, idx: uint8(code - 40)}
+		case code == 48:
+			v.sgr.bg, i = consumeExtColor(segs, i)
+		case code == 49:
+			v.sgr.bg = vtColor{}
+		case code == 58:
+			_, i = consumeExtColor(segs, i)
+		case code == 59:
+			// default underline color: nothing to consume.
+		case code >= 90 && code <= 97:
+			v.sgr.fg = vtColor{kind: 1, idx: uint8(code - 90 + 8)}
+		case code >= 100 && code <= 107:
+			v.sgr.bg = vtColor{kind: 1, idx: uint8(code - 100 + 8)}
+		}
+	}
+}
+
+func extColor(args []int) vtColor {
+	if len(args) >= 2 && args[0] == 5 {
+		return vtColor{kind: 2, idx: uint8(clampInt(args[1], 0, 255))}
+	}
+	if len(args) >= 4 && args[0] == 2 {
+		// Skip optional colorspace id when 5 values are present.
+		rest := args[1:]
+		if len(rest) == 5 {
+			rest = rest[1:]
+		}
+		return vtColor{kind: 3, r: uint8(clampInt(rest[0], 0, 255)), g: uint8(clampInt(rest[1], 0, 255)), b: uint8(clampInt(rest[2], 0, 255))}
+	}
+	return vtColor{}
+}
+
+func consumeExtColor(segs [][]int, i int) (vtColor, int) {
+	// segs[i] is the mode segment (5 or 2); following segments hold values.
+	if i >= len(segs) || len(segs[i]) == 0 {
+		return vtColor{}, i
+	}
+	mode := segs[i][0]
+	i++
+	if mode == 5 {
+		if i >= len(segs) || len(segs[i]) == 0 {
+			return vtColor{}, i
+		}
+		c := vtColor{kind: 2, idx: uint8(clampInt(segs[i][0], 0, 255))}
+		return c, i + 1
+	}
+	if mode == 2 {
+		// ';' form carries exactly r;g;b (colorspace id exists only
+		// in the ':' form handled by extColor).
+		if len(segs)-i < 3 {
+			return vtColor{}, len(segs)
+		}
+		return vtColor{kind: 3, r: uint8(clampInt(segs[i][0], 0, 255)), g: uint8(clampInt(segs[i+1][0], 0, 255)), b: uint8(clampInt(segs[i+2][0], 0, 255))}, i + 3
+	}
+	return vtColor{}, i
+}
+
+func (c vtColor) codes(fg bool) string {
+	if c.kind == 0 {
+		return ""
+	}
+	base := 30
+	if !fg {
+		base = 40
+	}
+	switch c.kind {
+	case 1:
+		if c.idx < 8 {
+			return fmt.Sprintf("%d", base+int(c.idx))
+		}
+		if fg {
+			return fmt.Sprintf("%d", 90+int(c.idx)-8)
+		}
+		return fmt.Sprintf("%d", 100+int(c.idx)-8)
+	case 2:
+		ext := 48
+		if fg {
+			ext = 38
+		}
+		return fmt.Sprintf("%d;5;%d", ext, c.idx)
+	case 3:
+		ext := 48
+		if fg {
+			ext = 38
+		}
+		return fmt.Sprintf("%d;2;%d;%d;%d", ext, c.r, c.g, c.b)
+	}
+	return ""
+}
+
+func sgrCodes(s vtSGR) string {
+	// Bright basic colors must use 90s/100s, handled in vtColor.codes.
+	var parts []string
+	if s.bold {
+		parts = append(parts, "1")
+	}
+	if s.dim {
+		parts = append(parts, "2")
+	}
+	if s.italic {
+		parts = append(parts, "3")
+	}
+	if s.underline {
+		parts = append(parts, "4")
+	}
+	if s.blink {
+		parts = append(parts, "5")
+	}
+	if s.reverse {
+		parts = append(parts, "7")
+	}
+	if s.strike {
+		parts = append(parts, "9")
+	}
+	if v := s.fg.codes(true); v != "" {
+		parts = append(parts, v)
+	}
+	if v := s.bg.codes(false); v != "" {
+		parts = append(parts, v)
+	}
+	return strings.Join(parts, ";")
+}
+
+func renderLine(line []vtCell) string {
+	// Trim trailing blank (empty-text, width-1) cells.
+	end := len(line)
+	for end > 0 {
+		c := line[end-1]
+		if c.width == 1 && c.text == "" {
+			end--
+			continue
+		}
+		break
+	}
+	var b strings.Builder
+	cur := vtSGR{}
+	active := false
+	for x := 0; x < end; x++ {
+		c := line[x]
+		if c.width == 0 {
+			continue // wide continuation
+		}
+		if c.sgr != cur {
+			if active {
+				b.WriteString("\x1b[0m")
+			}
+			if codes := sgrCodes(c.sgr); codes != "" {
+				b.WriteString("\x1b[" + codes + "m")
+				active = true
+			} else {
+				active = false
+			}
+			cur = c.sgr
+		}
+		if c.text == "" {
+			b.WriteByte(' ')
+		} else {
+			b.WriteString(c.text)
+		}
+	}
+	if active {
+		b.WriteString("\x1b[0m")
+	}
+	return b.String()
+}
+
+func lineBlank(line []vtCell) bool {
+	for _, c := range line {
+		if c.width != 1 || c.text != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// Snapshot renders scrollback + screen (main) or screen only (alt) as
+// SGR-only styled text, tail-bounded by lines/bytes.
+func (v *VT) Snapshot(maxLines, maxBytes int) (string, bool) {
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	if maxBytes < 1 {
+		maxBytes = 1 << 20
+	}
+	var lines []string
+	if v.alt == nil {
+		for _, l := range v.scroll {
+			lines = append(lines, renderLine(l))
+		}
+	}
+	for _, l := range v.screen {
+		lines = append(lines, renderLine(l))
+	}
+	// Drop trailing blank screen lines (scrollback blanks are kept).
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	truncated := false
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+		truncated = true
+	}
+	text := strings.Join(lines, "\n")
+	for len(text) > maxBytes && len(lines) > 1 {
+		lines = lines[1:]
+		text = strings.Join(lines, "\n")
+		truncated = true
+	}
+	return text, truncated
+}
+
+// Resize changes dimensions: content is preserved by index (no
+// rewrap), surplus top lines enter scrollback (main screen only).
+func (v *VT) Resize(cols, rows int) {
+	cols, rows = clampSize(cols, rows)
+	if cols == v.cols && rows == v.rows {
+		return
+	}
+	resizeGrid := func(g [][]vtCell) [][]vtCell {
+		out := newGrid(cols, rows)
+		for y := 0; y < rows && y < len(g); y++ {
+			for x := 0; x < cols && x < len(g[y]); x++ {
+				out[y][x] = g[y][x]
+			}
+			normalizeLine(out[y])
+		}
+		return out
+	}
+	if v.alt == nil && rows < v.rows {
+		for y := 0; y < v.rows-rows; y++ {
+			v.pushScrollback(resizedLine(v.screen[y], cols))
+		}
+		shifted := make([][]vtCell, 0, rows)
+		for y := v.rows - rows; y < v.rows; y++ {
+			shifted = append(shifted, resizedLine(v.screen[y], cols))
+		}
+		for len(shifted) < rows {
+			shifted = append(shifted, newLineCells(cols, vtSGR{}))
+		}
+		v.screen = shifted
+	} else {
+		v.screen = resizeGrid(v.screen)
+	}
+	if v.alt != nil {
+		v.alt = resizeGrid(v.alt)
+		v.screen = v.alt
+		if v.mainScr != nil {
+			v.mainScr = resizeGrid(v.mainScr)
+		}
+	}
+	// Scrollback lines keep their original widths (rendering trims).
+	v.cols, v.rows = cols, rows
+	v.scrollTop, v.scrollBot = 0, rows-1
+	v.cx = clampInt(v.cx, 0, cols-1)
+	v.cy = clampInt(v.cy, 0, rows-1)
+	v.wrapPending = false
+}
+
+func resizedLine(line []vtCell, cols int) []vtCell {
+	out := newLineCells(cols, vtSGR{})
+	for x := 0; x < cols && x < len(line); x++ {
+		out[x] = line[x]
+	}
+	normalizeLine(out)
+	return out
+}

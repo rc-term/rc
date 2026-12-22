@@ -1,0 +1,220 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func vtSnap(t *testing.T, v *VT) string {
+	t.Helper()
+	text, _ := v.Snapshot(5000, 1<<20)
+	return text
+}
+
+func TestVTPlainTextAndSGR(t *testing.T) {
+	v := NewVT(10, 5)
+	v.Write([]byte("hello\r\n\x1b[31mRED\x1b[0m plain\r\n"))
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "hello\n") {
+		t.Fatalf("plain line missing: %q", got)
+	}
+	if !strings.Contains(got, "\x1b[31mRED\x1b[0m plain") {
+		t.Fatalf("SGR rendering wrong: %q", got)
+	}
+}
+
+func TestVTOnlySGRInSnapshot(t *testing.T) {
+	v := NewVT(10, 5)
+	v.Write([]byte("\x1b[2J\x1b[H\x1b]52;c;evil\x07\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ \x1b[?2004hX"))
+	got := vtSnap(t, v)
+	for i := 0; i < len(got); i++ {
+		if got[i] == 0x1b {
+			if i+1 >= len(got) || got[i+1] != '[' {
+				t.Fatalf("non-CSI escape in snapshot: %q", got)
+			}
+			// must be SGR (ends with m before text)
+			j := i + 2
+			for j < len(got) && got[j] != 'm' && got[j] != 'K' && got[j] != 'J' {
+				j++
+			}
+			if j >= len(got) || got[j] != 'm' {
+				t.Fatalf("non-SGR escape in snapshot: %q", got)
+			}
+			i = j
+		}
+	}
+	if strings.Contains(got, "evil") || strings.Contains(got, "http") {
+		t.Fatalf("OSC payload leaked into snapshot: %q", got)
+	}
+	if !v.BracketedPaste() {
+		t.Fatal("bracketed paste mode not tracked")
+	}
+}
+
+func TestVTCursorAddressingAndErase(t *testing.T) {
+	v := NewVT(10, 5)
+	v.Write([]byte("ABCDEFGHIJ\r\nKLMN"))
+	v.Write([]byte("\x1b[1;3HXY")) // overwrite at row1 col3
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "ABXYEFGHIJ") {
+		t.Fatalf("CUP overwrite wrong: %q", got)
+	}
+	v.Write([]byte("\x1b[2;1H\x1b[2K")) // go to line 2, erase it
+	got = vtSnap(t, v)
+	if strings.Contains(got, "KLMN") {
+		t.Fatalf("EL2 did not erase: %q", got)
+	}
+	if !strings.Contains(got, "ABXYEFGHIJ") {
+		t.Fatalf("EL2 erased wrong line: %q", got)
+	}
+}
+
+func TestVTAltScreen(t *testing.T) {
+	v := NewVT(10, 5)
+	v.Write([]byte("MAIN"))
+	v.Write([]byte("\x1b[?1049hALT"))
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "ALT") || strings.Contains(got, "MAIN") {
+		t.Fatalf("alt screen wrong: %q", got)
+	}
+	v.Write([]byte("\x1b[?1049l"))
+	got = vtSnap(t, v)
+	if !strings.Contains(got, "MAIN") {
+		t.Fatalf("main screen not restored: %q", got)
+	}
+}
+
+func TestVTScrollbackAndTruncation(t *testing.T) {
+	v := NewVT(10, 3)
+	for i := 0; i < 10; i++ {
+		v.Write([]byte(strings.Repeat("x", 1) + "\r\n"))
+		v.Write([]byte{byte('0' + i)})
+	}
+	// 10 lines through a 3-row screen: oldest in scrollback.
+	text, trunc := v.Snapshot(4, 1<<20)
+	if !trunc {
+		t.Fatal("expected truncation to maxLines=4")
+	}
+	if !strings.Contains(text, "9") {
+		t.Fatalf("tail missing: %q", text)
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("want 4 lines, got %d: %q", len(lines), text)
+	}
+}
+
+func TestVTQueries(t *testing.T) {
+	v := NewVT(10, 5)
+	v.Write([]byte("ab\x1b[6n"))
+	resp := v.TakeResponses()
+	if len(resp) != 1 || string(resp[0]) != "\x1b[1;3R" {
+		t.Fatalf("CPR wrong: %q", resp)
+	}
+	v.Write([]byte("\x1b[c\x1b[?25l\x1b[5n"))
+	resp = v.TakeResponses()
+	if len(resp) != 2 || string(resp[0]) != "\x1b[?62;22c" || string(resp[1]) != "\x1b[0n" {
+		t.Fatalf("DA/DSR wrong: %q", resp)
+	}
+	// Drained: second take must be empty (exactly-once answering).
+	if r := v.TakeResponses(); len(r) != 0 {
+		t.Fatalf("responses not drained: %q", r)
+	}
+}
+
+func TestVTWrapAndWideChar(t *testing.T) {
+	v := NewVT(4, 5)
+	v.Write([]byte("abcdefg")) // wraps at col 4
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "abcd\nefg") {
+		t.Fatalf("wrap wrong: %q", got)
+	}
+	v2 := NewVT(4, 5)
+	v2.Write([]byte("ab\xe4\xb8\xadZ")) // wide char at cols 2-3 fills the line; Z wraps
+	got = vtSnap(t, v2)
+	if !strings.Contains(got, "ab\xe4\xb8\xad\nZ") {
+		t.Fatalf("wide char wrong: %q", got)
+	}
+	// Wide char at last column wraps leaving a blank.
+	v3 := NewVT(3, 5)
+	v3.Write([]byte("ab\xe4\xb8\xad"))
+	got = vtSnap(t, v3)
+	if !strings.Contains(got, "ab\n\xe4\xb8\xad") {
+		t.Fatalf("wide-at-edge wrong: %q", got)
+	}
+}
+
+func TestVTSGR256AndRGB(t *testing.T) {
+	v := NewVT(10, 3)
+	v.Write([]byte("\x1b[38;5;196mA\x1b[38;2;10;20;30mB\x1b[48;5;9mC"))
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "\x1b[38;5;196mA") {
+		t.Fatalf("256 color wrong: %q", got)
+	}
+	if !strings.Contains(got, "38;2;10;20;30") {
+		t.Fatalf("rgb wrong: %q", got)
+	}
+	if !strings.Contains(got, "48;5;9") {
+		t.Fatalf("bg 256 wrong: %q", got)
+	}
+	// Colon form.
+	v.Write([]byte("\x1b[38:5:42mD"))
+	got = vtSnap(t, v)
+	if !strings.Contains(got, "38;5;42") {
+		t.Fatalf("colon 256 wrong: %q", got)
+	}
+}
+
+func TestVTResizeAndInsertDelete(t *testing.T) {
+	v := NewVT(6, 3)
+	v.Write([]byte("ABCDEF\r\nGHIJKL\r\nMNOPQR"))
+	v.Resize(4, 2)
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "ABCD") || !strings.Contains(got, "MNOP") {
+		t.Fatalf("resize shrink wrong: %q", got)
+	}
+	v2 := NewVT(6, 3)
+	v2.Write([]byte("ABCDEF\x1b[1;2H\x1b[2@"))
+	got = vtSnap(t, v2)
+	// Inserting 2 blanks at col 2 pushes EF off the 6-col edge.
+	if !strings.HasPrefix(strings.Split(got, "\n")[0], "A  BCD") {
+		t.Fatalf("ICH wrong: %q", got)
+	}
+	v2.Write([]byte("\x1b[1;1H\x1b[P"))
+	got = vtSnap(t, v2)
+	if strings.HasPrefix(strings.Split(got, "\n")[0], "ABC") {
+		t.Fatalf("DCH wrong (should delete first cell): %q", got)
+	}
+}
+
+func TestVTIncompleteUTF8AcrossChunks(t *testing.T) {
+	v := NewVT(10, 3)
+	v.Write([]byte{0xe4, 0xb8}) // first two bytes of a wide char
+	v.Write([]byte{0xad, 'Z'})
+	got := vtSnap(t, v)
+	if !strings.Contains(got, "\xe4\xb8\xadZ") {
+		t.Fatalf("split utf8 wrong: %q", got)
+	}
+}
+
+func TestVTStaysBoundedOnFlood(t *testing.T) {
+	v := NewVT(20, 5)
+	chunk := []byte(strings.Repeat("y", 100) + "\r\n")
+	for i := 0; i < 5000; i++ {
+		v.Write(chunk)
+	}
+	if len(v.scroll) > v.scrollCapLines {
+		t.Fatalf("scrollback unbounded: %d lines", len(v.scroll))
+	}
+	cells := 0
+	for _, l := range v.scroll {
+		cells += len(l)
+	}
+	if cells > vtMaxScrollbackCells {
+		t.Fatalf("scrollback cells unbounded: %d", cells)
+	}
+	text, _ := v.Snapshot(100, 16<<10)
+	if len(text) > 16<<10+4096 {
+		t.Fatalf("snapshot unbounded: %d bytes", len(text))
+	}
+}
