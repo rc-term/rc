@@ -427,13 +427,19 @@ func controlPing(socketPath string) (ackMsg, error) {
 		return ackMsg{}, err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	typ, _, err := readFrame(conn)
-	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		return ackMsg{}, err
+	defer conn.SetReadDeadline(time.Time{})
+	for {
+		typ, _, err := readFrame(conn)
+		if err != nil {
+			return ackMsg{}, err
+		}
+		// A keeper whose child already exited queues Exited right
+		// after the ack; that still proves a live, responding keeper.
+		if typ == framePong || typ == frameExited {
+			return ack, nil
+		}
+		if typ == frameError {
+			return ackMsg{}, errors.New("keeper ping refused")
+		}
 	}
-	if typ != framePong {
-		return ackMsg{}, fmt.Errorf("unexpected ping reply frame %d", typ)
-	}
-	return ack, nil
 }

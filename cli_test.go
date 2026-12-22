@@ -88,9 +88,12 @@ func TestCLICommandsWithoutDaemon(t *testing.T) {
 	if code := cmdOff(paths, nil, &out, &errOut); code != 1 {
 		t.Fatalf("off without daemon code=%d", code)
 	}
-	if code := cmdList(paths, nil, &out, &errOut); code != 1 {
-		t.Fatalf("list without daemon code=%d", code)
+	// ls is local discovery: it works with no daemon at all.
+	out.Reset()
+	if code := cmdList(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "No sessions") {
+		t.Fatalf("list without daemon code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
+	out.Reset()
 	if code := cmdAttach(paths, []string{"s"}, &out, &errOut); code != 1 {
 		t.Fatalf("attach without daemon code=%d", code)
 	}
@@ -127,12 +130,17 @@ func TestCLICommandsWithoutDaemon(t *testing.T) {
 			t.Errorf("%s: code=%d want 2 (or 0 for help) out=%q err=%q", tc.name, code, out.String(), errOut.String())
 		}
 	}
-	// Run when daemon is not running.
+	// Run works with no daemon: the keeper owns the session locally.
+	// stdin is the stubbed empty reader, so the client detaches at
+	// once; /bin/echo exits 0 on its own either way.
 	out.Reset()
 	errOut.Reset()
-	if code := cmdRun(paths, []string{"/bin/echo"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "install") {
+	if code := cmdRun(paths, []string{"/bin/echo", "hi"}, &out, &errOut); code != 0 {
 		t.Fatalf("run without daemon code=%d err=%q", code, errOut.String())
 	}
+	waitFor(t, 3*time.Second, func() bool {
+		return len(discoverSessions(paths.RunDir)) == 0
+	}, "echo session self-cleanup after exit")
 }
 
 func TestWaitForDaemonHelpers(t *testing.T) {
@@ -418,106 +426,82 @@ func stubCLIEnv(t *testing.T, e *tmuxTestEnv, tty bool, stdin string) {
 	t.Cleanup(func() { stdinIsTTY, cliStdin, newLocalTmux = oldTTY, oldStdin, oldTmux })
 }
 
-func TestDiscoverAndListDistinguishShared(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	alphaID := e.startSession(t, "alpha", 80, 12, "/bin/cat")
-	e.startSession(t, "beta", 80, 12, "/bin/sleep", "30")
-	paths := testDaemonPaths(t)
-	stubCLIEnv(t, e, false, "")
-	var out, errOut bytes.Buffer
-
-	// Without a daemon, discovery works locally with unknown status.
-	if code := cmdDiscover(paths, nil, &out, &errOut); code != 0 {
-		t.Fatalf("discover without daemon code=%d err=%q", code, errOut.String())
+// startKeeperInPaths starts a real keeper (test binary via __keep)
+// inside paths.RunDir and stops it at test cleanup.
+func startKeeperInPaths(t *testing.T, paths Paths, name, command string, args ...string) discoveredSession {
+	t.Helper()
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if s := out.String(); !strings.Contains(s, "alpha") || !strings.Contains(s, "unknown") || !strings.Contains(s, "daemon not running") {
-		t.Fatalf("discover without daemon out=%q", s)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	raw, err := e.tm.ListSessions(ctx)
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, r := range raw {
-		if r.ID == alphaID {
-			found = true
-			if r.CurrentCommand != "cat" {
-				t.Fatalf("alpha command = %q, want cat", r.CurrentCommand)
-			}
-		}
+	sess, err := startKeeper(exe, paths.RunDir, name, command, args, paths.DataDir, os.Environ(), 80, 12)
+	if err != nil {
+		t.Fatalf("startKeeper %s: %v", name, err)
 	}
-	if !found {
-		t.Fatal("alpha not in ListSessions")
-	}
+	t.Cleanup(func() {
+		_ = stopKeeper(sess.SocketPath)
+		waitFor(t, 5*time.Second, func() bool {
+			_, err := os.Stat(sess.Dir)
+			return os.IsNotExist(err)
+		}, "keeper cleanup "+name)
+	})
+	return sess
+}
 
-	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
-	out.Reset()
-	errOut.Reset()
-	if code := cmdAttach(paths, []string{"alpha"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared alpha") {
-		t.Fatalf("attach by name code=%d out=%q err=%q", code, out.String(), errOut.String())
-	}
-	out.Reset()
+func TestDiscoverAndListDistinguishShared(t *testing.T) {
+	e := newTmuxTestEnv(t)
+	paths := testDaemonPaths(t)
+	alpha := startKeeperInPaths(t, paths, "alpha", "/bin/cat")
+	_ = startKeeperInPaths(t, paths, "beta", "/bin/sleep", "30")
+	stubCLIEnv(t, e, false, "")
+	var out, errOut bytes.Buffer
+
+	// Local discovery needs no daemon and lists live keeper sessions
+	// with child PID, command, state and size. Shared marks are
+	// covered by the keeper-backend daemon tests (Phase 3).
 	if code := cmdDiscover(paths, nil, &out, &errOut); code != 0 {
-		t.Fatalf("discover code=%d err=%q", code, errOut.String())
+		t.Fatalf("discover without daemon code=%d err=%q", code, errOut.String())
 	}
 	s := out.String()
-	for _, want := range []string{"alpha", alphaID, "cat", "beta", "sleep", "not shared"} {
+	for _, want := range []string{"alpha", shortSID(alpha.Meta.SID), "cat", "beta", "sleep", "detached"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("discover missing %q in %q", want, s)
-		}
-	}
-	for _, line := range strings.Split(s, "\n") {
-		if strings.Contains(line, "alpha") && !strings.Contains(line, "shared") {
-			t.Fatalf("alpha row not marked shared: %q", line)
-		}
-		if strings.Contains(line, "beta") && !strings.Contains(line, "not shared") {
-			t.Fatalf("beta row not marked not shared: %q", line)
 		}
 	}
 	out.Reset()
 	if code := cmdList(paths, nil, &out, &errOut); code != 0 {
 		t.Fatalf("list code=%d err=%q", code, errOut.String())
 	}
-	sharedPart, discoverPart, ok := strings.Cut(out.String(), "Discoverable tmux sessions")
-	if !ok {
-		t.Fatalf("list missing discoverable section: %q", out.String())
-	}
-	if !strings.Contains(sharedPart, "alpha") {
-		t.Fatalf("shared section missing alpha: %q", sharedPart)
-	}
-	if strings.Contains(discoverPart, "alpha") {
-		t.Fatalf("alpha leaked into discoverable: %q", discoverPart)
-	}
-	if !strings.Contains(discoverPart, "beta") {
-		t.Fatalf("discoverable missing beta: %q", discoverPart)
+	if s := out.String(); !strings.Contains(s, "alpha") || !strings.Contains(s, "beta") {
+		t.Fatalf("list missing sessions: %q", s)
 	}
 }
 
 func TestAttachInteractiveSelection(t *testing.T) {
 	e := newTmuxTestEnv(t)
-	e.startSession(t, "alpha", 80, 12, "/bin/cat")
-	e.startSession(t, "beta", 80, 12, "/bin/sleep", "30")
 	paths := testDaemonPaths(t)
-	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	_ = startKeeperInPaths(t, paths, "alpha", "/bin/cat")
+	beta := startKeeperInPaths(t, paths, "beta", "/bin/sleep", "30")
 	var out, errOut bytes.Buffer
 
+	// By number: the stubbed stdin is exhausted by the selection
+	// prompt, so the local client detaches immediately (exit 0)
+	// and both keepers keep running.
 	stubCLIEnv(t, e, true, "2\n")
-	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared beta") {
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "beta") {
 		t.Fatalf("interactive by number code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
-	stubCLIEnv(t, e, true, "alpha\n")
-	out.Reset()
-	errOut.Reset()
-	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared alpha") {
-		t.Fatalf("interactive by name code=%d out=%q err=%q", code, out.String(), errOut.String())
+	if !pidAlive(beta.Meta.ChildPID) {
+		t.Fatal("beta child died after interactive attach/detach")
 	}
 	stubCLIEnv(t, e, true, "alpha\n")
 	out.Reset()
 	errOut.Reset()
-	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already shared") {
-		t.Fatalf("interactive already shared code=%d out=%q err=%q", code, out.String(), errOut.String())
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "alpha") {
+		t.Fatalf("interactive by name code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	stubCLIEnv(t, e, true, "9\n")
 	out.Reset()
@@ -542,10 +526,9 @@ func TestAttachInteractiveSelection(t *testing.T) {
 func TestAttachInteractiveNoSessions(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	paths := testDaemonPaths(t)
-	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	stubCLIEnv(t, e, true, "1\n")
 	var out, errOut bytes.Buffer
-	if code := cmdAttach(paths, nil, &out, &errOut); code != 1 || !strings.Contains(out.String(), "No tmux sessions found") {
+	if code := cmdAttach(paths, nil, &out, &errOut); code != 1 || !strings.Contains(out.String(), "No sessions") {
 		t.Fatalf("empty interactive code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 }
@@ -555,7 +538,9 @@ func TestAttachInteractiveNoSessions(t *testing.T) {
 func TestLifecycleCommandsRejectExtraArgs(t *testing.T) {
 	t.Setenv("RC_HOME", t.TempDir())
 	t.Setenv("RC_BIN_DIR", t.TempDir())
-	for _, cmd := range []string{"start", "stop", "restart", "status", "doctor", "version"} {
+	// Bare stop/restart/status are daemon lifecycle; `rc stop <sel>`
+	// is session stop and is covered by keeper tests.
+	for _, cmd := range []string{"start", "restart", "status", "doctor", "version"} {
 		for _, extra := range [][]string{{"--help"}, {"extra"}} {
 			var out, errOut bytes.Buffer
 			if code := runCLI(append([]string{cmd}, extra...), &out, &errOut); code != 2 {

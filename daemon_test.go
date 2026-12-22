@@ -204,7 +204,9 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 		t.Fatalf("cmdStatus code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()
-	if code := cmdList(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "work") || !strings.Contains(out.String(), "active") {
+	// ls is local keeper discovery and works regardless of daemon
+	// state; shared marks are asserted by keeper-backend tests.
+	if code := cmdList(paths, nil, &out, &errOut); code != 0 {
 		t.Fatalf("cmdList code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()
@@ -474,19 +476,19 @@ func TestDaemonAttachAndUnshareCommands(t *testing.T) {
 	paths := testDaemonPaths(t)
 	startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	var out, errOut bytes.Buffer
-	if code := cmdAttach(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared cliwork") {
-		t.Fatalf("cmdAttach code=%d out=%q err=%q", code, out.String(), errOut.String())
+	if code := cmdShare(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "shared cliwork") {
+		t.Fatalf("cmdShare code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 	out.Reset()
-	if code := cmdAttach(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already shared") {
-		t.Fatalf("cmdAttach duplicate code=%d out=%q", code, out.String())
+	if code := cmdShare(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already shared") {
+		t.Fatalf("cmdShare duplicate code=%d out=%q", code, out.String())
 	}
 	out.Reset()
 	if code := cmdUnshare(paths, []string{"cliwork"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "unshared 1") {
 		t.Fatalf("cmdUnshare code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
-	if code := cmdAttach(paths, []string{"missing"}, &out, &errOut); code == 0 {
-		t.Fatal("cmdAttach missing succeeded")
+	if code := cmdShare(paths, []string{"missing"}, &out, &errOut); code == 0 {
+		t.Fatal("cmdShare missing succeeded")
 	}
 	if code := cmdUnshare(paths, []string{"missing"}, &out, &errOut); code == 0 {
 		t.Fatal("cmdUnshare missing succeeded")
@@ -705,9 +707,10 @@ func TestAdminErrorDetailNotOpaque(t *testing.T) {
 		defer cancel()
 		_ = d.Stop(ctx)
 	})
+	_ = startKeeperInPaths(t, paths, "whatever", "/bin/sleep", "30")
 	var out, errOut bytes.Buffer
-	if code := cmdAttach(paths, []string{"whatever"}, &out, &errOut); code != 1 {
-		t.Fatalf("attach with broken tmux code=%d want 1 out=%q err=%q", code, out.String(), errOut.String())
+	if code := cmdShare(paths, []string{"whatever"}, &out, &errOut); code != 1 {
+		t.Fatalf("share with broken backend code=%d want 1 out=%q err=%q", code, out.String(), errOut.String())
 	}
 	s := errOut.String()
 	if !strings.Contains(s, "internal error:") || strings.TrimSpace(s) == "rc: internal error" {

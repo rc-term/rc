@@ -162,6 +162,52 @@ func TestKeeperLifecycleAndOwnership(t *testing.T) {
 	}, "child dead after stop")
 }
 
+// TestKeeperReplayToLateLocalAttach: output produced before any
+// local client attaches is replayed from the bounded ring, so a
+// prompt/banner drawn at startup is not lost.
+func TestKeeperReplayToLateLocalAttach(t *testing.T) {
+	sess, _ := startTestKeeper(t, "replay", "/bin/cat")
+	// Remote input generates output (pty echo + cat) with no local attached.
+	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keeperHello(conn, "remote", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(conn, frameInput, []byte("early-bird\n")); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	waitFor(t, 3*time.Second, func() bool {
+		return strings.Contains(remoteSnapshot(t, sess).Text, "early-bird")
+	}, "early output in snapshot")
+
+	// Late local attach must receive the replay.
+	lconn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lconn.Close()
+	if _, err := keeperHello(lconn, "local", 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	_ = lconn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	found := false
+	for i := 0; i < 10 && !found; i++ {
+		typ, payload, err := readFrame(lconn)
+		if err != nil {
+			t.Fatalf("read replay: %v", err)
+		}
+		if typ == frameOutput && strings.Contains(string(payload), "early-bird") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("late local attach did not receive replay")
+	}
+}
+
 type lockedWriter struct {
 	buf *bytes.Buffer
 	mu  *sync.Mutex

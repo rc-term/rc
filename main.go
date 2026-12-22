@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,17 +22,21 @@ func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-const usageText = `rc — self-hosted remote control for terminal applications
+const usageText = `rc — run any CLI persistently; detach, reconnect, control it securely from anywhere
 
 USAGE
   rc <command> [flags]
 
-DAILY USE
+DAILY USE (native sessions, no daemon or tmux required)
   rc run [--name NAME] [--detach] -- <command> [args...]
-  rc discover
-  rc attach [<session>] | rc attach --pid <pid>
+  rc ls
+  rc attach [<session>|<session-id-prefix>|<pid>]
+  rc stop <session>
+  rc share <session>          share a session with the remote daemon
   rc unshare <session>
-  rc list
+  rc attach --pid <pid>       attach by managed child PID
+  rc on [--ttl DUR] [--read-only]   enable remote access (alias: expose on)
+  rc off                      disable remote access and revoke devices
   rc pair [--qr] [--replace]
   rc setup [lan|e2ee --verifier URL --public-url URL]
   rc bundle info|publish|require-min <version>
@@ -43,7 +46,8 @@ DAILY USE
   rc relay serve|connect [flags]
   rc devices
   rc revoke <device-id-or-prefix>
-  rc off
+
+  Detach from an attached session with Ctrl+\ (session keeps running).
 
 SERVICE / LIFECYCLE (macOS launchd)
   rc install
@@ -62,8 +66,10 @@ Then:   rc run <agent>   &&   rc pair
 var cliStdin io.Reader = os.Stdin
 
 var stdinIsTTY = func() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	// ModeCharDevice is true for /dev/null too; a termios ioctl is
+	// the only reliable TTY test.
+	_, err := termGet(os.Stdin)
+	return err == nil
 }
 
 var newLocalTmux = func() (*Tmux, error) {
@@ -98,7 +104,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdInstall(paths, args[1:], stdout, stderr)
 	case "uninstall":
 		return cmdUninstall(paths, args[1:], stdout, stderr)
-	case "start", "stop", "restart", "status", "doctor":
+	case "start", "restart", "status", "doctor":
 		if len(args) > 1 {
 			fmt.Fprintf(stderr, "rc: %s takes no arguments\n", args[0])
 			return 2
@@ -106,8 +112,6 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		switch args[0] {
 		case "start":
 			return cmdStart(paths, stdout, stderr)
-		case "stop":
-			return cmdStop(paths, stdout, stderr)
 		case "restart":
 			return cmdRestart(paths, stdout, stderr)
 		case "status":
@@ -115,6 +119,13 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		default:
 			return runDoctor(paths, stdout, stderr)
 		}
+	case "stop":
+		// Bare `rc stop` stops the daemon (back-compat); with a
+		// selector it stops that managed session.
+		if len(args) == 1 {
+			return cmdDaemonStop(paths, stdout, stderr)
+		}
+		return cmdStop(paths, args[1:], stdout, stderr)
 	case "ddns":
 		return cmdDDNS(paths, args[1:], stdout, stderr)
 	case "relay":
@@ -139,10 +150,14 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdOff(paths, args[1:], stdout, stderr)
 	case "discover":
 		return cmdDiscover(paths, args[1:], stdout, stderr)
-	case "list":
+	case "list", "ls":
 		return cmdList(paths, args[1:], stdout, stderr)
 	case "attach":
 		return cmdAttach(paths, args[1:], stdout, stderr)
+	case "share":
+		return cmdShare(paths, args[1:], stdout, stderr)
+	case "on":
+		return cmdExpose(paths, append([]string{"on"}, args[1:]...), stdout, stderr)
 	case "unshare":
 		return cmdUnshare(paths, args[1:], stdout, stderr)
 	case "run":
@@ -273,7 +288,7 @@ func cmdStart(paths Paths, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdStop(paths Paths, stdout, stderr io.Writer) int {
+func cmdDaemonStop(paths Paths, stdout, stderr io.Writer) int {
 	if err := defaultLaunchd(paths).Stop(); err != nil {
 		fmt.Fprintf(stderr, "rc: stop failed: %v\n", err)
 		return 1
@@ -282,7 +297,7 @@ func cmdStop(paths Paths, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	fmt.Fprintln(stdout, "rc daemon stopped; tmux sessions are unchanged")
+	fmt.Fprintln(stdout, "rc daemon stopped; sessions are unchanged")
 	return 0
 }
 
@@ -730,83 +745,44 @@ func cmdOff(paths Paths, args []string, stdout, stderr io.Writer) int {
 
 func cmdList(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: list takes no arguments\n")
+		fmt.Fprintf(stderr, "rc: ls takes no arguments\n")
 		return 2
 	}
-	client, err := newAdminClient(paths)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
-	}
-	var resp struct {
-		Sessions []AdminSession `json:"sessions"`
-	}
-	if err := client.do(http.MethodGet, "/admin/sessions", nil, &resp); err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
-	}
-	fmt.Fprintln(stdout, "Shared sessions:")
-	if len(resp.Sessions) == 0 {
-		fmt.Fprintln(stdout, "No shared sessions. Use 'rc run <command>' or 'rc attach <session>'.")
-	} else {
-		fmt.Fprintf(stdout, "%-28s  %-6s  %-10s  %-10s  %s\n", "NAME", "ID", "STATUS", "SIZE", "WINDOWS")
-		for _, s := range resp.Sessions {
-			status := "inactive"
-			size := "-"
-			if s.Active {
-				status = "active"
-				size = fmt.Sprintf("%dx%d", s.Width, s.Height)
-			}
-			fmt.Fprintf(stdout, "%-28s  %-6s  %-10s  %-10s  %d\n", truncateDisplay(s.Name, 28), s.ID, status, size, s.Windows)
-		}
-	}
-	rows, _, derr := discoverRows(paths)
-	fmt.Fprintln(stdout, "\nDiscoverable tmux sessions (not shared):")
-	if derr != nil {
-		fmt.Fprintf(stdout, "local discovery unavailable: %v\n", derr)
+	sessions := discoverSessions(paths.RunDir)
+	if len(sessions) == 0 {
+		fmt.Fprintln(stdout, "No sessions. Start one with: rc run -- <command>")
 		return 0
 	}
-	var extra []discoverRow
-	for _, r := range rows {
-		if r.mark != "shared" {
-			extra = append(extra, r)
+	shared := map[string]bool{}
+	if shares, err := fetchShares(paths); err == nil {
+		for _, sh := range shares {
+			shared[sh.ID] = true
 		}
 	}
-	if len(extra) == 0 {
-		fmt.Fprintln(stdout, "None.")
-	} else {
-		printDiscoverRows(stdout, extra)
-		fmt.Fprintln(stdout, "Share one with: rc attach <session-name>")
-	}
+	printKeeperTable(stdout, sessions, shared, true)
 	return 0
 }
 
-type discoverRow struct {
-	raw  RawSession
-	mark string
+func keeperState(s discoveredSession) string {
+	if s.Meta.Attached > 0 {
+		return "attached"
+	}
+	return "detached"
 }
 
-func sortRawSessions(sessions []RawSession) {
-	sort.Slice(sessions, func(i, j int) bool {
-		if sessions[i].Name == sessions[j].Name {
-			return sessions[i].ID < sessions[j].ID
+func printKeeperTable(w io.Writer, sessions []discoveredSession, shared map[string]bool, _ bool) {
+	fmt.Fprintf(w, "%-24s  %-8s  %-7s  %-18s  %-10s  %-8s  %s\n", "NAME", "ID", "PID", "COMMAND", "STATE", "SIZE", "CWD")
+	for _, s := range sessions {
+		sharedMark := ""
+		if shared != nil && shared[s.Meta.SID] {
+			sharedMark = " [shared]"
 		}
-		return sessions[i].Name < sessions[j].Name
-	})
-}
-
-func shareMark(raw RawSession, shares []AdminSession) string {
-	for _, sh := range shares {
-		if sh.ID == raw.ID && sh.Created == raw.Created && sh.ServerPID == raw.ServerPID {
-			return "shared"
-		}
+		fmt.Fprintf(w, "%-24s  %-8s  %-7d  %-18s  %-10s  %-8s  %s%s\n",
+			truncateDisplay(s.Meta.Name, 24), shortSID(s.Meta.SID), s.Meta.ChildPID,
+			truncateDisplay(s.Meta.Command, 18), keeperState(s),
+			fmt.Sprintf("%dx%d", s.Meta.Cols, s.Meta.Rows),
+			truncateDisplay(s.Meta.Cwd, 48), sharedMark)
 	}
-	for _, sh := range shares {
-		if sh.ID == raw.ID {
-			return "stale share"
-		}
-	}
-	return "not shared"
 }
 
 func fetchShares(paths Paths) ([]AdminSession, error) {
@@ -823,182 +799,184 @@ func fetchShares(paths Paths) ([]AdminSession, error) {
 	return resp.Sessions, nil
 }
 
-// discoverRows lists local tmux sessions and marks each against the
-// daemon's shared set when the daemon is reachable. The boolean reports
-// whether shared status is authoritative (daemon reachable).
-func discoverRows(paths Paths) ([]discoverRow, bool, error) {
-	tm, err := newLocalTmux()
-	if err != nil {
-		return nil, false, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	sessions, err := tm.ListSessions(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	sortRawSessions(sessions)
-	shares, serr := fetchShares(paths)
-	rows := make([]discoverRow, 0, len(sessions))
-	for _, s := range sessions {
-		mark := "unknown"
-		if serr == nil {
-			mark = shareMark(s, shares)
-		}
-		rows = append(rows, discoverRow{raw: s, mark: mark})
-	}
-	return rows, serr == nil, nil
-}
-
-func printDiscoverRows(w io.Writer, rows []discoverRow) {
-	fmt.Fprintf(w, "%-28s  %-6s  %-24s  %-12s  %-10s  %s\n", "NAME", "ID", "COMMAND", "SHARED", "SIZE", "WINDOWS")
-	for _, r := range rows {
-		size := "-"
-		if r.raw.Width > 0 {
-			size = fmt.Sprintf("%dx%d", r.raw.Width, r.raw.Height)
-		}
-		fmt.Fprintf(w, "%-28s  %-6s  %-24s  %-12s  %-10s  %d\n",
-			truncateDisplay(r.raw.Name, 28), r.raw.ID, truncateDisplay(r.raw.CurrentCommand, 24), r.mark, size, r.raw.Windows)
-	}
-}
-
-func cmdDiscover(paths Paths, args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: discover takes no arguments\n")
-		return 2
-	}
-	rows, daemonOK, err := discoverRows(paths)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
-	}
-	if len(rows) == 0 {
-		fmt.Fprintln(stdout, "No tmux sessions found.")
-		return 0
-	}
-	printDiscoverRows(stdout, rows)
-	if !daemonOK {
-		fmt.Fprintln(stdout, "note: daemon not running, shared status unknown (run: rc start)")
-	}
-	return 0
-}
-
-func selectSessionInteractive(paths Paths, stdout, stderr io.Writer) (string, int) {
-	shares, err := fetchShares(paths)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\nrun 'rc install' or start the daemon first\n", err)
-		return "", 1
-	}
-	tm, err := newLocalTmux()
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return "", 1
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	sessions, err := tm.ListSessions(ctx)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return "", 1
-	}
+// selectKeeperInteractive lists live sessions and reads a choice
+// (number, name, id-prefix or PID) from cliStdin. Returns the chosen
+// session or an exit code (1 = none available, 2 = bad choice).
+func selectKeeperInteractive(runDir string, stdout, stderr io.Writer) (discoveredSession, int) {
+	sessions := discoverSessions(runDir)
 	if len(sessions) == 0 {
-		fmt.Fprintln(stdout, "No tmux sessions found. Start one with 'rc run <command>'.")
-		return "", 1
+		fmt.Fprintln(stdout, "No sessions. Start one with 'rc run -- <command>'.")
+		return discoveredSession{}, 1
 	}
-	sortRawSessions(sessions)
-	fmt.Fprintln(stdout, "Available tmux sessions:")
+	fmt.Fprintln(stdout, "Available sessions:")
 	for i, s := range sessions {
-		size := "-"
-		if s.Width > 0 {
-			size = fmt.Sprintf("%dx%d", s.Width, s.Height)
-		}
-		fmt.Fprintf(stdout, " %2d. %s (%s, %s, %s) [%s]\n", i+1, s.Name, s.ID, truncateDisplay(s.CurrentCommand, 24), size, shareMark(s, shares))
+		fmt.Fprintf(stdout, " %2d. %s (%s, pid %d, %s, %s) [%s]\n", i+1, s.Meta.Name,
+			shortSID(s.Meta.SID), s.Meta.ChildPID, truncateDisplay(s.Meta.Command, 24),
+			truncateDisplay(s.Meta.Cwd, 40), keeperState(s))
 	}
-	fmt.Fprint(stdout, "Select a session by number or name (Enter to cancel): ")
+	fmt.Fprint(stdout, "Select a session by number, name or PID (Enter to cancel): ")
 	line, _ := bufio.NewReader(cliStdin).ReadString('\n')
 	choice := strings.TrimSpace(line)
 	if choice == "" {
 		fmt.Fprintln(stderr, "rc: no session selected")
-		return "", 2
+		return discoveredSession{}, 2
 	}
-	if n, aerr := strconv.Atoi(choice); aerr == nil {
-		if n < 1 || n > len(sessions) {
-			fmt.Fprintf(stderr, "rc: invalid selection %q\n", choice)
-			return "", 2
+	if n, aerr := strconv.Atoi(choice); aerr == nil && n >= 1 && n <= len(sessions) && !isManagedPIDChoice(sessions, n) {
+		return sessions[n-1], 0
+	}
+	sess, err := resolveSelector(sessions, choice)
+	if err != nil {
+		if errors.Is(err, errAmbiguousSession) {
+			fmt.Fprintf(stderr, "rc: ambiguous selector %q; choose by number\n", choice)
+		} else {
+			fmt.Fprintf(stderr, "rc: unknown session %q\n", choice)
 		}
-		return sessions[n-1].Name, 0
+		return discoveredSession{}, 2
 	}
-	for _, s := range sessions {
-		if s.Name == choice {
-			return choice, 0
-		}
-	}
-	fmt.Fprintf(stderr, "rc: unknown session %q\n", choice)
-	return "", 2
+	return sess, 0
 }
 
-func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
+// isManagedPIDChoice reports whether n is some session's child/keeper
+// PID, in which case a numeric choice means that PID, not an index.
+func isManagedPIDChoice(sessions []discoveredSession, n int) bool {
+	for _, s := range sessions {
+		if s.Meta.ChildPID == n || s.Meta.KeeperPID == n {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveSessionArg resolves attach/stop selectors, falling back to
+// interactive selection on a TTY. code != 0 means caller returns it.
+func resolveSessionArg(paths Paths, selector string, stdout, stderr io.Writer) (discoveredSession, int) {
+	sessions := discoverSessions(paths.RunDir)
+	if selector == "" {
+		if !stdinIsTTY() {
+			if len(sessions) == 0 {
+				fmt.Fprintln(stdout, "No sessions. Start one with 'rc run -- <command>'.")
+			} else {
+				printKeeperTable(stdout, sessions, nil, false)
+			}
+			fmt.Fprintln(stderr, "rc: usage: select a session (run in a terminal for interactive selection)")
+			return discoveredSession{}, 2
+		}
+		return selectKeeperInteractive(paths.RunDir, stdout, stderr)
+	}
+	sess, err := resolveSelector(sessions, selector)
+	if err != nil {
+		if errors.Is(err, errAmbiguousSession) {
+			fmt.Fprintf(stderr, "rc: %v\nrun 'rc ls' to see exact names/PIDs\n", err)
+		} else {
+			fmt.Fprintf(stderr, "rc: no such session %q (see 'rc ls')\n", selector)
+		}
+		return discoveredSession{}, 1
+	}
+	return sess, 0
+}
+
+func cmdDiscover(paths Paths, args []string, stdout, stderr io.Writer) int {
+	return cmdList(paths, args, stdout, stderr)
+}
+
+// parseSelectorArg parses [<session>] [--pid <pid>] shared by
+// attach/share/stop. Returns selector ("" = interactive) and pid.
+func parseSelectorArg(cmd string, args []string, stderr io.Writer) (string, int, bool) {
+	selector := ""
 	pid := 0
-	session := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--pid":
 			if i+1 >= len(args) {
 				fmt.Fprintf(stderr, "rc: --pid requires a value\n")
-				return 2
+				return "", 0, false
 			}
 			i++
 			parsed, aerr := strconv.Atoi(args[i])
 			if aerr != nil || parsed <= 1 {
 				fmt.Fprintf(stderr, "rc: invalid pid %q\n", args[i])
-				return 2
+				return "", 0, false
 			}
 			pid = parsed
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				fmt.Fprintf(stderr, "rc: unknown attach option %q\n", args[i])
-				return 2
+				fmt.Fprintf(stderr, "rc: unknown %s option %q\n", cmd, args[i])
+				return "", 0, false
 			}
-			if session != "" {
-				fmt.Fprintf(stderr, "rc: usage: rc attach <session> | rc attach --pid <pid>\n")
-				return 2
+			if selector != "" {
+				fmt.Fprintf(stderr, "rc: usage: rc %s [<session>] | rc %s --pid <pid>\n", cmd, cmd)
+				return "", 0, false
 			}
-			session = args[i]
+			selector = args[i]
 		}
 	}
-	if session != "" && pid != 0 {
-		fmt.Fprintf(stderr, "rc: usage: rc attach [<session>] | rc attach --pid <pid>\n")
+	if selector != "" && pid != 0 {
+		fmt.Fprintf(stderr, "rc: usage: rc %s [<session>] | rc %s --pid <pid>\n", cmd, cmd)
+		return "", 0, false
+	}
+	return selector, pid, true
+}
+
+func selectorOrPID(selector string, pid int) string {
+	if pid != 0 {
+		return strconv.Itoa(pid)
+	}
+	return selector
+}
+
+func localAttachFiles() (termFile, winsizeFile *os.File) {
+	// cliStdin is os.Stdin in production; tests stub it, and raw-mode
+	// must never be applied to a substituted stdin.
+	if cliStdin != io.Reader(os.Stdin) {
+		return nil, nil
+	}
+	if stdinIsTTY() {
+		return os.Stdin, os.Stdin
+	}
+	if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		return nil, os.Stdout
+	}
+	return nil, nil
+}
+
+// cmdAttach attaches the local terminal to a managed session.
+func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
+	selector, pid, ok := parseSelectorArg("attach", args, stderr)
+	if !ok {
 		return 2
 	}
-	if session == "" && pid == 0 {
-		if !stdinIsTTY() {
-			rows, _, derr := discoverRows(paths)
-			switch {
-			case derr != nil:
-				fmt.Fprintf(stdout, "local discovery unavailable: %v\n", derr)
-			case len(rows) == 0:
-				fmt.Fprintln(stdout, "No tmux sessions found.")
-			default:
-				printDiscoverRows(stdout, rows)
-			}
-			fmt.Fprintln(stderr, "rc: usage: rc attach <session> | rc attach --pid <pid> (run in a terminal for interactive selection)")
-			return 2
-		}
-		name, code := selectSessionInteractive(paths, stdout, stderr)
+	sess, code := resolveSessionArg(paths, selectorOrPID(selector, pid), stdout, stderr)
+	if code != 0 {
+		return code
+	}
+	termFile, winsizeFile := localAttachFiles()
+	return runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, stderr)
+}
+
+// cmdShare shares a managed session with the remote daemon. The
+// daemon resolves the selector authoritatively (name/sid/pid among
+// live keepers); interactive selection happens locally.
+func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
+	selector, pid, ok := parseSelectorArg("share", args, stderr)
+	if !ok {
+		return 2
+	}
+	if selector == "" && pid == 0 {
+		sess, code := resolveSessionArg(paths, "", stdout, stderr)
 		if code != 0 {
 			return code
 		}
-		session = name
+		selector = sess.Meta.Name
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
+		fmt.Fprintf(stderr, "rc: %v\nrun 'rc install' or start the daemon first\n", err)
 		return 1
 	}
 	req := struct {
 		Session string `json:"session"`
 		PID     int    `json:"pid"`
-	}{Session: session, PID: pid}
+	}{Session: selector, PID: pid}
 	var resp AdminShareResponse
 	if err := client.do(http.MethodPost, "/admin/share", req, &resp); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
@@ -1010,6 +988,33 @@ func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "already shared: %s (%s)\n", resp.Share.Name, resp.Share.SessionID)
 	}
 	return 0
+}
+
+// cmdStop gracefully stops a managed session via its keeper.
+func cmdStop(paths Paths, args []string, stdout, stderr io.Writer) int {
+	selector, pid, ok := parseSelectorArg("stop", args, stderr)
+	if !ok {
+		return 2
+	}
+	selector = selectorOrPID(selector, pid)
+	sess, code := resolveSessionArg(paths, selector, stdout, stderr)
+	if code != 0 {
+		return code
+	}
+	if err := stopKeeper(sess.SocketPath); err != nil {
+		fmt.Fprintf(stderr, "rc: stop %s: %v\n", sess.Meta.Name, err)
+		return 1
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sess.Dir); os.IsNotExist(err) {
+			fmt.Fprintf(stdout, "stopped %s (%s)\n", sess.Meta.Name, shortSID(sess.Meta.SID))
+			return 0
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fmt.Fprintf(stderr, "rc: stop %s: keeper still shutting down\n", sess.Meta.Name)
+	return 1
 }
 
 func cmdUnshare(paths Paths, args []string, stdout, stderr io.Writer) int {
@@ -1073,14 +1078,11 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	command, cmdArgs := rest[0], rest[1:]
-	if _, err := newAdminClient(paths); err != nil {
-		fmt.Fprintf(stderr, "rc: %v\nrun 'rc install' or start the daemon first\n", err)
-		return 1
-	}
-	tm, err := newLocalTmux()
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
+	for _, a := range cmdArgs {
+		if hasControl(a) {
+			fmt.Fprintf(stderr, "rc: invalid argument (control characters are not allowed)\n")
+			return 2
+		}
 	}
 	cmdPath, err := exec.LookPath(command)
 	if err != nil {
@@ -1107,54 +1109,71 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: resolve rc executable: %v\n", err)
 		return 1
 	}
-	if os.Getenv("RC_DEBUG") == "1" {
-		tm.DebugLog = func(cmd string) { fmt.Fprintf(stderr, "rc: tmux %s\n", cmd) }
+	live := discoverSessions(paths.RunDir)
+	if name != "" {
+		if !sessionNameRe.MatchString(name) {
+			fmt.Fprintf(stderr, "rc: invalid --name %q: use letters, digits, '-' and '_' (max 48 chars)\n", name)
+			return 2
+		}
+		for _, s := range live {
+			if s.Meta.Name == name {
+				fmt.Fprintf(stderr, "rc: session %q already exists (%s, pid %d); attach to it or choose --name\n", name, shortSID(s.Meta.SID), s.Meta.ChildPID)
+				return 1
+			}
+		}
+	} else {
+		name = deriveSessionName(cwd, cmdPath, live)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	meta, created, err := startOrReuseSession(ctx, tm, paths, rcBin, name, cwd, cmdPath, cmdArgs, os.Environ())
+	termFile, winsizeFile := localAttachFiles()
+	cols, rows := 80, 24
+	if c, r, ok := winsizeOfFile(winsizeFile); ok {
+		cols, rows = c, r
+	}
+	sess, err := startKeeper(rcBin, paths.RunDir, name, cmdPath, cmdArgs, cwd, os.Environ(), cols, rows)
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	client, err := newAdminClient(paths)
-	if err == nil {
+	// Best-effort share with the daemon when it is running. Local
+	// sessions must work with no daemon at all.
+	if client, cerr := newAdminClient(paths); cerr == nil {
 		var resp AdminShareResponse
-		err = client.do(http.MethodPost, "/admin/share", struct {
-			SessionID string `json:"session_id"`
-			Name      string `json:"name"`
-			Created   int64  `json:"created"`
-			ServerPID int    `json:"server_pid"`
-		}{meta.SessionID, meta.Name, meta.Created, meta.ServerPID}, &resp)
-	}
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: could not share session: %v\n", err)
-		if created {
-			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
-			// Only clean up the exact session created by this invocation; never a
-			// replacement that reused the same tmux session id.
-			if cur, merr := tm.SessionMeta(cctx, meta.SessionID); merr == nil &&
-				cur.Name == meta.Name && cur.Created == meta.Created && cur.ServerPID == meta.ServerPID {
-				_, _ = tm.run(cctx, nil, "kill-session", "-t", meta.SessionID)
-			}
-			ccancel()
+		if serr := client.do(http.MethodPost, "/admin/share", struct {
+			Session string `json:"session"`
+		}{Session: sess.Meta.Name}, &resp); serr != nil && os.Getenv("RC_DEBUG") == "1" {
+			fmt.Fprintf(stderr, "rc: note: session not shared with daemon: %v\n", serr)
 		}
-		return 1
 	}
 	if detach {
-		fmt.Fprintf(stdout, "%s (%s)\n", meta.Name, meta.SessionID)
+		fmt.Fprintf(stdout, "%s (%s)\n", sess.Meta.Name, sess.Meta.SID)
 		return 0
 	}
-	fmt.Fprintf(stderr, "rc: session %s (%s) shared with rc; detach with tmux prefix + d\n", meta.Name, meta.SessionID)
-	if err := tm.AttachSession(meta.SessionID); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return ee.ExitCode()
-		}
-		fmt.Fprintf(stderr, "rc: attach: %v\n", err)
-		return 1
+	return runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, stderr)
+}
+
+// deriveSessionName picks a free session name from the cwd basename
+// (falling back to the command basename), uniquified with -2, -3, ...
+func deriveSessionName(cwd, cmdPath string, live []discoveredSession) string {
+	base := sanitizeSessionBase(filepath.Base(cwd))
+	if base == "session" {
+		base = sanitizeSessionBase(filepath.Base(cmdPath))
 	}
-	return 0
+	taken := make(map[string]bool, len(live))
+	for _, s := range live {
+		taken[s.Meta.Name] = true
+	}
+	if !taken[base] {
+		return base
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if len(cand) > 48 {
+			cand = cand[:48]
+		}
+		if !taken[cand] {
+			return cand
+		}
+	}
 }
 
 func cmdExecHelper(args []string, stderr io.Writer) int {

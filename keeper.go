@@ -34,6 +34,13 @@ type keeper struct {
 	vtMu    sync.Mutex // serializes VT access (drain + snapshot/resize)
 	inputMu sync.Mutex // serializes PTY master writes
 
+	// Raw replay ring for late local attaches (bounded). Guarded by
+	// ringMu; lock order is always ringMu before mu.
+	ringMu      sync.Mutex
+	ring        []byte
+	childExited bool
+	exitCodeVal int
+
 	metaMu        sync.Mutex
 	metaLastWrite time.Time
 
@@ -286,7 +293,26 @@ func (k *keeper) run() int {
 	}()
 
 	code := <-waitCh
+	// Broadcast exit now, then keep the listener + ring alive for a
+	// short grace window so a launcher/attacher racing a fast-exiting
+	// child still completes its handshake (ack + replay + Exited).
+	k.mu.Lock()
+	k.childExited = true
+	k.exitCodeVal = code
+	conns := make([]*kconn, 0, len(k.conns))
+	for c := range k.conns {
+		conns = append(conns, c)
+	}
+	k.mu.Unlock()
+	payload, _ := marshalFrame(exitedMsg{Code: code})
+	for _, c := range conns {
+		c.enqueue(frameExited, payload)
+	}
+	select {
+	case <-time.After(2 * time.Second):
+	}
 	k.shutdown(code)
+	<-k.exited
 	return code
 }
 
@@ -355,7 +381,14 @@ func (k *keeper) drainLoop() {
 	}
 }
 
+const keeperRingCap = 256 << 10
+
 func (k *keeper) fanoutOutput(chunk []byte) {
+	k.ringMu.Lock()
+	k.ring = append(k.ring, chunk...)
+	if len(k.ring) > keeperRingCap {
+		k.ring = append([]byte{}, k.ring[len(k.ring)-keeperRingCap:]...)
+	}
 	k.mu.Lock()
 	targets := make([]*kconn, 0, len(k.conns))
 	for c := range k.conns {
@@ -369,6 +402,7 @@ func (k *keeper) fanoutOutput(chunk []byte) {
 			c.close() // slow local client: drop it, never block the PTY
 		}
 	}
+	k.ringMu.Unlock()
 }
 
 func (k *keeper) writePTY(data []byte) {
@@ -482,24 +516,34 @@ func (k *keeper) handleConn(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	c := &kconn{conn: conn, role: hello.Role, out: make(chan outFrame, 64), done: make(chan struct{})}
+	isLocal := hello.Role == "local"
+	if isLocal {
+		// Hold ringMu across register+replay so the replay snapshot
+		// and the live fanout stream cannot interleave or duplicate.
+		// Released explicitly after the replay enqueue below (never
+		// deferred: fanout needs it for the conn's whole lifetime).
+		k.ringMu.Lock()
+	}
 
 	k.mu.Lock()
 	k.conns[c] = struct{}{}
 	var stolen *kconn
-	if hello.Role == "local" {
+	if isLocal {
 		if k.controller != nil && k.controller != c {
 			stolen = k.controller
 		}
 		k.controller = c
 		k.meta.Attached = 1
 	}
+	childExited := k.childExited
+	exitCodeVal := k.exitCodeVal
 	k.mu.Unlock()
 	if stolen != nil {
 		em, _ := marshalFrame(errorMsg{Msg: "replaced by another local attach", Fatal: true})
 		stolen.enqueue(frameError, em)
 		defer stolen.close()
 	}
-	if hello.Role == "local" {
+	if isLocal {
 		k.applyResize(hello.Cols, hello.Rows)
 		k.writeMeta(true) // attach transitions are rare: never throttle
 	}
@@ -512,6 +556,21 @@ func (k *keeper) handleConn(conn net.Conn) {
 	k.mu.Unlock()
 	ackPayload, _ := marshalFrame(ack)
 	c.enqueue(frameHelloAck, ackPayload)
+	if isLocal && len(k.ring) > 0 {
+		replay := append([]byte{}, k.ring...)
+		c.enqueue(frameOutput, replay)
+	}
+	if childExited {
+		payload, _ := marshalFrame(exitedMsg{Code: exitCodeVal})
+		c.enqueue(frameExited, payload)
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			c.close()
+		}()
+	}
+	if isLocal {
+		k.ringMu.Unlock()
+	}
 
 	defer func() {
 		k.mu.Lock()
