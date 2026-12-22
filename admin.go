@@ -439,7 +439,7 @@ func (d *Daemon) adminHandler() http.Handler {
 					"&mac=" + macPub +
 					"&relay=" + url.QueryEscape(relay) +
 					"&min=" + strconv.Itoa(int(minVersion))
-				pairURL = strings.TrimSuffix(d.cfg.VerifierURL, "/") + "#" + frag
+				pairURL = strings.TrimRight(d.cfg.VerifierURL, "/") + "/#" + frag
 			}
 			writeJSON(w, http.StatusOK, AdminPairResponse{
 				URL:            pairURL,
@@ -532,7 +532,13 @@ func (d *Daemon) adminHandler() http.Handler {
 				ReadOnly     bool   `json:"read_only,omitempty"`
 				Tunnel       string `json:"tunnel,omitempty"`
 				PublicURL    string `json:"public_url,omitempty"`
-			}{Exposed: req.Enabled, ReadOnly: req.Enabled && req.ReadOnly, Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL}
+			}{Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL}
+			// Report live gate state, not the request echo: a
+			// concurrent off/crash during tunnel readiness must
+			// not produce a stale ENABLED response.
+			liveExposed := d.exposeGate != nil && d.exposeGate.Enabled()
+			resp.Exposed = liveExposed
+			resp.ReadOnly = liveExposed && d.exposeGate.state().readOnly.Load()
 			if u := d.exposedUntil(); !u.IsZero() {
 				resp.ExposedUntil = u.Format(time.RFC3339)
 			}
@@ -595,7 +601,7 @@ func newAdminClient(paths Paths) (*adminClient, error) {
 			return d.DialContext(ctx, "unix", socket)
 		},
 	}
-	c := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	c := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 	return &adminClient{client: c}, nil
 }
 

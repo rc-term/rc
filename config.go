@@ -632,6 +632,9 @@ func lanIPv4Address() string {
 // Exposure stays OFF until `rc expose on`.
 func configureSetupLAN(paths Paths, cfg Config) (Config, string, bool, bool, error) {
 	cfg.E2EEListen = ""
+	cfg.TunnelMode = ""
+	cfg.CloudflaredPath = ""
+	cfg.TunnelConfig = ""
 	cfg.VerifierURL = ""
 	host := lanHostname()
 	ip := lanIPv4Address()
@@ -676,6 +679,9 @@ func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bo
 	// Switching away from E2EE mode: drop its listener/verifier so
 	// exactly one remote mode remains active.
 	cfg.E2EEListen = ""
+	cfg.TunnelMode = ""
+	cfg.CloudflaredPath = ""
+	cfg.TunnelConfig = ""
 	cfg.VerifierURL = ""
 	host := setupPublicHostname(paths, cfg)
 	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
@@ -1048,6 +1054,14 @@ func ValidateConfig(cfg Config) error {
 	}
 	if cfg.CloudflaredPath != "" && cfg.TunnelMode != "managed" {
 		return errors.New("cloudflared_path requires tunnel_mode=managed")
+	}
+	if cfg.CloudflaredPath != "" && !filepath.IsAbs(cfg.CloudflaredPath) {
+		return errors.New("cloudflared_path must be an absolute path (the daemon's working directory is not the config's)")
+	}
+	if cfg.TunnelMode != "" && cfg.E2EEListen != "" {
+		if _, port, err := net.SplitHostPort(cfg.E2EEListen); err == nil && port == "0" {
+			return errors.New("e2ee_listen with tunnel_mode requires a concrete port (not 0): the tunnel ingress and readiness probe need a fixed target")
+		}
 	}
 	if cfg.TunnelConfig != "" && cfg.TunnelMode != "managed" {
 		return errors.New("tunnel_config requires tunnel_mode=managed")

@@ -29,6 +29,21 @@ func TestDocsDescribeManagedTunnel(t *testing.T) {
 	if !strings.Contains(readme, "rc on") {
 		t.Fatal("README must document rc on")
 	}
+	for _, stale := range []string{"no built-in tunnel supervisor", "optional step 9 service"} {
+		if strings.Contains(readme, stale) || strings.Contains(plan, stale) {
+			t.Fatalf("stale supervision claim %q still present", stale)
+		}
+	}
+	sec := read("SECURITY.md")
+	if strings.Contains(sec, "no built-in tunnel supervisor") {
+		t.Fatal("SECURITY.md still claims no built-in tunnel supervisor")
+	}
+	// Delta-2 D2-N2: *.github.io origin sharing must be warned about.
+	for name, doc := range map[string]string{"README": readme, "SECURITY": sec} {
+		if !strings.Contains(doc, "github.io") || !strings.Contains(doc, "origin") {
+			t.Fatalf("%s must warn that *.github.io project sites share one browser origin", name)
+		}
+	}
 	if strings.Contains(readme, "there is **no\nautomated test for external `cloudflared`") {
 		t.Fatal("README still claims the managed cloudflared lifecycle is untested")
 	}
@@ -54,5 +69,31 @@ func TestDocsVerifierMatchesVerifierSources(t *testing.T) {
 	}
 	if _, err := os.Stat("docs/.nojekyll"); err != nil {
 		t.Fatalf("docs/.nojekyll missing (Jekyll processing must stay off): %v", err)
+	}
+	// Directory parity: no file may exist on only one side.
+	list := func(dir string) map[string]bool {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]bool{}
+		for _, e := range entries {
+			if e.IsDir() || e.Name() == ".nojekyll" {
+				continue
+			}
+			m[e.Name()] = true
+		}
+		return m
+	}
+	vFiles, dFiles := list("verifier"), list("docs")
+	for name := range vFiles {
+		if !dFiles[name] {
+			t.Fatalf("verifier/%s missing from docs/ (Pages copy drift)", name)
+		}
+	}
+	for name := range dFiles {
+		if !vFiles[name] {
+			t.Fatalf("docs/%s has no verifier/ source (Pages copy drift)", name)
+		}
 	}
 }

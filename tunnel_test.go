@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -46,7 +51,7 @@ case "$1 $2" in
 esac
 # run mode: tunnel --config <path> run
 echo "run pid=$$" >> "$FAKECF_RUNLOG"
-trap 'echo TERM >> "$FAKECF_RUNLOG"; exit 0' TERM INT
+trap 'sleep "${FAKECF_TERM_DELAY:-0}"; echo TERM >> "$FAKECF_RUNLOG"; exit 0' TERM INT
 if [ "$FAKECF_FAILRUN" = "1" ]; then echo "boom" >&2; exit 3; fi
 while true; do sleep 0.2; done
 `
@@ -96,7 +101,13 @@ func managedTunnelTestDaemon(t *testing.T, e *fakeTestEnv, bin string) (*Daemon,
 	cfg.TunnelMode = "managed"
 	cfg.CloudflaredPath = bin
 	cfg.TunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
-	if err := os.WriteFile(cfg.TunnelConfig, []byte("tunnel: x\n"), 0o600); err != nil {
+	yml := "tunnel: 11111111-2222-3333-4444-555555555555\n" +
+		"credentials-file: /tmp/fake-creds.json\n" +
+		"ingress:\n" +
+		"  - hostname: rc.example.com\n" +
+		"    service: http://" + cfg.E2EEListen + "\n" +
+		"  - service: http_status:404\n"
+	if err := os.WriteFile(cfg.TunnelConfig, []byte(yml), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := ValidateConfig(cfg); err != nil {
@@ -191,7 +202,7 @@ func TestManagedTunnelUnexpectedExitDisablesExposure(t *testing.T) {
 		t.Fatalf("expose on: %v", err)
 	}
 	fakePID := fakeRunPID(t, dir)
-	m := d.tunnel
+	m := regressionTestTunnel(t, d)
 	if m == nil || pidStartToken(fakePID) != m.token {
 		t.Fatalf("tunnel identity mismatch: %+v", m)
 	}
@@ -330,8 +341,8 @@ func TestCreateManagedTunnelGuidedFlow(t *testing.T) {
 	}
 	for _, want := range []string{
 		"tunnel: 11111111-2222-3333-4444-555555555555",
-		"hostname: rc.example.com",
-		"service: http://127.0.0.1:8787",
+		`hostname: "rc.example.com"`,
+		`service: "http://127.0.0.1:8787"`,
 		"http_status:404",
 	} {
 		if !strings.Contains(string(yml), want) {
@@ -384,4 +395,436 @@ func TestConfigureSetupE2EETunnelModeValidation(t *testing.T) {
 	}
 	_ = context.Background
 	_ = fmt.Sprint
+}
+
+// regressionTestTunnel reads the current tunnel under d.mu.
+func regressionTestTunnel(t *testing.T, d *Daemon) *managedTunnel {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tunnel
+}
+
+func allFakePIDs(t *testing.T, dir string) []int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "run.log"))
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if strings.HasPrefix(line, "run pid=") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(line, "run pid=")); err == nil {
+				pids = append(pids, n)
+			}
+		}
+	}
+	return pids
+}
+
+// Regression (delta-2 D2-N1/D2-N4): a second rc on reusing the
+// live tunnel must not blind the unexpected-exit watcher, and an
+// unexpected exit must disable exposure WITHOUT revoking the
+// enrolled device (fail-closed gate, preserved pairing).
+func TestManagedTunnelUnexpectedExitAfterSecondOn(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	e := newFakeTestEnv(t)
+	d, paths, _ := managedTunnelTestDaemon(t, e, bin)
+	_, spki := e2eeTestDeviceKey(t)
+	capability, secret, _, err := d.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, _, err := d.store.ConsumeEnrollmentWithPubkey(capability, secret, "testphone", spki)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatalf("first on: %v", err)
+	}
+	if err := d.setExposure(true, 2*time.Hour, true); err != nil {
+		t.Fatalf("second on: %v", err)
+	}
+	fakePID := fakeRunPID(t, dir)
+	mt := regressionTestTunnel(t, d)
+	if mt == nil || pidStartToken(fakePID) != mt.token {
+		t.Fatalf("tunnel identity mismatch: %+v", mt)
+	}
+	if err := syscall.Kill(fakePID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		return !d.tunnelRunning() && (d.exposeGate == nil || !d.exposeGate.Enabled())
+	}, "exposure disabled after unexpected exit post-second-on")
+	waitFor(t, 3*time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(paths.DataDir, "tunnel.json"))
+		return os.IsNotExist(err)
+	}, "tunnel state cleared after unexpected exit")
+	if _, ok := d.store.DeviceByID(device.ID); !ok {
+		t.Fatal("enrolled device was revoked by unexpected tunnel exit")
+	}
+}
+
+// Regression (delta-2 H2/D2-N6): Daemon.Stop racing an expose-on
+// must never leave a surviving cloudflared orphan.
+func TestDaemonStopRacesExposeOn(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	t.Setenv("FAKECF_TERM_DELAY", "1")
+	e := newFakeTestEnv(t)
+	d, _, _ := managedTunnelTestDaemon(t, e, bin)
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatalf("on: %v", err)
+	}
+	stopDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		stopDone <- d.Stop(ctx)
+	}()
+	// Race a fresh expose-on against the shutdown.
+	_ = d.setExposure(true, time.Hour, false)
+	if err := <-stopDone; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	for _, pid := range allFakePIDs(t, dir) {
+		// Give SIGTERM-delayed processes a moment to finish,
+		// then every spawned fake must be gone.
+		waitFor(t, 3*time.Second, func() bool { return !pidAlive(pid) }, "no surviving cloudflared after Stop race")
+		_ = pid
+	}
+}
+
+// Regression (delta-2 H4): a second Start (same daemon or a new
+// daemon on the same DataDir) must fail without touching the
+// live daemon's tunnel or its state file.
+func TestSecondStartDoesNotKillLiveTunnel(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	e := newFakeTestEnv(t)
+	d, paths, _ := managedTunnelTestDaemon(t, e, bin)
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatalf("on: %v", err)
+	}
+	fakePID := fakeRunPID(t, dir)
+	if err := d.Start(); err == nil {
+		t.Fatal("second Start on same daemon succeeded")
+	}
+	cfg2 := d.cfg
+	cfg2.Listen = "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	d2, err := newDaemon(paths, cfg2, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d2.Start(); err == nil {
+		t.Fatal("second daemon Start succeeded despite lock")
+		defer func() { _ = d2.Stop(context.Background()) }()
+	}
+	time.Sleep(200 * time.Millisecond)
+	if !pidAlive(fakePID) {
+		t.Fatal("live tunnel was killed by a spurious Start")
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, "tunnel.json")); err != nil {
+		t.Fatalf("tunnel state file removed by spurious Start: %v", err)
+	}
+}
+
+// Regression (delta-2 M1): concurrent off/on transitions are
+// serialized — the old tunnel dies before the new one starts.
+func TestConcurrentOffOnSerializesTunnel(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	t.Setenv("FAKECF_TERM_DELAY", "0.5")
+	e := newFakeTestEnv(t)
+	d, _, _ := managedTunnelTestDaemon(t, e, bin)
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatalf("on: %v", err)
+	}
+	pid1 := fakeRunPID(t, dir)
+	var violation atomic.Bool
+	stopSampling := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopSampling:
+				return
+			default:
+			}
+			alive := 0
+			for _, pid := range allFakePIDs(t, dir) {
+				if pidAlive(pid) {
+					alive++
+				}
+			}
+			if alive > 1 {
+				violation.Store(true)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	offDone := make(chan error, 1)
+	go func() { offDone <- d.setExposure(false, 0, false) }()
+	time.Sleep(100 * time.Millisecond)
+	if err := d.setExposure(true, time.Hour, false); err != nil {
+		t.Fatalf("concurrent on: %v", err)
+	}
+	close(stopSampling)
+	wg.Wait()
+	if err := <-offDone; err != nil {
+		t.Fatalf("off: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if violation.Load() {
+		t.Fatal("two managed cloudflared processes alive simultaneously")
+	}
+	if pidAlive(pid1) {
+		t.Fatal("first tunnel still alive after serialized off/on")
+	}
+	mt := regressionTestTunnel(t, d)
+	if mt == nil || !pidAlive(mt.pid) {
+		t.Fatal("second tunnel not running after concurrent off/on")
+	}
+}
+
+// Regression (delta-2 D2-N5): managed-mode config validation
+// rejects loose, symlinked, or misdirected tunnel configs.
+func TestValidateTunnelConfigFile(t *testing.T) {
+	cfg := Config{PublicURL: "https://rc.example.com", E2EEListen: "127.0.0.1:8787"}
+	dir := t.TempDir()
+	good := "tunnel: 11111111-2222-3333-4444-555555555555\n" +
+		"credentials-file: /tmp/creds.json\n" +
+		"ingress:\n  - hostname: rc.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n"
+	write := func(name, body string, perm os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), perm); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if err := validateTunnelConfigFile(write("good.yml", good, 0o600), cfg); err != nil {
+		t.Fatalf("good config rejected: %v", err)
+	}
+	if err := validateTunnelConfigFile(write("loose.yml", good, 0o644), cfg); err == nil {
+		t.Fatal("0644 config accepted")
+	}
+	if err := validateTunnelConfigFile(write("wrongport.yml", strings.Replace(good, "127.0.0.1:8787", "127.0.0.1:9999", 1), 0o600), cfg); err == nil {
+		t.Fatal("misdirected ingress accepted")
+	}
+	if err := validateTunnelConfigFile(write("nocatch.yml", strings.Replace(good, "  - service: http_status:404\n", "", 1), 0o600), cfg); err == nil {
+		t.Fatal("missing catch-all accepted")
+	}
+	if err := validateTunnelConfigFile(write("wronghost.yml", strings.Replace(good, "rc.example.com", "other.example.com", 1), 0o600), cfg); err == nil {
+		t.Fatal("wrong hostname accepted")
+	}
+	link := filepath.Join(dir, "link.yml")
+	if err := os.Symlink(filepath.Join(dir, "good.yml"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTunnelConfigFile(link, cfg); err == nil {
+		t.Fatal("symlinked config accepted")
+	}
+}
+
+// Regression (delta-2 M2/D2-N3): guided creation rejects invalid
+// inputs before invoking cloudflared at all.
+func TestCreateManagedTunnelRejectsInvalidInputs(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	base := tunnelCreateOpts{
+		Bin: bin, Name: "rc", Hostname: "rc.example.com",
+		Listen: "127.0.0.1:8787", ConfigOut: filepath.Join(dir, "cf.yml"),
+		CertDir: filepath.Join(dir, "cfhome"),
+		Stdin:   strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard,
+	}
+	bads := []tunnelCreateOpts{}
+	b := base
+	b.Name = "--evil-flag"
+	bads = append(bads, b)
+	b = base
+	b.Name = "has space"
+	bads = append(bads, b)
+	b = base
+	b.Listen = "127.0.0.1:8787\n  - hostname: evil.example"
+	bads = append(bads, b)
+	b = base
+	b.Hostname = "-evil.example.com"
+	bads = append(bads, b)
+	b = base
+	b.Hostname = "evil.example.com\nservice: http://127.0.0.1:22"
+	bads = append(bads, b)
+	for i, opts := range bads {
+		if err := createManagedTunnel(opts); err == nil {
+			t.Fatalf("bad opts %d (%+v) accepted", i, opts)
+		}
+	}
+	if log, err := os.ReadFile(filepath.Join(dir, "argv.log")); err == nil && len(log) > 0 {
+		t.Fatalf("cloudflared invoked for invalid inputs:\n%s", log)
+	}
+}
+
+// Regression (delta-2 H5): cmdSetupE2EE validates flags before
+// any tunnel creation side effects.
+func TestSetupE2EEValidatesBeforeCreateTunnel(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	paths := testDaemonPaths(t)
+	var outBuf, errBuf bytes.Buffer
+	code := cmdSetupE2EE(paths, []string{
+		"--verifier", "http://insecure.invalid",
+		"--public-url", "https://rc.example.com",
+		"--listen", "0.0.0.0:9999",
+		"--create-tunnel",
+		"--cloudflared", bin,
+	}, &outBuf, &errBuf)
+	if code == 0 {
+		t.Fatal("setup with invalid flags succeeded")
+	}
+	if log, err := os.ReadFile(filepath.Join(dir, "argv.log")); err == nil && len(log) > 0 {
+		t.Fatalf("cloudflared invoked despite invalid flags:\n%s", log)
+	}
+}
+
+// Regression (delta-2 D2-N8): switching away from E2EE mode via
+// rc setup clears tunnel fields instead of failing validation.
+func TestConfigureSetupSwitchAwayFromTunnelMode(t *testing.T) {
+	paths := testDaemonPaths(t)
+	for _, mode := range []string{"managed", "external"} {
+		cfg := DefaultConfig()
+		cfg.RequirePoP = true
+		cfg.E2EEListen = "127.0.0.1:8787"
+		cfg.VerifierURL = "https://verify.example"
+		cfg.PublicURL = "https://rc.example.com"
+		cfg.TunnelMode = mode
+		if mode == "managed" {
+			cfg.TunnelConfig = "/tmp/rc-test/cloudflared.yml"
+		}
+		out, _, _, _, err := configureSetup(paths, cfg, false)
+		if err != nil {
+			t.Fatalf("configureSetup from %s: %v", mode, err)
+		}
+		if out.TunnelMode != "" || out.CloudflaredPath != "" || out.TunnelConfig != "" {
+			t.Fatalf("tunnel fields not cleared (%s): %+v", mode, out)
+		}
+	}
+}
+
+// Regression (delta-2 M4): a grandchild holding stdout must not
+// stall stopTunnel (WaitDelay bounds cmd.Wait), and a tunnel
+// ignoring SIGTERM escalates to SIGKILL.
+func TestStopTunnelGrandchildAndEscalation(t *testing.T) {
+	spawn := func(t *testing.T, script string) (*Daemon, *managedTunnel, string) {
+		t.Helper()
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "cloudflared")
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FAKECF_RUNLOG", filepath.Join(dir, "run.log"))
+		t.Setenv("FAKECF_LOG", filepath.Join(dir, "argv.log"))
+		e := newFakeTestEnv(t)
+		d, _, _ := managedTunnelTestDaemon(t, e, bin)
+		if err := d.setExposure(true, time.Hour, false); err != nil {
+			t.Fatalf("on: %v", err)
+		}
+		return d, regressionTestTunnel(t, d), dir
+	}
+	grandchild := "#!/bin/sh\n" +
+		"echo \"run pid=$$\" >> \"$FAKECF_RUNLOG\"\n" +
+		"sleep 6 &\n" +
+		"trap 'exit 0' TERM INT\n" +
+		"while true; do sleep 0.2; done\n"
+	d, mt, _ := spawn(t, grandchild)
+	if mt == nil {
+		t.Fatal("no tunnel spawned")
+	}
+	start := time.Now()
+	d.stopTunnel(mt, 5*time.Second)
+	if elapsed := time.Since(start); elapsed > 3500*time.Millisecond {
+		t.Fatalf("stopTunnel stalled on grandchild-held pipe: %v", elapsed)
+	}
+	select {
+	case <-mt.done:
+	default:
+		t.Fatal("tunnel not reaped after stopTunnel")
+	}
+
+	ignoresTerm := "#!/bin/sh\n" +
+		"echo \"run pid=$$\" >> \"$FAKECF_RUNLOG\"\n" +
+		"trap '' TERM INT\n" +
+		"while true; do sleep 0.2; done\n"
+	d2, mt2, _ := spawn(t, ignoresTerm)
+	start = time.Now()
+	d2.stopTunnel(mt2, 300*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("SIGKILL escalation too slow: %v", elapsed)
+	}
+	if pidAlive(mt2.pid) {
+		t.Fatal("TERM-ignoring tunnel still alive after stopTunnel")
+	}
+}
+
+// Regression (delta-2 M3): an orphan record whose executable no
+// longer matches must be retained (not signalled, not deleted).
+func TestOrphanExeMismatchRetained(t *testing.T) {
+	bin, _ := fakeCloudflared(t)
+	sleeper := exec.Command("/bin/sleep", "60")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = sleeper.Process.Kill()
+		_ = sleeper.Wait()
+	}()
+	paths := testDaemonPaths(t)
+	st := tunnelState{PID: sleeper.Process.Pid, Token: pidStartToken(sleeper.Process.Pid), Bin: "/nonexistent/cloudflared-other", StartedAt: 1}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(paths.DataDir, "tunnel.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := newFakeTestEnv(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.TunnelMode = "managed"
+	cfg.CloudflaredPath = bin
+	cfg.TunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
+	cfg.E2EEListen = "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	cfg.VerifierURL = "https://verify.example"
+	cfg.RequirePoP = true
+	cfg.MaxDevices = 1
+	_ = startTestDaemon(t, e, paths, cfg)
+	time.Sleep(300 * time.Millisecond)
+	if !pidAlive(sleeper.Process.Pid) {
+		t.Fatal("exe-mismatched orphan was signalled")
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, "tunnel.json")); err != nil {
+		t.Fatalf("exe-mismatched orphan record deleted: %v", err)
+	}
+}
+
+// Regression (delta-2 D2-N7): pairing links must keep the
+// trailing slash on subpath verifier URLs (GitHub Pages project
+// sites 301 /rc -> /rc/ and fragments/relative assets break
+// without it).
+func TestPairURLPreservesSubpathSlash(t *testing.T) {
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.E2EEListen = "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	cfg.VerifierURL = "https://user.github.io/rc"
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.RequirePoP = true
+	cfg.MaxDevices = 1
+	d := startTestDaemon(t, e, paths, cfg)
+	_ = d
+	client, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pair struct {
+		URL string `json:"url"`
+	}
+	if err := client.do(http.MethodPost, "/admin/pair", struct{}{}, &pair); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(pair.URL, "https://user.github.io/rc/#v=2") {
+		t.Fatalf("pair URL = %q, want https://user.github.io/rc/#v=2...", pair.URL)
+	}
 }

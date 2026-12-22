@@ -217,7 +217,7 @@ func cmdDaemon(paths Paths, args []string, stdout, stderr io.Writer) int {
 			code = 1
 		}
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	if err := d.Stop(shutdownCtx); err != nil {
 		fmt.Fprintf(stderr, "rc: shutdown: %v\n", err)
@@ -496,6 +496,9 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if verifierURL == "" || publicURL == "" {
 		return usage()
 	}
+	if createTunnel && tunnelMode == "external" {
+		return usage()
+	}
 	if createTunnel {
 		tunnelMode = "managed"
 	}
@@ -507,35 +510,6 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	if listen == "" {
 		listen = "127.0.0.1:8787"
-	}
-	// Guided tunnel creation happens before saving rc config, so
-	// a failure leaves the previous configuration untouched.
-	if createTunnel {
-		bin, rerr := resolveCloudflaredBin(cloudflaredPath)
-		if rerr != nil {
-			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", rerr)
-			return 1
-		}
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", herr)
-			return 1
-		}
-		u, perr := parsePublicURL(publicURL)
-		if perr != nil {
-			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", perr)
-			return 1
-		}
-		opts := tunnelCreateOpts{
-			Bin: bin, Name: tunnelName, Hostname: hostFromURL(u),
-			Listen: listen, ConfigOut: tunnelConfig,
-			CertDir: filepath.Join(home, ".cloudflared"),
-			Stdin:   os.Stdin, Stdout: stdout, Stderr: stderr,
-		}
-		if cerr := createManagedTunnel(opts); cerr != nil {
-			fmt.Fprintf(stderr, "rc: setup e2ee: create tunnel: %v\n", cerr)
-			return 1
-		}
 	}
 	cfg, err := loadOrCreateConfig(paths.Config)
 	if err != nil {
@@ -549,6 +523,37 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", err)
 		return 1
 	}
+	// Guided tunnel creation runs only after every local input
+	// has validated (no remote side effects on bad flags), and
+	// before saving rc config, so a failure leaves the previous
+	// configuration untouched.
+	if createTunnel {
+		bin, rerr := resolveCloudflaredBin(cloudflaredPath)
+		if rerr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", rerr)
+			return 1
+		}
+		certDir := cloudflaredCertDir()
+		if certDir == "" {
+			fmt.Fprintf(stderr, "rc: setup e2ee: cannot determine ~/.cloudflared directory\n")
+			return 1
+		}
+		u, perr := parsePublicURL(publicURL)
+		if perr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", perr)
+			return 1
+		}
+		opts := tunnelCreateOpts{
+			Bin: bin, Name: tunnelName, Hostname: hostFromURL(u),
+			Listen: listen, ConfigOut: tunnelConfig,
+			CertDir: certDir,
+			Stdin:   os.Stdin, Stdout: stdout, Stderr: stderr,
+		}
+		if cerr := createManagedTunnel(opts); cerr != nil {
+			fmt.Fprintf(stderr, "rc: setup e2ee: create tunnel: %v\n", cerr)
+			return 1
+		}
+	}
 	if err := saveConfig(paths.Config, out); err != nil {
 		fmt.Fprintf(stderr, "rc: setup e2ee: save config: %v\n", err)
 		return 1
@@ -560,6 +565,9 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  tunnel target: %s (ciphertext only; point your tunnel ingress here)\n", out.E2EEListen)
 	}
 	fmt.Fprintf(stdout, "  verifier:      %s (universal static bootstrap, independent of the tunnel)\n", out.VerifierURL)
+	if vu, verr := parseVerifierURL(out.VerifierURL); verr == nil && strings.HasSuffix(vu.Hostname(), ".github.io") {
+		fmt.Fprintf(stdout, "  WARNING: *.github.io project sites share one browser origin (scheme+host, not path) with every other repo on this account. Sibling Pages repos can read this origin's IndexedDB (verifier pins and the device key). Use this origin only if the account hosts no other Pages sites, or bind a dedicated custom domain.\n")
+	}
 	fmt.Fprintf(stdout, "  public URL:    %s\n", out.PublicURL)
 	if tunnelMode == "managed" {
 		fmt.Fprintf(stdout, "Next:\n  rc restart && rc on && rc pair --qr\n")

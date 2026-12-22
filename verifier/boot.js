@@ -159,7 +159,7 @@
     var manRes;
     try {
       manRes = await fetch(relayBase + '/bundle/manifest.json', {
-        credentials: 'omit', redirect: 'error', cache: 'no-store',
+        credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
       });
     } catch (_) {
       fail('Could not reach your Mac through the relay. Check that rc is running on the Mac and the tunnel is up (rc on), then reopen rc.');
@@ -219,7 +219,7 @@
     var appRes;
     try {
       appRes = await fetch(relayBase + '/bundle/app.js', {
-        credentials: 'omit', redirect: 'error', cache: 'no-store',
+        credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
       });
     } catch (_) {
       fail('Could not download the verified app bundle. Check the connection and reopen rc.');

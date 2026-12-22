@@ -6,16 +6,19 @@ package main
 // route); those cannot be bypassed and are never faked. RC only
 // orchestrates them and writes the resulting cloudflared.yml
 // (ingress: public hostname -> loopback E2EE listener) with a
-// transactional atomic write.
+// transactional atomic write. All inputs are validated before
+// any subprocess runs or any file is written.
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,12 +36,13 @@ type tunnelCreateOpts struct {
 }
 
 var tunnelUUIDRe = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+var tunnelUUIDExactRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var tunnelNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
 // resolveCloudflaredBin mirrors the daemon resolution for the CLI.
 func resolveCloudflaredBin(path string) (string, error) {
 	if path != "" {
-		st, err := os.Stat(path)
-		if err != nil || st.IsDir() {
+		if err := checkExecutableFile(path); err != nil {
 			return "", fmt.Errorf("cloudflared %q is not an executable file", path)
 		}
 		return path, nil
@@ -50,17 +54,51 @@ func resolveCloudflaredBin(path string) (string, error) {
 	return p, nil
 }
 
-func runCloudflaredCapture(bin string, args ...string) (string, error) {
-	cmd := exec.Command(bin, args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	out := buf.String()
-	if err != nil {
-		return "", fmt.Errorf("%s %s: %w\n%s", filepath.Base(bin), strings.Join(args, " "), err, strings.TrimSpace(out))
+// cloudflaredCertDir honors TUNNEL_ORIGIN_CERT (path to the
+// cert.pem cloudflared itself uses) when set.
+func cloudflaredCertDir() string {
+	if v := strings.TrimSpace(os.Getenv("TUNNEL_ORIGIN_CERT")); v != "" {
+		return filepath.Dir(v)
 	}
-	return out, nil
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".cloudflared")
+}
+
+// runCloudflaredCapture runs cloudflared with stdout/stderr kept
+// separate (parsers must never see merged log noise).
+func runCloudflaredCapture(bin string, args ...string) (stdout string, err error) {
+	cmd := exec.Command(bin, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	if err != nil {
+		return "", fmt.Errorf("%s %s: %w\n%s", filepath.Base(bin), strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()+outBuf.String()))
+	}
+	return outBuf.String(), nil
+}
+
+func validateTunnelCreateOpts(opts tunnelCreateOpts) error {
+	if !tunnelNameRe.MatchString(opts.Name) {
+		return fmt.Errorf("invalid tunnel name %q (use letters, digits, '.', '_' or '-', starting alphanumeric)", opts.Name)
+	}
+	if opts.Hostname == "" || strings.HasPrefix(opts.Hostname, "-") ||
+		strings.ContainsAny(opts.Hostname, " \t\r\n\"'`:/#\\") {
+		return fmt.Errorf("invalid tunnel hostname %q", opts.Hostname)
+	}
+	if _, err := normalizeHostname(opts.Hostname); err != nil {
+		return fmt.Errorf("invalid tunnel hostname %q: %w", opts.Hostname, err)
+	}
+	if err := validateLoopbackListen(opts.Listen, "listen"); err != nil {
+		return err
+	}
+	if strings.ContainsAny(opts.CertDir, "\r\n\x00") || strings.ContainsAny(opts.ConfigOut, "\r\n\x00") {
+		return errors.New("tunnel paths must not contain control characters")
+	}
+	return nil
 }
 
 // ensureCloudflaredLogin runs the interactive browser login only
@@ -85,32 +123,34 @@ func ensureCloudflaredLogin(opts tunnelCreateOpts) error {
 }
 
 // findTunnelID returns the id of an existing tunnel by name.
-func findTunnelID(bin, name string) (string, bool) {
+func findTunnelID(bin, name string) (string, bool, error) {
 	out, err := runCloudflaredCapture(bin, "tunnel", "list")
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[1] == name && tunnelUUIDRe.MatchString(fields[0]) {
-			return fields[0], true
+		if len(fields) >= 2 && fields[1] == name && tunnelUUIDExactRe.MatchString(fields[0]) {
+			return fields[0], true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // createTunnelRemote creates the named tunnel and locates its
 // credentials file (<id>.json next to cert.pem, by cloudflared
-// convention; verified to exist before use).
+// convention; verified to exist before use). The tunnel id is
+// parsed from stdout only (stderr log noise may carry UUIDs).
 func createTunnelRemote(bin, name, certDir string) (id, creds string, err error) {
 	out, err := runCloudflaredCapture(bin, "tunnel", "create", name)
 	if err != nil {
 		return "", "", err
 	}
-	id = tunnelUUIDRe.FindString(out)
-	if id == "" {
+	matches := tunnelUUIDRe.FindAllString(out, -1)
+	if len(matches) == 0 {
 		return "", "", fmt.Errorf("could not parse tunnel id from cloudflared output:\n%s", strings.TrimSpace(out))
 	}
+	id = matches[len(matches)-1]
 	creds = filepath.Join(certDir, id+".json")
 	if _, err := os.Stat(creds); err != nil {
 		return "", "", fmt.Errorf("tunnel created (%s) but credentials file %s not found; check `cloudflared tunnel list` and your ~/.cloudflared contents", id, creds)
@@ -124,30 +164,83 @@ func routeTunnelDNS(bin, name, hostname string) error {
 }
 
 // writeCloudflaredConfig renders the managed-mode config and
-// writes it atomically (0600). An existing differing file is
-// backed up next to it first.
+// writes it atomically (0600). Values are YAML-quoted; a leaf
+// symlink is refused; an existing differing file is backed up
+// first (unique O_EXCL name).
 func writeCloudflaredConfig(path, tunnelID, credsFile, hostname, listen string) error {
-	body := fmt.Sprintf("tunnel: %s\ncredentials-file: %s\ningress:\n  - hostname: %s\n    service: http://%s\n  - service: http_status:404\n", tunnelID, credsFile, hostname, listen)
+	if !tunnelUUIDExactRe.MatchString(tunnelID) {
+		return fmt.Errorf("invalid tunnel id %q", tunnelID)
+	}
+	for _, v := range []string{credsFile, hostname, listen} {
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return errors.New("tunnel config values must not contain control characters")
+		}
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write tunnel config through symlink %s", path)
+	}
+	body := fmt.Sprintf("tunnel: %s\ncredentials-file: %s\ningress:\n  - hostname: %s\n    service: %s\n  - service: http_status:404\n",
+		tunnelID, strconv.Quote(credsFile), strconv.Quote(hostname), strconv.Quote("http://"+listen))
 	if cur, err := os.ReadFile(path); err == nil && string(cur) == body {
 		return nil
 	} else if err == nil {
-		bak := fmt.Sprintf("%s.bak-%d", path, time.Now().Unix())
-		if err := writeFileAtomic(bak, cur, 0o600); err != nil {
-			return fmt.Errorf("backup existing tunnel config: %w", err)
+		if werr := backupUnique(path, cur); werr != nil {
+			return fmt.Errorf("backup existing tunnel config: %w", werr)
 		}
 	}
-	return writeFileAtomic(path, []byte(body), 0o600)
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return fmt.Errorf("create tunnel config directory: %w", err)
+			}
+		}
+	}
+	// errSyncUncertain means the rename already landed; the file
+	// is in place (durability caveat only), so creation succeeded.
+	if err := writeFileAtomic(path, []byte(body), 0o600); err != nil && !errors.Is(err, errSyncUncertain) {
+		return err
+	}
+	return nil
+}
+
+func backupUnique(path string, cur []byte) error {
+	base := fmt.Sprintf("%s.bak-%d", path, time.Now().Unix())
+	for i := 0; ; i++ {
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(cur)
+		cerr := f.Close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
 }
 
 // createManagedTunnel runs the full guided flow and writes the
 // cloudflared.yml. Idempotent: an existing tunnel with the same
 // name is reused; DNS routing is re-asserted.
 func createManagedTunnel(opts tunnelCreateOpts) error {
+	if err := validateTunnelCreateOpts(opts); err != nil {
+		return err
+	}
 	out := opts.Stdout
 	if err := ensureCloudflaredLogin(opts); err != nil {
 		return err
 	}
-	id, found := findTunnelID(opts.Bin, opts.Name)
+	id, found, err := findTunnelID(opts.Bin, opts.Name)
+	if err != nil {
+		return fmt.Errorf("list tunnels: %w", err)
+	}
 	creds := ""
 	if found {
 		creds = filepath.Join(opts.CertDir, id+".json")
@@ -156,7 +249,6 @@ func createManagedTunnel(opts tunnelCreateOpts) error {
 		}
 		fmt.Fprintf(out, "reusing existing tunnel %q (%s)\n", opts.Name, id)
 	} else {
-		var err error
 		id, creds, err = createTunnelRemote(opts.Bin, opts.Name, opts.CertDir)
 		if err != nil {
 			return err

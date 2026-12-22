@@ -65,7 +65,7 @@ old state files still load but never match and fail closed.
 | Stored/reflected XSS in UI | Terminal output, session/device names, API errors | JSON encoding; all untrusted DOM writes via `textContent`/text nodes; ANSI SGR styling rendered only as validated `element.style` values on created spans (OSC/hyperlinks/clipboard ops dropped, malformed sequences ignored, segment-count fallback to plain text); no `innerHTML`/`eval`/`Function`/`document.write`; strict CSP `default-src 'self'`, `script-src 'self'`, no inline; `nosniff`; pair page/PWA static checks; tests untrusted `<script>`/img output and hostile ANSI fixtures | Browser/CSP engine trusted; no third-party scripts; no service worker cache |
 | Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); inputs queue outside `authGate` (deduper → input lock → gate order) so revoke never waits behind queued input — queued requests re-authenticate under the gate and are rejected before executing, while an input already executing in the keeper may complete (≤ its bounded write); revoke then removes the device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
 | Input replay / duplicate execution | Reconnect, retry, browser/network ambiguity | No persisted queues or automatic replay; UI never auto-retries; composer preserved; explicit feedback distinguishes rejected vs uncertain; optional `X-RC-Request-Id` bounded TTL deduper waits on concurrent duplicate and records only success; per-session input mutex; tests duplicate concurrent same-id executes once | If client loses response after execution and manually retries with a new id, text can duplicate; UI warns to check terminal; local input is not atomic with remote input |
-| Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon owns no PTYs or children; it only proxies IPC to keepers; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; no built-in tunnel supervisor; tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve sessions; killing a keeper kills its child (documented, accepted failure domain) |
+| Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon owns no PTYs or children; it only proxies IPC to keepers; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; managed-mode cloudflared is supervised only when tunnel_mode=managed (external transports remain unsupervised); tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve sessions; killing a keeper kills its child (documented, accepted failure domain) |
 | Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only (plus configured direct listeners behind the exposure gate); the plain HTTP listener is bound only in local-only mode and accepts loopback Host names only; public Host names require a Mac-terminated HTTPS TLS 1.3 listener (`tls_listen` behind an opaque relay, or gated `direct_listen`) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`. TLS listener Host allowlists exclude loopback names. There is no reverse-proxy mode: no configuration derives scheme/`Secure` from forwarded headers, and `X-Forwarded-*`/`Cf-*` headers are never trusted. Remote listeners require `require_pop=true` and `max_devices=1`. **Cloudflare Tunnel (optional, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection. With `require_pop`, every API request (reads and streaming included) additionally requires a signature from the device's WebCrypto key, so a stolen cookie alone grants nothing; PoP does not encrypt payloads, so confidentiality against a terminating relay still requires the opaque-TLS (SSH/WireGuard) transports | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
 | Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; keeper snapshot clamp 256 KiB; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
 | Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
@@ -223,8 +223,10 @@ machine-specific infrastructure belong in source, tests, docs, examples or Git
 history. Machine-specific configuration and credentials live outside the repo.
 
 - **Cloudflare Tunnel Free (optional, external)**: user creates and
-  owns account/domain/tunnel/credentials/DNS/ingress/service; `rc` never creates
-  tunnels, edits DNS, installs/starts `cloudflared`, or exposes itself. README
+  owns account/domain/tunnel/credentials/DNS/ingress/service; in external
+  mode `rc` never creates tunnels, edits DNS, or starts `cloudflared`
+  (managed mode below is the exception: it orchestrates the owner's own
+  account via the official CLI and owns the resulting process). README
   covers install/login/create/DNS/ingress/validation/Access; the recommended
   lifecycle is a foreground `cloudflared tunnel run` (Ctrl+C stops it), with a
   persistent LaunchAgent documented only as an optional advanced alternative.
@@ -260,8 +262,10 @@ history. Machine-specific configuration and credentials live outside the repo.
   and can at most deny service or attempt bundle freeze (bounded
   by the per-device version floor and bundle SHA pin). Process
   safety: rc records pid + start token + binary path in a 0600
-  state file and signals only that verified pid (SIGTERM, then
-  SIGKILL after grace); token mismatch means never signal.
+  state file and signals only that verified pid/process handle
+  (SIGTERM, then SIGKILL after grace); token mismatch means never
+  signal, and an orphan whose executable cannot be confirmed is
+  left in place with manual-cleanup guidance rather than deleted.
   Unexpected tunnel exit disables exposure fail-closed. The
   generated `cloudflared.yml` contains paths and the tunnel UUID,
   never key material; credentials stay in the file cloudflared
@@ -272,7 +276,18 @@ history. Machine-specific configuration and credentials live outside the repo.
 - **Verifier hosting (GitHub Pages or any static host).** The
   bootstrap verifier (`docs/` in this repo, byte-identical to
   `verifier/`) is served from its own origin, separate from the
-  tunnel origin, and must be able to run on a plain static host:
+  tunnel origin, and must be able to run on a plain static host.
+  **Origin isolation warning:** browser origins are scheme+host,
+  not path. A GitHub Pages *project* site
+  (`https://<user>.github.io/<repo>/`) shares its origin with every
+  other Pages repo on that account — sibling sites' JavaScript can
+  read/overwrite this origin's IndexedDB (`rc-verifier` pins and
+  the `rc-device-key` store holding the device signing key
+  handle) and can register a Service Worker that intercepts the
+  verifier. Use a `*.github.io` project site only when the account
+  hosts no other Pages sites; otherwise bind a dedicated custom
+  domain (or a dedicated single-purpose account/host). `rc doctor`
+  warns when `verifier_url` is on `*.github.io`:
   no server-side code, headers, or cookies are required by the
   page itself (the meta CSP in `index.html` carries the policy;
   static hosts such as GitHub Pages cannot set response headers,
@@ -532,9 +547,11 @@ history. Machine-specific configuration and credentials live outside the repo.
   validation; a lost device key means revoke + re-pair by design.
 - No WebAuthn/passkeys: cookie persistence depends on Safari/iPhone; users should
   rely on device passcode/biometric lock; passkey integration is future work.
-- No built-in SSH tunnel supervisor: external OpenSSH/cloudflared services are
-  user-managed; rc status/doctor do not monitor them. External OpenSSH usage is
-  documented with strict host-key checks and TLS on loopback.
+- No SSH tunnel supervisor: external OpenSSH services are user-managed and
+  rc status/doctor do not monitor them. The managed Cloudflare Tunnel
+  (tunnel_mode=managed) IS supervised and its state is reported by
+  rc status/doctor. External OpenSSH usage is documented with strict
+  host-key checks and TLS on loopback.
 - Local loopback HTTP cookie is not `Secure` (plain HTTP localhost); remote HTTPS
   cookies are `Secure`. Never tunnel/forward the HTTP listener or bind non-loopback.
 - Global rate limits (enroll/auth-fail/API) can cause temporary denial for

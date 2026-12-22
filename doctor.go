@@ -91,10 +91,18 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 	if cfgValid && cfg.TunnelMode == "managed" {
 		if bin, err := resolveCloudflaredBin(cfg.CloudflaredPath); err != nil {
 			r.line("FAIL", "tunnel", err.Error())
-		} else if _, err := os.Stat(cfg.TunnelConfig); err != nil {
-			r.line("FAIL", "tunnel", fmt.Sprintf("cloudflared binary %s found but tunnel_config %s unreadable: %v", bin, cfg.TunnelConfig, err))
+		} else if err := validateTunnelConfigFile(cfg.TunnelConfig, cfg); err != nil {
+			r.line("FAIL", "tunnel", fmt.Sprintf("cloudflared binary %s found but tunnel_config invalid: %v", bin, err))
 		} else {
-			r.line("OK", "tunnel", fmt.Sprintf("managed cloudflared %s with config %s", bin, cfg.TunnelConfig))
+			r.line("OK", "tunnel", fmt.Sprintf("managed cloudflared %s with validated config %s", bin, cfg.TunnelConfig))
+		}
+	}
+	if cfgValid && cfg.TunnelMode == "external" {
+		r.line("OK", "tunnel", fmt.Sprintf("external tunnel mode (owner-run cloudflared should target %s)", cfg.E2EEListen))
+	}
+	if cfgValid && cfg.VerifierURL != "" {
+		if vu, verr := parseVerifierURL(cfg.VerifierURL); verr == nil && strings.HasSuffix(vu.Hostname(), ".github.io") {
+			r.line("WARN", "verifier origin", "verifier_url host is *.github.io: project sites share one browser origin across the account, so sibling Pages repos can access this origin's IndexedDB (verifier pins, device key). Keep the account single-purpose for rc or bind a dedicated custom domain.")
 		}
 	}
 
@@ -203,6 +211,12 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			}
 			if cfgValid && st.VerifierURL != cfg.VerifierURL {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon verifier_url=%q but config verifier_url=%q; run rc restart to apply", st.VerifierURL, cfg.VerifierURL))
+			}
+			if cfgValid && st.TunnelMode != cfg.TunnelMode {
+				r.line("WARN", "config drift", fmt.Sprintf("running daemon tunnel_mode=%q but config tunnel_mode=%q; run rc restart to apply", st.TunnelMode, cfg.TunnelMode))
+			}
+			if st.TunnelMode == "managed" && st.Exposed && !st.TunnelRunning {
+				r.line("WARN", "tunnel", "daemon reports exposure enabled but the managed cloudflared process is not running (crashed or failed to start); rc off then rc on to recover")
 			}
 			if st.E2EEListen != "" {
 				lvl := "OK"

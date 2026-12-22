@@ -116,8 +116,10 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
   user configures their own Cloudflare account, domain, tunnel UUID, credentials,
   DNS and ingress; the recommended lifecycle is a foreground
   `cloudflared tunnel run` (Ctrl+C stops it), with a persistent service only as
-  an optional advanced alternative. `rc` never creates tunnels,
-  modifies DNS or exposes itself, and remains fully functional without Cloudflare.
+  an optional advanced alternative. In managed mode (`tunnel_mode=managed`)
+  rc orchestrates those same official steps (`--create-tunnel`) and owns the
+  resulting cloudflared process; rc never exposes itself without an explicit
+  `rc on`, and remains fully functional without Cloudflare.
   Ingress points `https://rc.example.com` at the Mac's loopback HTTPS listener
   (`https://127.0.0.1:8788`, certificate covered/validated; `caPool` for Origin CA,
   never `noTLSVerify`). Cloudflare terminates browser TLS at the edge and is

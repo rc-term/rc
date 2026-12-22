@@ -19,8 +19,8 @@ no Node.js, no mandatory cloud service, and local sessions work fully offline.
   or `brew install go`
 - Optional for remote access: Cloudflare Tunnel (external, convenient) or a
   user-managed OpenSSH reverse forward + TLS certificate (see
-  [Remote connectivity](#remote-connectivity)). `rc` has no built-in tunnel
-  supervisor and works fully without any tunnel.
+  [Remote connectivity](#remote-connectivity)), or an rc-managed Cloudflare
+  Tunnel (`tunnel_mode=managed`). `rc` works fully without any tunnel.
 - Optional for QR pairing display: `qrencode` (`brew install qrencode`) —
   `rc pair --qr` works without it; it just cannot draw the code.
 
@@ -335,8 +335,10 @@ A external mode, B-D):
 ### A. Cloudflare Tunnel (recommended; managed by rc)
 
 With `tunnel_mode=managed`, rc owns the `cloudflared` process:
-`rc on` starts it, verifies readiness, and reports the public
-URL; `rc off`, TTL expiry, or an unexpected tunnel exit stops
+`rc on` starts it, verifies local readiness (the loopback E2EE
+listener answering with the public Host; the public-URL probe is
+diagnostic only), and reports the public URL; `rc off`, TTL
+expiry, or an unexpected tunnel exit stops
 exactly that process (verified by pid + start token, never other
 cloudflared instances) and disables exposure fail-closed.
 Cloudflare only ever carries E2EE ciphertext and the public
@@ -362,8 +364,13 @@ ingress at the printed `e2ee_listen` target.
 
 Publish the verifier from `docs/` via GitHub Pages (repo
 Settings -> Pages -> deploy from branch -> `/docs`) or any static
-host on its own origin, separate from the tunnel origin. See
-SECURITY.md for the hosting trust assumption.
+host on its own origin, separate from the tunnel origin. **Warning:**
+`*.github.io` project sites share one browser origin across the
+whole account (host-level, not per-repo): other Pages repos on the
+same account could read this origin's IndexedDB (pins + device
+key). Use a project site only for a single-purpose account, or
+bind a dedicated custom domain. See SECURITY.md for the hosting
+trust assumption.
 
 ### B. External OpenSSH reverse forwarding (self-hosted alternative)
 
@@ -709,8 +716,9 @@ Key points:
 - Remote access is optional and external: Cloudflare Tunnel (convenient, user
   owned; Cloudflare terminates browser TLS at its edge and is trusted there) or
   your own external OpenSSH reverse forward to rc's loopback HTTPS listener
-  terminating TLS on the Mac. `rc` runs no tunnel supervisor and creates/exposes
-  nothing automatically; it works fully without either.
+  terminating TLS on the Mac. In managed mode rc runs exactly one
+  cloudflared child it owns (never anything automatically at boot);
+  external tunnels remain owner-run. `rc` works fully without either.
 - Sessions are shared only explicitly via `rc run`, `rc share`, or persisted
   state; a recreated/renamed session is **not** silently granted access.
 - Input operations are serialized per session, re-authorized immediately before
@@ -850,18 +858,20 @@ Run `rc doctor` first; it prints `OK` / `WARN` / `FAIL` with explicit fixes.
   two sides' environments, or fingerprint mismatch (`openssl x509 ...
   | shasum -a 256` on the relay host vs `--fingerprint` on the Mac).
   The Mac connector logs only the outcome, never the token.
-- **Phone cannot connect remotely** — verify `rc doctor` passes TLS checks,
-  your external tunnel (`cloudflared` or `ssh`) is running, the relay firewall
-  exposes only the chosen port, `cloudflared` targets `https://127.0.0.1:8788`
-  with a certificate covering `public_url` (or your SSH `-R` target does), and
-  the certificate is trusted by the iPhone. Check your tunnel service logs; `rc`
-  does not supervise external tunnels. Never disable certificate or host-key
-  verification.
+- **Phone cannot connect remotely** — verify `rc doctor` passes TLS/tunnel
+  checks and `rc status` shows exposure enabled (managed mode also shows
+  the tunnel running). For an external tunnel, confirm it is running, the
+  relay firewall exposes only the chosen port, `cloudflared` targets
+  `https://127.0.0.1:8788` (legacy TLS mode) or the printed `e2ee_listen`
+  target (E2EE mode) with a certificate covering `public_url` (or your SSH
+  `-R` target does), and the certificate is trusted by the iPhone. Check
+  your tunnel service logs; `rc` does not supervise external tunnels.
+  Never disable certificate or host-key verification.
 - **Locked out / lost devices** — `rc off` revokes all devices and clears shares
   (managed sessions remain); pair again with `rc pair`.
 - **External tunnel keeps reconnecting** — for Cloudflare inspect your
-  foreground `cloudflared tunnel run` output (or its LaunchAgent/service logs
-  if you installed the optional step 9 service), credentials-file path, ingress
+  foreground `cloudflared tunnel run` output (or its LaunchAgent/service logs),
+  credentials-file path, ingress
   validation and `cloudflared tunnel info`; for SSH inspect your own `ssh`
   process/service, key permissions (`0600`), `known_hosts` and remote port bind
   permissions (`GatewayPorts`). `rc` does not manage these processes.
@@ -933,9 +943,9 @@ iPhone. `govulncheck` is not installed by this repository; if you have it, run
 `govulncheck ./...` as an extra check.
 
 **Known limitations** (details in `STATE.md` / `SECURITY.md`): no WebAuthn/passkey
-initial implementation; remote requires your own external tunnel (Cloudflare
-Tunnel or external OpenSSH) plus DNS and a trusted TLS certificate, with no
-built-in tunnel supervisor; launchd install is macOS-only (Linux daemon/CLI works
+initial implementation; remote requires a tunnel (rc-managed Cloudflare
+Tunnel, your own Cloudflare Tunnel, or external OpenSSH) plus DNS and, for
+legacy TLS modes, a trusted certificate; launchd install is macOS-only (Linux daemon/CLI works
 with manual running, systemd helper planned); remote snapshot rendering is a
 documented VT subset (no rewrap on resize, no graphics); local HTTP
 loopback cookie is not `Secure` (loopback only; remote uses HTTPS); global rate

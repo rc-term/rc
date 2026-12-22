@@ -12,6 +12,6 @@
   "max_lines": 2000,
   "max_bytes": 262144,
   "max_clients": 4,
-  "device_ttl_days": 365,
+  "device_ttl_days": 10,
   "max_connections": 16
 }
