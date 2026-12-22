@@ -39,7 +39,7 @@ func TestCLIHelpVersionAndDispatch(t *testing.T) {
 // real-binary keeper previously exited during startup.
 func TestCLIKeepDispatchBeforePaths(t *testing.T) {
 	t.Setenv("RC_HOME", "")
-	os.Unsetenv("HOME")
+	t.Setenv("HOME", "") // UserHomeDir fails on empty HOME; auto-restored
 	var out, errOut bytes.Buffer
 	if code := runCLI([]string{"__keep"}, &out, &errOut); code != 2 {
 		t.Fatalf("__keep without HOME code=%d err=%q, want 2 (usage, not path resolution)", code, errOut.String())
