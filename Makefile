@@ -59,8 +59,10 @@ fuzz: ## Bounded fuzz runs
 browser-test: ## Optional dev-only Chrome/CDP ANSI regression test (python3 stdlib + local Chrome; not part of check)
 	python3 tools/ansi_browser_test.py
 
-deps-check: ## Fail if any external Go module crept in (zero-dependency invariant)
-	@test "$$(go list -m all)" = "rc" || { echo "unexpected external Go modules:"; go list -m all; exit 1; }
+deps-check: ## Fail if the Go module set differs from the pinned allowlist
+	@actual=$$( { echo rc; grep -E 'v[0-9]+\.[0-9]+' go.mod | sed -E 's/^[[:space:]]*(require[[:space:]]+)?//; s/[[:space:]]*\/\/.*$$//' | awk '{print $$1, $$2}'; } | sort ); \
+	expected=$$(printf '%s\n' rc 'github.com/flynn/noise v1.1.0' 'golang.org/x/crypto v0.31.0' 'golang.org/x/sys v0.28.0' | sort); \
+	if [ "$$actual" != "$$expected" ]; then echo "Go modules differ from pinned allowlist (deliberate updates only):"; echo "--- actual"; echo "$$actual"; echo "--- expected"; echo "$$expected"; exit 1; fi
 
 check: fmt-check vet deps-check test race ## Full local validation
 

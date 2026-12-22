@@ -73,6 +73,11 @@ type persistedState struct {
 	Version int      `json:"version"`
 	Devices []Device `json:"devices"`
 	Shares  []Share  `json:"shares"`
+
+	// E2EE bundle policy (additive; zero values are the
+	// pre-E2EE defaults: nothing published, nothing required).
+	BundleVersion    uint32 `json:"bundle_version,omitempty"`
+	MinBundleVersion uint32 `json:"min_bundle_version,omitempty"`
 }
 
 type enrollment struct {
@@ -607,6 +612,72 @@ func (s *Store) TouchDevice(id string) {
 		}
 		return
 	}
+}
+
+// DeviceByID resolves a live device by ID for channel-bound
+// authentication (E2EE flight 3). Unlike Authenticate it takes no
+// token: possession is proven by signature. Expired devices fail.
+func (s *Store) DeviceByID(id string) (Device, bool) {
+	if id == "" || len(id) > 256 {
+		return Device{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.state.Devices {
+		if d.ID == id {
+			if !s.now().Before(d.ExpiresAt) {
+				return Device{}, false
+			}
+			return d, true
+		}
+	}
+	return Device{}, false
+}
+
+// BundleVersions reports the current published bundle version and the
+// enforced minimum (0 until the first publish).
+func (s *Store) BundleVersions() (current, minimum uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.BundleVersion, s.state.MinBundleVersion
+}
+
+// PublishBundleVersion increments and persists the published bundle
+// version (rollback on persistence failure, like other mutations).
+func (s *Store) PublishBundleVersion() (uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oldVersion := s.state.BundleVersion
+	oldDirty := s.dirty
+	s.state.BundleVersion++
+	s.dirty = true
+	if err := s.saveLocked(); err != nil {
+		s.state.BundleVersion = oldVersion
+		s.dirty = oldDirty
+		return 0, err
+	}
+	return s.state.BundleVersion, nil
+}
+
+// SetMinBundleVersion persists the minimum accepted bundle version.
+// It may not exceed the currently published version (that would lock
+// out every client); the owner lowers it only by publishing first.
+func (s *Store) SetMinBundleVersion(v uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v > s.state.BundleVersion {
+		return fmt.Errorf("minimum bundle version %d exceeds published version %d", v, s.state.BundleVersion)
+	}
+	oldMin := s.state.MinBundleVersion
+	oldDirty := s.dirty
+	s.state.MinBundleVersion = v
+	s.dirty = true
+	if err := s.saveLocked(); err != nil {
+		s.state.MinBundleVersion = oldMin
+		s.dirty = oldDirty
+		return err
+	}
+	return nil
 }
 
 // ReconcileSingleOwner brings legacy persisted state in line with the
