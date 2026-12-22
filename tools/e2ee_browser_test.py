@@ -555,6 +555,11 @@ def main():
         enroll_hijack_url = verifier_url + "/#v=2&role=enroll&cap=fake&secret=fake&relay=https%3A%2F%2Fevil.example%3A8443"
         ws.call("Page.navigate", {"url": "about:blank"})
         ws.call("Page.navigate", {"url": enroll_hijack_url})
+        # The fake enrollment fails against the pinned relay (the
+        # fragment relay is ignored); a clean subsequent launch
+        # must still load the pinned relay and list sessions.
+        ws.call("Page.navigate", {"url": "about:blank"})
+        ws.call("Page.navigate", {"url": verifier_url + "/"})
         got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
                            " return el && el.textContent.includes('fixture'); })()", 25)
         check("e2e2ee: enroll-link relay hijack does not repoint pinned device", bool(got))
