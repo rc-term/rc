@@ -518,7 +518,7 @@ func (k *keeper) acceptLoop() {
 		k.mu.Unlock()
 		if full {
 			k.pending.Add(-1)
-			payload, _ := marshalFrame(errorMsg{Msg: "too many connections", Fatal: true})
+			payload, _ := marshalFrame(errorMsg{Msg: errMsgTooManyConns, Fatal: true})
 			_ = writeFrame(conn, frameError, payload)
 			conn.Close()
 			continue

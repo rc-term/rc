@@ -117,6 +117,12 @@ type errorMsg struct {
 	Fatal bool   `json:"fatal"`
 }
 
+// errMsgTooManyConns is the keeper's capacity refusal. It is a
+// transient capacity signal, NOT a protocol incompatibility, and
+// keeperHello classifies it accordingly (single producer/consumer
+// pair, matched on this constant's value via the typed wrapper).
+const errMsgTooManyConns = "too many connections"
+
 // sessionMeta is the keeper-written discovery record (meta.json).
 // It never contains environment values or terminal content.
 type sessionMeta struct {
@@ -384,6 +390,9 @@ func keeperHello(conn net.Conn, role string, cols, rows int) (ackMsg, error) {
 	if typ == frameError {
 		var em errorMsg
 		_ = json.Unmarshal(payload, &em)
+		if em.Msg == errMsgTooManyConns {
+			return ackMsg{}, fmt.Errorf("%w: %s", errBackendUnavailable, em.Msg)
+		}
 		if em.Fatal {
 			return ackMsg{}, fmt.Errorf("%w: %s", errKeeperIncompatible, em.Msg)
 		}

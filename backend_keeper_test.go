@@ -229,6 +229,27 @@ func TestKeeperHelloIncompatibleProto(t *testing.T) {
 	_ = os.Getpid
 }
 
+// Regression: the keeper capacity refusal must classify as
+// backend-unavailable (transient), never protocol-incompatible.
+func TestKeeperHelloCapacityNotIncompatible(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	go func() {
+		_, _, _ = readFrame(server)
+		payload, _ := marshalFrame(errorMsg{Msg: errMsgTooManyConns, Fatal: true})
+		_ = writeFrame(server, frameError, payload)
+		time.Sleep(50 * time.Millisecond)
+	}()
+	_, err := keeperHello(client, "remote", 0, 0)
+	if !errors.Is(err, errBackendUnavailable) {
+		t.Fatalf("capacity err = %v, want errBackendUnavailable", err)
+	}
+	if errors.Is(err, errKeeperIncompatible) {
+		t.Fatalf("capacity err misclassified as incompatible: %v", err)
+	}
+}
+
 // Regression (S2): a dead keeper connection is pruned from the
 // backend cache on List; Close is safe afterwards.
 func TestKeeperBackendPrunesDeadSession(t *testing.T) {
