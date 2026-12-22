@@ -25,7 +25,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 2. github.com/flynn/noise v1.1.0 (Noise Protocol Framework)
-   License: BSD 2-Clause, Copyright (c) 2015 Prime Directive, Inc.
+   License: BSD 3-Clause, Copyright (c) 2015 Prime Directive, Inc.
    Source: https://github.com/flynn/noise
    Note: Flynn is a trademark of Prime Directive, Inc.; no trademark
    rights are granted by redistribution.

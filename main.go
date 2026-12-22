@@ -511,10 +511,16 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if listen == "" {
 		listen = "127.0.0.1:8787"
 	}
-	cfg, err := loadOrCreateConfig(paths.Config)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
+	// Load without creating: bad flags must not write a default
+	// config.json as a side effect.
+	cfg := DefaultConfig()
+	if _, serr := os.Stat(paths.Config); serr == nil {
+		loaded, lerr := loadOrCreateConfig(paths.Config)
+		if lerr != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", lerr)
+			return 1
+		}
+		cfg = loaded
 	}
 	out, _, err := configureSetupE2EEFull(cfg, verifierURL, publicURL, listen, setupE2EEOpts{
 		TunnelMode: tunnelMode, CloudflaredPath: cloudflaredPath, TunnelConfig: tunnelConfig,
@@ -565,7 +571,7 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  tunnel target: %s (ciphertext only; point your tunnel ingress here)\n", out.E2EEListen)
 	}
 	fmt.Fprintf(stdout, "  verifier:      %s (universal static bootstrap, independent of the tunnel)\n", out.VerifierURL)
-	if vu, verr := parseVerifierURL(out.VerifierURL); verr == nil && strings.HasSuffix(vu.Hostname(), ".github.io") {
+	if vu, verr := parseVerifierURL(out.VerifierURL); verr == nil && isGitHubPagesHost(vu) {
 		fmt.Fprintf(stdout, "  WARNING: *.github.io project sites share one browser origin (scheme+host, not path) with every other repo on this account. Sibling Pages repos can read this origin's IndexedDB (verifier pins and the device key). Use this origin only if the account hosts no other Pages sites, or bind a dedicated custom domain.\n")
 	}
 	fmt.Fprintf(stdout, "  public URL:    %s\n", out.PublicURL)
@@ -702,6 +708,7 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		ReadOnly     bool   `json:"read_only,omitempty"`
 		Tunnel       string `json:"tunnel,omitempty"`
 		PublicURL    string `json:"public_url,omitempty"`
+		VerifierURL  string `json:"verifier_url,omitempty"`
 	}
 	if err := client.do(http.MethodPost, "/admin/expose", struct {
 		Enabled    bool  `json:"enabled"`
@@ -721,9 +728,11 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		} else {
 			fmt.Fprintf(stdout, "remote exposure ENABLED (%s)\n", mode)
 		}
+		if resp.VerifierURL != "" {
+			fmt.Fprintf(stdout, "open on iPhone: %s/\n", strings.TrimRight(resp.VerifierURL, "/"))
+		}
 		if resp.Tunnel == "managed" {
-			fmt.Fprintf(stdout, "managed tunnel running; phone URL: %s\n", resp.PublicURL)
-			fmt.Fprintf(stdout, "pair with: rc pair --qr\n")
+			fmt.Fprintf(stdout, "managed tunnel running (relay %s); pair with: rc pair --qr\n", resp.PublicURL)
 		} else if resp.PublicURL != "" {
 			fmt.Fprintf(stdout, "public URL: %s\n", resp.PublicURL)
 		}

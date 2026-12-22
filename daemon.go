@@ -62,17 +62,18 @@ type Daemon struct {
 	// mu; nil unless exposure is on with a managing tunnel.
 	// tunnelOpMu serializes start/stop transitions (lock order:
 	// tunnelOpMu before mu) so off/on can never overlap children.
-	tunnel     *managedTunnel
-	tunnelOpMu sync.Mutex
-	stopping   bool // set by Stop under mu; rejects new exposure
-	httpAddr   string
-	tlsAddr    string
-	stopOnce   sync.Once
-	stopErr    error
-	fatalCh    chan error
-	started    bool
-	ownsSocket bool
-	lock       *daemonLock
+	tunnel        *managedTunnel
+	tunnelOpMu    sync.Mutex
+	tunnelStateMu sync.Mutex // serializes tunnel.json write/clear
+	stopping      bool       // set by Stop under mu; rejects new exposure
+	httpAddr      string
+	tlsAddr       string
+	stopOnce      sync.Once
+	stopErr       error
+	fatalCh       chan error
+	started       bool
+	ownsSocket    bool
+	lock          *daemonLock
 }
 
 func NewDaemon(paths Paths, cfg Config) (*Daemon, error) {
@@ -636,6 +637,16 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 	}
 	d.tunnelOpMu.Lock()
 	defer d.tunnelOpMu.Unlock()
+	// Preflight managed mode BEFORE flipping the gate: a bad
+	// binary/config must never open the listener even briefly.
+	if d.cfg.TunnelMode == "managed" {
+		if _, err := resolveCloudflaredBin(d.cfg.CloudflaredPath); err != nil {
+			return err
+		}
+		if err := validateTunnelConfigFile(d.cfg.TunnelConfig, d.cfg); err != nil {
+			return err
+		}
+	}
 	d.mu.Lock()
 	if d.stopping || (d.ctx != nil && d.ctx.Err() != nil) {
 		d.mu.Unlock()
@@ -674,7 +685,11 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 			}
 			d.mu.Unlock()
 			if dead != nil {
-				d.stopTunnel(dead, tunnelStopGrace)
+				grace := tunnelStopGrace
+				if d.ctx != nil && d.ctx.Err() != nil {
+					grace = 2 * time.Second
+				}
+				d.stopTunnel(dead, grace)
 			}
 			return rerr
 		}

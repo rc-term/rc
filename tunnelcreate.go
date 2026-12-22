@@ -98,6 +98,9 @@ func validateTunnelCreateOpts(opts tunnelCreateOpts) error {
 	if strings.ContainsAny(opts.CertDir, "\r\n\x00") || strings.ContainsAny(opts.ConfigOut, "\r\n\x00") {
 		return errors.New("tunnel paths must not contain control characters")
 	}
+	if info, err := os.Lstat(opts.ConfigOut); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to use symlinked tunnel config path %s", opts.ConfigOut)
+	}
 	return nil
 }
 
@@ -146,11 +149,21 @@ func createTunnelRemote(bin, name, certDir string) (id, creds string, err error)
 	if err != nil {
 		return "", "", err
 	}
-	matches := tunnelUUIDRe.FindAllString(out, -1)
-	if len(matches) == 0 {
+	// Whole-token matches only: a UUID embedded in a longer
+	// token (log noise, hashes) must not be accepted as the id.
+	var matched []string
+	for _, m := range tunnelUUIDRe.FindAllStringIndex(out, -1) {
+		s, e := m[0], m[1]
+		beforeOK := s == 0 || out[s-1] == ' ' || out[s-1] == ':' || out[s-1] == '\t' || out[s-1] == '\n'
+		afterOK := e == len(out) || out[e] == ' ' || out[e] == '\t' || out[e] == '\n' || out[e] == ',' || out[e] == ')'
+		if beforeOK && afterOK {
+			matched = append(matched, out[s:e])
+		}
+	}
+	if len(matched) == 0 {
 		return "", "", fmt.Errorf("could not parse tunnel id from cloudflared output:\n%s", strings.TrimSpace(out))
 	}
-	id = matches[len(matches)-1]
+	id = matched[len(matched)-1]
 	creds = filepath.Join(certDir, id+".json")
 	if _, err := os.Stat(creds); err != nil {
 		return "", "", fmt.Errorf("tunnel created (%s) but credentials file %s not found; check `cloudflared tunnel list` and your ~/.cloudflared contents", id, creds)

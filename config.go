@@ -678,6 +678,7 @@ func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bo
 	}
 	// Switching away from E2EE mode: drop its listener/verifier so
 	// exactly one remote mode remains active.
+	clearedE2EE := cfg.E2EEListen != "" || cfg.TunnelMode != "" || cfg.CloudflaredPath != "" || cfg.TunnelConfig != "" || cfg.VerifierURL != ""
 	cfg.E2EEListen = ""
 	cfg.TunnelMode = ""
 	cfg.CloudflaredPath = ""
@@ -686,7 +687,7 @@ func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bo
 	host := setupPublicHostname(paths, cfg)
 	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
 	if remote {
-		changed := repairConfigInvariants(&cfg)
+		changed := repairConfigInvariants(&cfg) || clearedE2EE
 		if h, ok := setupHostnameFromURL(cfg.PublicURL); ok {
 			host = h
 		}
@@ -938,6 +939,17 @@ func verifierOrigin(cfg Config) (string, error) {
 	return u.Scheme + "://" + u.Host, nil
 }
 
+// isGitHubPagesHost reports whether u is a *.github.io host
+// (case-insensitive, trailing-dot tolerant): project sites share
+// one browser origin across the account.
+func isGitHubPagesHost(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	h := strings.TrimSuffix(hostFromURL(u), ".")
+	return h == "github.io" || strings.HasSuffix(h, ".github.io")
+}
+
 func hostFromURL(u *url.URL) string {
 	h := u.Hostname()
 	return strings.ToLower(h)
@@ -1059,8 +1071,10 @@ func ValidateConfig(cfg Config) error {
 		return errors.New("cloudflared_path must be an absolute path (the daemon's working directory is not the config's)")
 	}
 	if cfg.TunnelMode != "" && cfg.E2EEListen != "" {
-		if _, port, err := net.SplitHostPort(cfg.E2EEListen); err == nil && port == "0" {
-			return errors.New("e2ee_listen with tunnel_mode requires a concrete port (not 0): the tunnel ingress and readiness probe need a fixed target")
+		if _, port, err := net.SplitHostPort(cfg.E2EEListen); err == nil {
+			if p, perr := strconv.Atoi(port); perr == nil && p == 0 {
+				return errors.New("e2ee_listen with tunnel_mode requires a concrete port (not 0): the tunnel ingress and readiness probe need a fixed target")
+			}
 		}
 	}
 	if cfg.TunnelConfig != "" && cfg.TunnelMode != "managed" {

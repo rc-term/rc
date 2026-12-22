@@ -101,7 +101,7 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		r.line("OK", "tunnel", fmt.Sprintf("external tunnel mode (owner-run cloudflared should target %s)", cfg.E2EEListen))
 	}
 	if cfgValid && cfg.VerifierURL != "" {
-		if vu, verr := parseVerifierURL(cfg.VerifierURL); verr == nil && strings.HasSuffix(vu.Hostname(), ".github.io") {
+		if vu, verr := parseVerifierURL(cfg.VerifierURL); verr == nil && isGitHubPagesHost(vu) {
 			r.line("WARN", "verifier origin", "verifier_url host is *.github.io: project sites share one browser origin across the account, so sibling Pages repos can access this origin's IndexedDB (verifier pins, device key). Keep the account single-purpose for rc or bind a dedicated custom domain.")
 		}
 	}

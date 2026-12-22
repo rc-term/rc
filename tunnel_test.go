@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -826,5 +827,194 @@ func TestPairURLPreservesSubpathSlash(t *testing.T) {
 	}
 	if !strings.HasPrefix(pair.URL, "https://user.github.io/rc/#v=2") {
 		t.Fatalf("pair URL = %q, want https://user.github.io/rc/#v=2...", pair.URL)
+	}
+}
+
+// Regression (closure C-N1/C-M1): the strict block-YAML ingress
+// grammar rejects every parser-differential bypass.
+func TestValidateTunnelIngressBypassesRejected(t *testing.T) {
+	cfg := Config{PublicURL: "https://rc.example.com", E2EEListen: "127.0.0.1:8787"}
+	good := "tunnel: 11111111-2222-3333-4444-555555555555\n" +
+		"credentials-file: /tmp/creds.json\n" +
+		"ingress:\n  - hostname: rc.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n"
+	bads := map[string]string{
+		"flow mapping":   "tunnel: x\ningress:\n  - {hostname: rc.example.com, service: http://127.0.0.1:8080}\n  - hostname: rc.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n",
+		"quoted key":     strings.Replace(good, "service: http://127.0.0.1:8787", `"service": http://127.0.0.1:8080`, 1),
+		"escaped key":    strings.Replace(good, "service:", `"\u0073ervice":`, 1),
+		"bare CR":        "tunnel: x\ningress:\n  - hostname: rc.example.com\r    service: http://127.0.0.1:8080\n  - hostname: rc.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n",
+		"anchor alias":   "tunnel: x\nx-evil: &evil {hostname: rc.example.com, service: http://127.0.0.1:8080}\ningress:\n  - *evil\n  - hostname: rc.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n",
+		"explicit key":   "tunnel: x\ningress:\n  - hostname: rc.example.com\n    ? service\n    : http://127.0.0.1:8080\n  - hostname: rc.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n",
+		"warp routing":   good + "warp-routing:\n  enabled: true\n",
+		"swapped":        "tunnel: x\ningress:\n  - hostname: rc.example.com\n    service: http_status:404\n  - hostname: evil.example.com\n    service: http://127.0.0.1:8787\n",
+		"wildcard-first": "tunnel: x\ningress:\n  - service: http://127.0.0.1:8787\n  - service: http_status:404\n",
+		"no wantService": "tunnel: x\ningress:\n  - hostname: rc.example.com\n    service: http_status:404\n  - service: http://127.0.0.1:8787\n",
+		"dup service":    strings.Replace(good, "service: http://127.0.0.1:8787", "service: http://127.0.0.1:8787\n    service: http://127.0.0.1:8080", 1),
+		"multi wildcard": strings.Replace(good, "rc.example.com", "*.com", 1),
+		"extra rule":     strings.Replace(good, "  - service: http_status:404", "  - hostname: other.example.com\n    service: http://127.0.0.1:8787\n  - service: http_status:404", 1),
+		"doc marker":     "---\n" + good,
+	}
+	for name, body := range bads {
+		if err := validateTunnelIngress(body, cfg, "test.yml"); err == nil {
+			t.Fatalf("%s: bypass config accepted", name)
+		}
+	}
+	// Accepted: good config, inline comment, single-label wildcard,
+	// and the shipped example (with matching cfg).
+	accepts := map[string]string{
+		"good":            good,
+		"inline comment":  strings.Replace(good, "http://127.0.0.1:8787", "http://127.0.0.1:8787 # e2ee", 1),
+		"single wildcard": strings.Replace(good, "hostname: rc.example.com", "hostname: *.example.com", 1),
+	}
+	for name, body := range accepts {
+		if err := validateTunnelIngress(body, cfg, "test.yml"); err != nil {
+			t.Fatalf("%s: valid config rejected: %v", name, err)
+		}
+	}
+	example, err := os.ReadFile("examples/cloudflared.example.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTunnelIngress(string(example), cfg, "examples/cloudflared.example.yml"); err != nil {
+		t.Fatalf("shipped example rejected: %v", err)
+	}
+}
+
+// Regression (closure C-N2): the public probe must only log OK
+// for the exact expected manifest hash.
+func TestProbePublicURLAsyncFailClosed(t *testing.T) {
+	store := e2eeTestStore(t)
+	macPriv := testMacIdentity(t)
+	pub := newBundlePublisher(macPriv, store)
+	if _, err := pub.ensurePublished(); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		body string
+		code int
+		ok   bool
+	}{
+		{"html", "<html>login</html>", 200, false},
+		{"empty json", "{}", 200, false},
+		{"wrong sha", `{"sha256":"deadbeef"}`, 200, false},
+		{"redirect", `{"sha256":"` + pub.appSHA256Hex() + `"}`, 302, false},
+		{"valid", `{"sha256":"` + pub.appSHA256Hex() + `"}`, 200, true},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.code)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		var logBuf bytes.Buffer
+		d := &Daemon{
+			cfg:       Config{PublicURL: srv.URL},
+			publisher: pub,
+			logger:    log.New(&logBuf, "", 0),
+		}
+		d.probePublicURLAsync()
+		got := strings.Contains(logBuf.String(), "public URL probe OK")
+		if got != tc.ok {
+			t.Fatalf("%s: probe OK logged=%v want %v (log: %s)", tc.name, got, tc.ok, logBuf.String())
+		}
+		srv.Close()
+	}
+}
+
+// Regression (closure C-N5): github.io detection is
+// case-insensitive and trailing-dot tolerant.
+func TestIsGitHubPagesHost(t *testing.T) {
+	for _, raw := range []string{
+		"https://user.github.io/rc",
+		"https://USER.GITHUB.IO/rc",
+		"https://user.github.io./rc",
+		"https://github.io/rc",
+	} {
+		u, err := parseVerifierURL(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if !isGitHubPagesHost(u) {
+			t.Fatalf("%s not detected as GitHub Pages host", raw)
+		}
+	}
+	for _, raw := range []string{"https://rc.example.com", "https://github.io.evil.example/rc", "https://notgithub.io/rc"} {
+		u, err := parseVerifierURL(raw)
+		if err != nil {
+			continue
+		}
+		if isGitHubPagesHost(u) {
+			t.Fatalf("%s falsely detected as GitHub Pages host", raw)
+		}
+	}
+}
+
+// Regression (closure C-N4): numeric port-0 spellings rejected.
+func TestValidateConfigTunnelPortZeroSpellings(t *testing.T) {
+	for _, listen := range []string{"127.0.0.1:00", "[::1]:00", "127.0.0.1:0"} {
+		for _, mode := range []string{"managed", "external"} {
+			cfg := DefaultConfig()
+			cfg.RequirePoP = true
+			cfg.E2EEListen = listen
+			cfg.VerifierURL = "https://verify.example"
+			cfg.PublicURL = "https://rc.example.com"
+			cfg.TunnelMode = mode
+			if mode == "managed" {
+				cfg.TunnelConfig = "/tmp/rc-test/cloudflared.yml"
+			}
+			if err := ValidateConfig(cfg); err == nil {
+				t.Fatalf("listen %s mode %s accepted", listen, mode)
+			}
+		}
+	}
+}
+
+// Regression (closure C-N3/C-L3): concurrent state writes and
+// clears never delete a newer tunnel's record.
+func TestTunnelStateClearRace(t *testing.T) {
+	paths := testDaemonPaths(t)
+	d := &Daemon{paths: paths, cfg: Config{TunnelConfig: "/tmp/x.yml"}, logger: log.New(io.Discard, "", 0)}
+	mt1 := &managedTunnel{pid: 111001, token: 1001}
+	mt2 := &managedTunnel{pid: 222002, token: 2002}
+	if err := d.writeTunnelState(mt2, "/bin/cloudflared"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				d.clearTunnelState(mt1.pid, mt1.token)
+			}
+		}()
+	}
+	wg.Wait()
+	b, err := os.ReadFile(filepath.Join(paths.DataDir, "tunnel.json"))
+	if err != nil {
+		t.Fatalf("newer tunnel state deleted by stale clears: %v", err)
+	}
+	var st tunnelState
+	if err := json.Unmarshal(b, &st); err != nil || st.PID != mt2.pid || st.Token != mt2.token {
+		t.Fatalf("state = %+v err=%v, want mt2 record", st, err)
+	}
+}
+
+// Regression (closure C-L5): invalid setup flags must not create
+// a default config.json either.
+func TestSetupE2EEInvalidFlagsCreateNothing(t *testing.T) {
+	bin, _ := fakeCloudflared(t)
+	paths := testDaemonPaths(t)
+	var outBuf, errBuf bytes.Buffer
+	code := cmdSetupE2EE(paths, []string{
+		"--verifier", "http://insecure.invalid",
+		"--public-url", "https://rc.example.com",
+		"--create-tunnel",
+		"--cloudflared", bin,
+	}, &outBuf, &errBuf)
+	if code == 0 {
+		t.Fatal("setup with invalid verifier succeeded")
+	}
+	if _, err := os.Stat(paths.Config); !os.IsNotExist(err) {
+		t.Fatalf("config file created despite invalid flags (stat err=%v)", err)
 	}
 }

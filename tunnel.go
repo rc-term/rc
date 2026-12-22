@@ -104,49 +104,204 @@ func validateTunnelConfigFile(path string, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("tunnel_config %q: %w", path, err)
 	}
+	return validateTunnelIngress(string(b), cfg, path)
+}
+
+// validateTunnelIngress enforces the strict block-YAML grammar
+// managed mode accepts: only top-level tunnel/credentials-file/
+// ingress keys; ingress is exactly two block rules — rule 1
+// forwards the public hostname (exact or single-label wildcard)
+// to the loopback E2EE listener, rule 2 is the hostname-less
+// http_status:404 catch-all. Flow mappings, quoted/escaped keys,
+// anchors/aliases, explicit keys, bare CRs, duplicate keys, and
+// any extra rule or key are rejected fail-closed. Shared or
+// hand-tuned tunnels belong in external mode.
+func validateTunnelIngress(content string, cfg Config, path string) error {
+	reject := func(format string, args ...any) error {
+		return fmt.Errorf("tunnel_config %q: %s", path, fmt.Sprintf(format, args...))
+	}
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	if strings.ContainsRune(content, '\r') {
+		return reject("contains a bare carriage return")
+	}
+	// Strip comments outside double quotes; reject control chars
+	// and flow/anchor/tag characters outside quotes.
+	var lines []string
+	for _, raw := range strings.Split(content, "\n") {
+		if strings.ContainsRune(raw, '\t') {
+			return reject("contains a tab character")
+		}
+		var sb strings.Builder
+		inQuote := false
+		escaped := false
+		for _, r := range raw {
+			if escaped {
+				sb.WriteRune(r)
+				escaped = false
+				continue
+			}
+			if r == '\\' && inQuote {
+				escaped = true
+				sb.WriteRune(r)
+				continue
+			}
+			if r == '"' {
+				inQuote = !inQuote
+				sb.WriteRune(r)
+				continue
+			}
+			if !inQuote {
+				if r == '#' {
+					break
+				}
+				if r < 0x20 {
+					return reject("contains a control character")
+				}
+				switch r {
+				case '{', '}', '[', ']', '&', '!', '|', '>':
+					return reject("contains YAML flow/anchor/tag syntax (%q); managed mode requires plain block YAML", r)
+				}
+			}
+			sb.WriteRune(r)
+		}
+		if inQuote {
+			return reject("unterminated quoted string")
+		}
+		line := strings.TrimRight(sb.String(), " ")
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	parseKV := func(s string) (key, val string, ok bool) {
+		k, v, found := strings.Cut(s, ":")
+		if !found {
+			return "", "", false
+		}
+		key = strings.TrimSpace(k)
+		val = strings.TrimSpace(v)
+		if strings.HasPrefix(val, `"`) {
+			uq, err := strconv.Unquote(val)
+			if err != nil {
+				return "", "", false
+			}
+			val = uq
+		}
+		return key, val, true
+	}
+	type rule struct {
+		hostname, service string
+		hasHost, hasSvc   bool
+	}
+	var rules []rule
+	inIngress := false
+	seenTop := map[string]bool{}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "..." {
+			return reject("multi-document YAML is not allowed")
+		}
+		if strings.HasPrefix(trimmed, "? ") || trimmed == "?" || strings.HasPrefix(trimmed, "*") {
+			return reject("explicit keys and aliases are not allowed")
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 0 {
+			key, _, ok := parseKV(trimmed)
+			if !ok || strings.HasPrefix(key, `"`) || strings.HasPrefix(key, "'") {
+				return reject("malformed top-level line %q", trimmed)
+			}
+			switch key {
+			case "tunnel", "credentials-file":
+				if seenTop[key] {
+					return reject("duplicate top-level key %q", key)
+				}
+				seenTop[key] = true
+				inIngress = false
+			case "ingress":
+				if seenTop[key] {
+					return reject("duplicate top-level key %q", key)
+				}
+				seenTop[key] = true
+				inIngress = true
+			default:
+				return reject("unsupported top-level key %q (managed mode allows only tunnel, credentials-file, ingress)", key)
+			}
+			continue
+		}
+		if !inIngress {
+			return reject("indented content outside ingress: %q", trimmed)
+		}
+		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+			rules = append(rules, rule{})
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			if rest == "" {
+				continue
+			}
+			trimmed = rest
+		}
+		if len(rules) == 0 {
+			return reject("ingress content before first rule")
+		}
+		key, val, ok := parseKV(trimmed)
+		if !ok || strings.HasPrefix(key, `"`) || strings.HasPrefix(key, "'") {
+			return reject("malformed ingress line %q", trimmed)
+		}
+		cur := &rules[len(rules)-1]
+		switch key {
+		case "hostname":
+			if cur.hasHost {
+				return reject("duplicate hostname in ingress rule")
+			}
+			cur.hasHost, cur.hostname = true, val
+		case "service":
+			if cur.hasSvc {
+				return reject("duplicate service in ingress rule")
+			}
+			cur.hasSvc, cur.service = true, val
+		default:
+			return reject("unsupported ingress key %q", key)
+		}
+	}
+	if len(rules) != 2 {
+		return reject("ingress must have exactly 2 rules (public hostname -> E2EE listener, then 404 catch-all); got %d", len(rules))
+	}
 	wantService := "http://" + cfg.E2EEListen
 	wantHost := ""
 	if u, perr := parsePublicURL(cfg.PublicURL); perr == nil {
 		wantHost = hostFromURL(u)
 	}
-	hostOK, catchAll, sawService := false, false, false
-	for _, line := range strings.Split(string(b), "\n") {
-		t := strings.TrimSpace(line)
-		t = strings.TrimPrefix(t, "- ")
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		key, val, found := strings.Cut(t, ":")
-		if !found {
-			continue
-		}
-		val = strings.Trim(strings.TrimSpace(val), `"'`)
-		switch strings.TrimSpace(key) {
-		case "service":
-			sawService = true
-			switch val {
-			case wantService:
-			case "http_status:404":
-				catchAll = true
-			default:
-				return fmt.Errorf("tunnel_config %q forwards to unexpected service %q; managed mode allows only %s (plus the 404 catch-all)", path, val, wantService)
-			}
-		case "hostname":
-			if val == wantHost || (strings.HasPrefix(val, "*.") && wantHost != "" && strings.HasSuffix(wantHost, val[1:])) {
-				hostOK = true
-			}
-		}
+	r0, r1 := rules[0], rules[1]
+	if !r0.hasSvc || r0.service != wantService {
+		return reject("first ingress rule must forward to %s", wantService)
 	}
-	if wantHost != "" && !hostOK {
-		return fmt.Errorf("tunnel_config %q has no ingress hostname for %s", path, wantHost)
+	if !r0.hasHost {
+		return reject("first ingress rule must carry the public hostname")
 	}
-	if !sawService {
-		return fmt.Errorf("tunnel_config %q has no ingress service rules", path)
+	if wantHost != "" && !hostnameMatchesPublic(r0.hostname, wantHost) {
+		return reject("first ingress hostname %q does not match public host %s", r0.hostname, wantHost)
 	}
-	if !catchAll {
-		return fmt.Errorf("tunnel_config %q is missing the http_status:404 catch-all ingress rule", path)
+	if r1.hasHost || !r1.hasSvc || r1.service != "http_status:404" {
+		return reject("last ingress rule must be the hostname-less http_status:404 catch-all")
 	}
 	return nil
+}
+
+// hostnameMatchesPublic: exact (case-insensitive) or a
+// single-label wildcard *.parent matching exactly one label.
+func hostnameMatchesPublic(pattern, host string) bool {
+	pattern = strings.ToLower(pattern)
+	host = strings.ToLower(host)
+	if pattern == host {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		parent := pattern[1:] // ".parent"
+		if !strings.HasSuffix(host, parent) {
+			return false
+		}
+		label := strings.TrimSuffix(host, parent)
+		return label != "" && !strings.Contains(label, ".")
+	}
+	return false
 }
 
 // startTunnelLocked spawns the managed cloudflared child. Caller
@@ -200,6 +355,12 @@ func (d *Daemon) startTunnelLocked(gen uint64) (*managedTunnel, error) {
 }
 
 func (d *Daemon) writeTunnelState(mt *managedTunnel, bin string) error {
+	d.tunnelStateMu.Lock()
+	defer d.tunnelStateMu.Unlock()
+	return d.writeTunnelStateLocked(mt, bin)
+}
+
+func (d *Daemon) writeTunnelStateLocked(mt *managedTunnel, bin string) error {
 	st := tunnelState{
 		PID:       mt.pid,
 		Token:     mt.token,
@@ -222,6 +383,8 @@ func (d *Daemon) writeTunnelState(mt *managedTunnel, bin string) error {
 // Callers serialize transitions through tunnelOpMu; the watcher
 // path is covered by the pid+token match.
 func (d *Daemon) clearTunnelState(pid int, token int64) {
+	d.tunnelStateMu.Lock()
+	defer d.tunnelStateMu.Unlock()
 	b, err := os.ReadFile(d.tunnelStatePath())
 	if err != nil {
 		return
@@ -294,7 +457,15 @@ func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("tunnel did not become ready within %s (local E2EE listener at %s not answering)", tunnelReadyTimeout, d.cfg.E2EEListen)
 		}
-		time.Sleep(tunnelProbeEvery)
+		if d.ctx != nil {
+			select {
+			case <-d.ctx.Done():
+				return fmt.Errorf("daemon shutting down during tunnel startup")
+			case <-time.After(tunnelProbeEvery):
+			}
+		} else {
+			time.Sleep(tunnelProbeEvery)
+		}
 	}
 }
 
@@ -308,7 +479,11 @@ func (d *Daemon) probeLocalE2EE() bool {
 	if err != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	parent := d.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+d.cfg.E2EEListen+"/bundle/manifest.json", nil)
 	if err != nil {
@@ -358,17 +533,19 @@ func (d *Daemon) probePublicURLAsync() {
 		d.logger.Printf("tunnel: public URL probe status %d; local listener is ready", resp.StatusCode)
 		return
 	}
-	if d.publisher != nil {
-		var man struct {
-			SHA256 string `json:"sha256"`
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if err := json.Unmarshal(body, &man); err == nil && man.SHA256 != "" && man.SHA256 != d.publisher.appSHA256Hex() {
-			d.logger.Printf("tunnel: WARNING public URL serves a different bundle hash than this Mac publishes")
-			return
-		}
+	if d.publisher == nil {
+		d.logger.Printf("tunnel: public URL probe inconclusive (no bundle publisher)")
+		return
 	}
-	d.logger.Printf("tunnel: public URL probe OK")
+	var man struct {
+		SHA256 string `json:"sha256"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err := json.Unmarshal(body, &man); err != nil || man.SHA256 == "" || man.SHA256 != d.publisher.appSHA256Hex() {
+		d.logger.Printf("tunnel: WARNING public URL did not serve this Mac's expected bundle manifest (status %d)", resp.StatusCode)
+		return
+	}
+	d.logger.Printf("tunnel: public URL probe OK (manifest hash matches)")
 }
 
 // stopTunnel terminates exactly the recorded process after
@@ -409,7 +586,11 @@ func (d *Daemon) stopTunnel(mt *managedTunnel, grace time.Duration) {
 			}
 		}
 	}
-	d.clearTunnelState(mt.pid, mt.token)
+	if !mt.alive() {
+		d.clearTunnelState(mt.pid, mt.token)
+	} else {
+		d.logger.Printf("tunnel: pid %d still alive after stop escalation; state file retained for orphan cleanup", mt.pid)
+	}
 	d.logger.Printf("managed tunnel stopped (pid %d)", mt.pid)
 }
 
@@ -434,14 +615,24 @@ func pidExecutablePath(pid int) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		fields := strings.Fields(strings.TrimSpace(string(out)))
+		command := strings.TrimSpace(string(out))
+		fields := strings.Fields(command)
 		if len(fields) == 0 {
 			return "", fmt.Errorf("no command for pid %d", pid)
 		}
 		switch filepath.Base(fields[0]) {
 		case "sh", "bash", "dash", "zsh", "ksh":
-			if len(fields) > 1 {
-				return fields[1], nil
+			if idx := strings.IndexByte(command, ' '); idx > 0 {
+				rest := command[idx+1:]
+				if len(fields) > 1 {
+					// Script path may contain spaces; our
+					// spawn argv is "<script> tunnel --config
+					// <cfg> run", so cut at the argv tail.
+					if idx := strings.Index(rest, " tunnel "); idx > 0 {
+						return rest[:idx], nil
+					}
+					return fields[1], nil
+				}
 			}
 		}
 		return fields[0], nil
@@ -483,7 +674,13 @@ func (d *Daemon) cleanupOrphanTunnel() {
 		d.logger.Printf("tunnel: %s is not owned by the current user; leaving it in place", path)
 		return
 	}
-	b, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		d.logger.Printf("tunnel: %s cannot be opened safely (%v); leaving in place", path, err)
+		return
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	f.Close()
 	if err != nil {
 		return
 	}
@@ -518,6 +715,17 @@ func (d *Daemon) cleanupOrphanTunnel() {
 	}
 	if pidStartToken(st.PID) == st.Token {
 		_ = syscall.Kill(st.PID, syscall.SIGKILL)
+		killDeadline := time.Now().Add(time.Second)
+		for time.Now().Before(killDeadline) {
+			if pidStartToken(st.PID) != st.Token {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if pidStartToken(st.PID) == st.Token {
+		d.logger.Printf("tunnel: orphan pid %d still alive after SIGKILL; state file retained", st.PID)
+		return
 	}
 	_ = os.Remove(path)
 }
