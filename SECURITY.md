@@ -212,9 +212,11 @@ old state files still load but never match and fail closed.
 
 ## Remote transport security model
 
-`rc` is fully functional without any tunnel. No tunnel supervisor is built into
-the release candidate; all remote transport processes are external and
-user-managed. Documentation uses generic placeholders (`rc.example.com`,
+`rc` is fully functional without any tunnel. Remote exposure is off by
+default and enabled explicitly (`rc on`, finite TTL). Two tunnel
+ownership modes exist: **managed** (rc owns one `cloudflared` child
+process) and **external** (owner-run tunnel); other transports below
+remain owner-managed. Documentation uses generic placeholders (`rc.example.com`,
 `YOUR_DOMAIN`, `YOUR_TUNNEL_NAME`, `YOUR_TUNNEL_UUID`, `YOUR_SSH_USER`); no
 personal domains, emails, tunnel UUIDs, credentials, absolute home paths or
 machine-specific infrastructure belong in source, tests, docs, examples or Git
@@ -245,6 +247,45 @@ history. Machine-specific configuration and credentials live outside the repo.
   confidentiality"). Application-layer encryption inside relay-delivered
   JS would not fix an actively malicious relay and must not be described
   as end-to-end encryption against one.
+- **Managed Cloudflare Tunnel + E2EE (recommended).** With
+  `tunnel_mode=managed`, rc spawns the owner's cloudflared binary
+  (`cloudflared tunnel --config <tunnel_config> run`) whose ingress
+  forwards the public hostname to the loopback `e2ee_listen` port.
+  Only E2EE ciphertext frames and the public signed bundle cross
+  the tunnel; terminal plaintext never leaves the Mac. Trust
+  rests on the pinned Mac identity, transcript-bound handshake,
+  and signed-bundle verification — not on Cloudflare: a passive
+  relay learns metadata only (timing, sizes, IPs); an active relay
+  cannot read, forge, or inject frames (AEAD + replay protection),
+  and can at most deny service or attempt bundle freeze (bounded
+  by the per-device version floor and bundle SHA pin). Process
+  safety: rc records pid + start token + binary path in a 0600
+  state file and signals only that verified pid (SIGTERM, then
+  SIGKILL after grace); token mismatch means never signal.
+  Unexpected tunnel exit disables exposure fail-closed. The
+  generated `cloudflared.yml` contains paths and the tunnel UUID,
+  never key material; credentials stay in the file cloudflared
+  itself wrote under `~/.cloudflared/`. Guided creation
+  (`rc setup e2ee --create-tunnel`) shells out to the official
+  cloudflared CLI for login/create/DNS — account and zone
+  ownership cannot be bypassed and are never faked.
+- **Verifier hosting (GitHub Pages or any static host).** The
+  bootstrap verifier (`docs/` in this repo, byte-identical to
+  `verifier/`) is served from its own origin, separate from the
+  tunnel origin, and must be able to run on a plain static host:
+  no server-side code, headers, or cookies are required by the
+  page itself (the meta CSP in `index.html` carries the policy;
+  static hosts such as GitHub Pages cannot set response headers,
+  so header-only directives like `frame-ancestors` are
+  unavailable — `boot.js` additionally refuses to run embedded).
+  **Trust assumption, stated plainly:** the verifier host must
+  deliver the honest bootstrap. A compromised verifier origin can
+  ship a malicious bootstrap and defeat the client; rc claims no
+  resistance to that compromise. What the host cannot do is
+  silently mutate the *bundle*: the manifest is Ed25519-signed by
+  the pinned Mac key and the bundle hash is verified before
+  execution. No analytics, fonts, trackers, or CDN dependencies
+  are loaded by the verifier or the bundle.
 - **No reverse-proxy mode; HTTPS origin only.** Earlier versions offered an
   opt-in `reverse_proxy` mode (plain loopback listener behind a same-machine
   TLS-terminating proxy). It was removed in the security consolidation: any

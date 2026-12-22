@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestDocsDoNotClaimRemovedSSHIntegration(t *testing.T) {
+func TestDocsDescribeManagedTunnel(t *testing.T) {
 	read := func(name string) string {
 		t.Helper()
 		b, err := os.ReadFile(name)
@@ -17,20 +17,42 @@ func TestDocsDoNotClaimRemovedSSHIntegration(t *testing.T) {
 	}
 	plan := read("PLAN.md")
 	readme := read("README.md")
-	stale := []string{
-		"both transports were validated locally with disposable loopback",
-		"validated locally with disposable loopback `sshd`",
+	if strings.Contains(plan, "no integrated sshd/cloudflared") {
+		t.Fatal("PLAN.md still claims no integrated cloudflared; managed mode exists")
 	}
-	for _, needle := range stale {
-		if strings.Contains(plan, needle) {
-			t.Fatalf("PLAN.md contains stale transport validation claim %q", needle)
+	if !strings.Contains(plan, "managed") || !strings.Contains(plan, "fake") {
+		t.Fatal("PLAN.md must describe the managed cloudflared lifecycle and its fake-executable tests")
+	}
+	if !strings.Contains(readme, "tunnel_mode=managed") {
+		t.Fatal("README must document tunnel_mode=managed")
+	}
+	if !strings.Contains(readme, "rc on") {
+		t.Fatal("README must document rc on")
+	}
+	if strings.Contains(readme, "there is **no\nautomated test for external `cloudflared`") {
+		t.Fatal("README still claims the managed cloudflared lifecycle is untested")
+	}
+}
+
+// The GitHub Pages copy of the verifier (docs/) must stay
+// byte-identical to the canonical verifier/ sources: Pages serves
+// docs/ from the default branch, and any drift would publish a
+// different bootstrap than the one tested locally.
+func TestDocsVerifierMatchesVerifierSources(t *testing.T) {
+	for _, name := range []string{"index.html", "boot.js", "manifest.webmanifest", "icon-180.png", "icon-512.png"} {
+		v, err := os.ReadFile("verifier/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := os.ReadFile("docs/" + name)
+		if err != nil {
+			t.Fatalf("docs/%s: %v (GitHub Pages copy missing?)", name, err)
+		}
+		if string(v) != string(d) {
+			t.Fatalf("docs/%s differs from verifier/%s — re-copy the verifier sources", name, name)
 		}
 	}
-	if !strings.Contains(plan, "no integrated sshd/cloudflared") {
-		t.Fatal("PLAN.md must explicitly state external transports are not integrated/tested")
-	}
-	if !strings.Contains(readme, "automated test for external `cloudflared` or `sshd`") ||
-		!strings.Contains(readme, "Validate them manually") {
-		t.Fatal("README.md must state external transport tests are manual")
+	if _, err := os.Stat("docs/.nojekyll"); err != nil {
+		t.Fatalf("docs/.nojekyll missing (Jekyll processing must stay off): %v", err)
 	}
 }

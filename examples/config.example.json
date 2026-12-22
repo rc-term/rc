@@ -1,0 +1,17 @@
+{
+  "listen": "127.0.0.1:8786",
+  "public_url": "https://rc.example.com",
+  "require_pop": true,
+  "max_devices": 1,
+  "e2ee_listen": "127.0.0.1:8787",
+  "verifier_url": "https://YOUR-GITHUB-USER.github.io/YOUR-REPO",
+  "tunnel_mode": "managed",
+  "cloudflared_path": "/opt/homebrew/bin/cloudflared",
+  "tunnel_config": "/absolute/path/to/.rc/cloudflared.yml",
+  "poll_interval": "350ms",
+  "max_lines": 2000,
+  "max_bytes": 262144,
+  "max_clients": 4,
+  "device_ttl_days": 365,
+  "max_connections": 16
+}

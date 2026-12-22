@@ -12,7 +12,7 @@ never touch running keepers (section 7).
 ## 1. Incident root cause (why tmux goes)
 
 An unqualified `tmux kill-server` in a new shell targeted the production
-default socket and terminated the RC, unrelated sessions and unrelated sessions sessions at
+default socket and terminated RC and unrelated sessions at
 once. The failure was operational, amplified by one shared failure domain
 (one server process owning every session). Decision: eliminate tmux from
 RC entirely. RC becomes a self-contained runtime for persistent

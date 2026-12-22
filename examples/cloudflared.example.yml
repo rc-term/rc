@@ -1,0 +1,12 @@
+# Example cloudflared configuration for rc managed mode.
+# Copy (or let `rc setup e2ee --create-tunnel` generate) this file;
+# never commit the real credentials file it points at.
+tunnel: YOUR-TUNNEL-UUID
+credentials-file: /absolute/path/to/.cloudflared/YOUR-TUNNEL-UUID.json
+ingress:
+  # The tunnel forwards to rc's loopback ciphertext listener.
+  # Cloudflare only ever sees E2EE-encrypted frames and the public
+  # signed bundle — never terminal plaintext.
+  - hostname: rc.example.com
+    service: http://127.0.0.1:8787
+  - service: http_status:404

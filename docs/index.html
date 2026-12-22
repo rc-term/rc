@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="rc">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src https: wss:; manifest-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; worker-src 'none'">
+  <title>rc</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="icon" href="icon-180.png">
+  <style>
+    html, body { margin: 0; padding: 0; background: #0b0f14; color: #f4f7fb; font-family: -apple-system, system-ui, sans-serif; }
+    #boot-out { padding: 24px 16px; font-size: 15px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div id="boot-out">rc — verifying this Mac…</div>
+  <script src="boot.js"></script>
+</body>
+</html>

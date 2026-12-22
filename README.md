@@ -326,173 +326,44 @@ beyond it, output falls back to plain text.
 
 ## Remote connectivity (optional, external)
 
-`rc` is fully functional locally without any tunnel: the Mac daemon serves the
-authenticated UI/API on loopback (`http://127.0.0.1:8787`) and the iPhone can
-reach it on the same Mac/local setup only through a tunnel you configure yourself.
-Two deployment patterns are supported; both are **optional and external to rc**:
+`rc` is fully functional locally without any tunnel. Remote access is
+optional and explicitly enabled with `rc on` (finite TTL, always):
+either rc manages your Cloudflare Tunnel (`tunnel_mode=managed`,
+section A) or you run an external tunnel/relay yourself (sections
+A external mode, B-D):
 
-### A. Cloudflare Tunnel Free (optional)
+### A. Cloudflare Tunnel (recommended; managed by rc)
 
-Cloudflare Tunnel is an external third-party service. **You must configure your
-own Cloudflare account, domain, tunnel, DNS and credentials.** `rc` never creates
-tunnels, registers domains, modifies DNS, starts `cloudflared`, or exposes itself
-automatically. Keep all Cloudflare credentials and configuration outside this
-repository. Do not commit `~/.cloudflared/` credentials or your account details.
+With `tunnel_mode=managed`, rc owns the `cloudflared` process:
+`rc on` starts it, verifies readiness, and reports the public
+URL; `rc off`, TTL expiry, or an unexpected tunnel exit stops
+exactly that process (verified by pid + start token, never other
+cloudflared instances) and disables exposure fail-closed.
+Cloudflare only ever carries E2EE ciphertext and the public
+signed bundle — terminal plaintext never traverses the tunnel.
 
-1. **Install `cloudflared`** (external tool; `rc` does not install or update it):
-   ```sh
-   brew install cloudflared
-   cloudflared --version
-   ```
-2. **Log in to your Cloudflare account** (browser opens; select `YOUR_DOMAIN`):
-   ```sh
-   cloudflared tunnel login
-   ```
-3. **Create your own tunnel** (credentials are written outside the repo, normally
-   under `~/.cloudflared/`; keep that directory private):
-   ```sh
-   cloudflared tunnel create YOUR_TUNNEL_NAME
-   ```
-   Note the printed UUID and use it below as `YOUR_TUNNEL_UUID`.
-4. **Associate DNS** for `rc.example.com` using **your** Cloudflare DNS (run this
-   yourself; `rc` never edits DNS):
-   ```sh
-   cloudflared tunnel route dns YOUR_TUNNEL_NAME rc.example.com
-   ```
-5. **Serve rc over HTTPS on loopback for the tunnel origin.** Give `rc` a TLS
-   certificate/key whose SAN covers `rc.example.com` and is trusted by
-   `cloudflared`: a public certificate (e.g. Let's Encrypt via DNS-01) or a
-   Cloudflare Origin CA certificate with its root CA supplied via `caPool`. Put
-   paths outside the repo and keep the key `0600`. Edit `~/.rc/config.json`
-   (`0600`):
-   ```json
-   {
-     "listen": "127.0.0.1:8787",
-     "public_url": "https://rc.example.com",
-     "tls_listen": "127.0.0.1:8788",
-     "tls_cert": "/path/to/YOUR_FULLCHAIN.pem",
-     "tls_key": "/path/to/YOUR_PRIVKEY.pem",
-     "public_hosts": ["rc.example.com"]
-   }
-   ```
-   Then `rc restart` and `rc doctor` (certificate/host coverage must pass).
-6. **Cloudflare Tunnel ingress** in `~/.cloudflared/config.yml` (outside repo,
-   `0600`); point the **HTTPS origin** at rc's TLS loopback listener. Replace
-   `/path/to/...` with your own paths and `YOUR_TUNNEL_UUID` with your tunnel UUID:
-   ```yaml
-   tunnel: YOUR_TUNNEL_UUID
-   credentials-file: /path/to/YOUR_CLOUDFLARED_CREDENTIALS.json
-   ingress:
-     - hostname: rc.example.com
-       service: https://127.0.0.1:8788
-       originRequest:
-         originServerName: rc.example.com
-         httpHostHeader: rc.example.com
-         # If using Cloudflare Origin CA, point caPool at its root certificate:
-         # caPool: /path/to/YOUR_ORIGIN_CA_ROOT.pem
-     - service: http_status:404
-   ```
-   `originServerName` controls certificate/SNI verification; `httpHostHeader`
-   pins the Host header sent to rc. **Set `httpHostHeader` to the public host and
-   port when the public URL has a non-default port** (for example
-   `rc.example.com:8443` for `https://rc.example.com:8443`) so `Host` and the
-   browser `Origin` agree exactly; rc rejects mismatches (fail closed).
-   Do not use `noTLSVerify`; configure `caPool` or a publicly trusted certificate
-   instead. Browser requests reach rc via HTTPS, so rc sets `Secure` cookies and
-   HSTS and validates `Origin: https://rc.example.com` and the Host allowlist.
-   The ingress must target the verified HTTPS loopback origin
-   (`service: https://127.0.0.1:8788`): pointing `cloudflared` at rc's plain
-   HTTP listener fails closed, and when a remote TLS listener is configured
-   that plain listener is not bound at all. There is no certificate-free
-   proxy mode: TLS always terminates on this machine, `Secure` cookies/HSTS/
-   Origin checks never depend on forwarded headers. (Configs from older rc
-   versions carrying `"reverse_proxy": true` no longer load — see
-   "Upgrading from earlier rc versions" below.) After connecting, verify
-   `https://rc.example.com/` answers over valid TLS with no warnings (a
-   generic `404 Not Found` before pairing is expected — only a live
-   `rc pair` link serves the enrollment page) and, on the origin, that TLS,
-   `Host`, `Origin` and the certificate SAN all agree. See
-   [SECURITY.md](SECURITY.md) for the trust rationale.
-7. **Validate** before exposing anything widely:
-   ```sh
-   cloudflared tunnel ingress validate
-   cloudflared tunnel ingress rule https://rc.example.com
-   cloudflared tunnel run YOUR_TUNNEL_NAME
-   curl -sSI https://rc.example.com/
-   rc pair
-   ```
-   The `curl` check must validate TLS (never use `-k`); without a paired
-   cookie rc answers with a generic `404 Not Found`, which is expected. The
-   recommended lifecycle is this foreground process: leave
-   `cloudflared tunnel run` running in its terminal while you use rc remotely,
-   and **Ctrl+C stops it** (the tunnel simply stays down until you run it
-   again). The optional persistent LaunchAgent in step 9 is an advanced
-   alternative for unattended always-on operation. Stopping the tunnel does not
-   affect rc, its sessions or paired devices; restarting the tunnel needs no
-   re-pairing, and enrollment links simply expire after 5 minutes whether or
-   not the tunnel is up. Open the `rc pair` link on the iPhone. Keep `rc`
-   device authentication enabled; Cloudflare Tunnel alone does not replace
-   rc's pairing/cookie auth.
-8. **Cloudflare Access (recommended additional edge gate)**: in your Cloudflare
-   dashboard, go to **Zero Trust → Access → Applications → Add a self-hosted
-   application** for `rc.example.com`; add a policy allowing only your identity
-   (e.g. `YOUR_EMAIL` or your SSO group) with MFA, and save. Verify an
-   unauthenticated request to `https://rc.example.com/` redirects to the
-   Cloudflare Access login at the edge (rc itself simply answers with a
-   generic `404 Not Found` and exposes no login page). Access is optional and independent; rc still requires
-   its own paired device cookie, and Access availability depends on Cloudflare's
-   account terms. Do not put personal email/domain/tunnel UUID constants in this
-   repository or your application config examples.
-9. **Optional advanced: persistent macOS service for `cloudflared`**
-   (external; do not add this to `rc install`). Only needed if you want the
-   tunnel up unattended without a terminal; the foreground
-   `cloudflared tunnel run` from step 7 remains the recommended workflow.
-   Prefer a user LaunchAgent (no sudo), for example create
-   `~/Library/LaunchAgents/com.cloudflare.cloudflared.plist` with your paths:
-   ```xml
-   <?xml version="1.0" encoding="UTF-8"?>
-   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-   <plist version="1.0">
-   <dict>
-     <key>Label</key><string>com.cloudflare.cloudflared</string>
-     <key>ProgramArguments</key>
-     <array>
-       <string>/opt/homebrew/bin/cloudflared</string>
-       <string>tunnel</string>
-       <string>--config</string>
-       <string>/path/to/YOUR_CLOUDFLARED_CONFIG.yml</string>
-       <string>run</string>
-       <string>YOUR_TUNNEL_NAME</string>
-     </array>
-     <key>RunAtLoad</key><true/>
-     <key>KeepAlive</key><true/>
-     <key>StandardOutPath</key><string>/path/to/YOUR_CLOUDFLARED_LOG</string>
-     <key>StandardErrorPath</key><string>/path/to/YOUR_CLOUDFLARED_LOG</string>
-   </dict>
-   </plist>
-   ```
-   ```sh
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cloudflare.cloudflared.plist
-   launchctl print gui/$(id -u)/com.cloudflare.cloudflared
-   cloudflared tunnel info YOUR_TUNNEL_NAME
-   ```
-   Alternatively use Cloudflare's own `cloudflared service install` flow if you
-   accept its system-wide/service requirements. Cloudflare Tunnel is completely
-   independent of `rc`; `rc uninstall` does not remove `cloudflared`, its
-   LaunchAgent, tunnel, DNS records or Cloudflare account resources.
+One-time setup (needs your Cloudflare account and a DNS zone on
+Cloudflare; browser login cannot be bypassed and rc does not
+fake it):
 
-**Trust model note:** in Cloudflare Tunnel mode, Cloudflare terminates the
-browser's public TLS at the Cloudflare edge and can observe HTTP traffic and
-connection metadata. Cloudflare is therefore trusted for the edge in this mode;
-`cloudflared`↔Mac HTTPS origin traffic is additionally TLS-protected with
-certificate verification. Setting `require_pop` (see Device pairing) stops a
-stolen cookie from being replayed and binds pairing to this Mac's identity,
-but it does **not** hide payloads from the terminating edge and cannot stop
-the edge from tampering with the delivered JavaScript: do not carry
-confidential sessions over a TLS-terminating relay. If you require a
-transport where the forwarding relay cannot see plaintext, use the OpenSSH
-pattern below (the relay forwards only end-to-end TLS ciphertext).
-`rc` remains fully functional without Cloudflare.
+```sh
+brew install cloudflared
+rc setup e2ee --verifier https://YOUR-GITHUB-USER.github.io/YOUR-REPO --public-url https://rc.example.com --create-tunnel
+rc restart && rc on && rc pair --qr
+```
+
+`--create-tunnel` runs the official cloudflared steps (login if
+needed, reuse-or-create the tunnel, DNS route) and writes
+`~/.rc/cloudflared.yml` (see `examples/cloudflared.example.yml`);
+exposure stays OFF until `rc on`. If you already have a tunnel,
+use `--tunnel managed --tunnel-config /path/to/your.yml`, or keep
+running it yourself with `--tunnel external` and point its
+ingress at the printed `e2ee_listen` target.
+
+Publish the verifier from `docs/` via GitHub Pages (repo
+Settings -> Pages -> deploy from branch -> `/docs`) or any static
+host on its own origin, separate from the tunnel origin. See
+SECURITY.md for the hosting trust assumption.
 
 ### B. External OpenSSH reverse forwarding (self-hosted alternative)
 
@@ -644,8 +515,8 @@ immediately at expiry). Add `--read-only` (`rc expose on --read-only`) for a
 monitoring-only window where the server refuses paste/keys outright. A
 manual `rc expose off` or a fresh `rc expose on` supersedes the timer.
 
-**Dual-stack:** add `"direct_listen_v4": "192.168.1.50:8443"` (the Mac's LAN
-IPv4) next to `direct_listen` on the **same port**; both listeners share the
+**Dual-stack:** add `"direct_listen_v4": "192.168.1.50:8443"` (your Mac's LAN
+IPv4 address) next to `direct_listen` on the **same port**; both listeners share the
 one exposure gate, so either family works from whichever network the phone
 is on. An IPv4-only configuration (only `direct_listen_v4`) is also accepted.
 
@@ -679,7 +550,7 @@ Example `~/.rc/config.json` additions (IPv6-direct):
 }
 ```
 
-For the forwarded-IPv4 variant use `"direct_listen": "192.168.1.50:8443"`
+For the forwarded-IPv4 variant use `"direct_listen": "203.0.113.50:8443"`
 (the Mac's LAN address) and put the router's WAN port in `public_url`.
 
 Then:
@@ -808,14 +679,13 @@ rc status
 rc doctor
 rc restart
 rc off
-cloudflared tunnel --config ~/.cloudflared/config.yml run
+rc on
 ```
 
 Notes: `rc run --name myapp -- opencode` creates, shares and attaches in one
 step; detach with `Ctrl+\`, reconnect with `rc attach myapp`. `rc off` is
 the emergency stop (revokes all devices and shares and disables direct
-exposure; managed sessions keep running). The last line is your external
-tunnel, only if you use one.
+exposure; managed sessions keep running). In managed tunnel mode `rc on` starts/stops cloudflared itself; in external mode you run your own tunnel pointed at `e2ee_listen`.
 
 ## Security and trust model
 
@@ -1050,9 +920,11 @@ deliberately not part of `make check`.
 Tests use isolated disposable `RC_HOME` directories under short `/tmp` prefixes
 and never touch existing user sessions. Automated Go tests cover the
 application, TLS origin, auth, stores, lifecycle, keeper/PTY/IPC and CLI
-helpers; there is **no
-automated test for external `cloudflared` or `sshd`** because those services are
-external and not supervised by rc. Validate them manually: run your tunnel,
+helpers. The **managed** `cloudflared` lifecycle is covered by automated tests
+against a fake `cloudflared` executable (on/off, TTL, rollback,
+unexpected exit, orphan cleanup); the real Cloudflare service and
+external transports (`sshd`, your own tunnel in external mode) are
+validated manually: run your tunnel,
 confirm `https://rc.example.com/` answers over valid TLS with no warnings
 (a generic `404 Not Found` before pairing is expected),
 confirm the origin sees the expected `Host`/`Origin` (pinning `httpHostHeader`

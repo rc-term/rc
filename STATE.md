@@ -524,7 +524,7 @@ sampled separately):
 - Verification after fixes: `make check` green (fmt/vet/deps, tests,
   full `-race`), `tools/ansi_browser_test.py` PASS,
   `tools/e2ee_browser_test.py` PASS including new relay-hijack and
-  re-pair-after-revoke checks. Live unrelated sessions/unrelated sessions sessions untouched.
+  re-pair-after-revoke checks. Live unrelated sessions untouched.
 - Deferred by decision: speculative performance micro-optimizations and
   structural dead-code removal beyond the confirmed defects (see audit
   reports); physical iPhone acceptance with the new bundle remains the

@@ -27,8 +27,9 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Go 1.27.5 darwin/arm64 (historical tmux 3.8a noted for the pre-native era).
 - macOS 26.5.2, 8 CPUs, 16 GiB RAM. Tests use disposable isolated `RC_HOME`
   directories under short `/tmp` prefixes; live sessions are never touched.
-- External Cloudflare Tunnel and OpenSSH are user-managed deployment choices; no
-  integrated tunnel relay or loopback sshd test exists in the Go suite.
+- Cloudflare Tunnel runs either rc-managed (integrated lifecycle,
+  fake-executable tests) or owner-managed (external mode); OpenSSH
+  remains owner-managed with no loopback sshd test.
 
 ## Backend decision (P0, superseded by NATIVE.md)
 
@@ -147,8 +148,9 @@ and standard-library-only, with an iPhone-friendly embedded PWA.
 - Production relay/DNS/certificate provisioning is explicit external
   infrastructure. Go tests cover the TLS listener/certificate validation and
   loopback auth/security paths only; Cloudflare Tunnel and external OpenSSH are
-  validated manually per the README checklist (no integrated sshd/cloudflared
-  test or supervisor exists). No public endpoint is deployed by rc.
+  validated manually per the README checklist. The managed
+  cloudflared lifecycle (tunnel_mode=managed) is integrated and
+  tested against a fake executable; the real service is manual.
 
 ### CLI, installation, lifecycle
 
