@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Optional dev-only browser end-to-end test for the E2EE transport mode.
+
+Not part of `make check` and not a runtime dependency: Python 3 stdlib,
+a locally installed Chrome/Chromium, tmux, and openssl (for a throwaway
+self-signed certificate). It exercises the production path end to end:
+
+  verifier origin (static, TLS) -> boot.js verifies the Mac-signed
+  manifest/bundle served through an adversarial TLS relay proxy ->
+  signed bundle imports -> Noise NN handshake + in-channel QR enrollment
+  -> session list / snapshot / paste over the encrypted channel.
+
+The relay proxy sits where Cloudflare Tunnel would: it terminates TLS,
+sees only ciphertext after the handshake, rewrites Host like a tunnel,
+and can be told to tamper with the bundle bytes (must be rejected).
+
+Everything is isolated (temporary RC_HOME, TMUX_TMPDIR, Chrome profile);
+live tmux servers, tunnels, DNS and credentials are never touched.
+
+Usage:
+    python3 tools/e2ee_browser_test.py [--keep-tmp] [--chrome PATH]
+
+Exit code 0 means every check passed.
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+FAILURES = []
+
+
+def check(name, ok, detail=""):
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else " :: " + str(detail)))
+    if not ok:
+        FAILURES.append(name)
+
+
+class WS:
+    def __init__(self, url):
+        m = re.match(r"ws://([^/:]+):(\d+)(/.*)", url)
+        self.sock = socket.create_connection((m.group(1), int(m.group(2))), timeout=30)
+        self.sock.settimeout(30)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET %s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\n"
+               "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n") % (m.group(3), m.group(1), m.group(2), key)
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("websocket handshake closed")
+            buf += chunk
+        if b"101" not in buf.split(b"\r\n")[0]:
+            raise RuntimeError("websocket handshake failed: %r" % buf[:200])
+
+    def _send(self, payload, opcode=1):
+        data = payload.encode() if isinstance(payload, str) else payload
+        mask = os.urandom(4)
+        ln = len(data)
+        if ln < 126:
+            hdr = struct.pack("!BB", 0x80 | opcode, 0x80 | ln)
+        elif ln < 65536:
+            hdr = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, ln)
+        else:
+            hdr = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, ln)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(hdr + mask + masked)
+
+    def _recv_exact(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise RuntimeError("websocket closed")
+            out += chunk
+        return out
+
+    def recv(self):
+        payload = b""
+        while True:
+            b0, b1 = self._recv_exact(2)
+            fin = b0 & 0x80
+            opcode = b0 & 0x0F
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", self._recv_exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", self._recv_exact(8))[0]
+            data = self._recv_exact(ln) if ln else b""
+            if opcode == 9:
+                self._send(data, opcode=10)
+                continue
+            if opcode in (1, 2, 0):
+                payload += data
+                if fin:
+                    return payload.decode()
+            elif opcode == 8:
+                raise RuntimeError("websocket close frame")
+
+    def call(self, method, params=None, counter=[0]):
+        counter[0] += 1
+        mid = counter[0]
+        self._send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self.recv())
+            if msg.get("id") == mid:
+                return msg
+
+    def evaluate(self, expression):
+        msg = self.call("Runtime.evaluate",
+                        {"expression": expression, "returnByValue": True, "awaitPromise": True})
+        result = msg.get("result", {}).get("result", {})
+        if "exceptionDetails" in msg.get("result", {}):
+            raise RuntimeError("JS exception: %s" % json.dumps(msg["result"]["exceptionDetails"])[:500])
+        if result.get("type") == "undefined":
+            return None
+        return result.get("value")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def find_chrome(explicit):
+    if explicit:
+        return explicit
+    for cand in ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                 shutil.which("google-chrome"), shutil.which("chromium"),
+                 shutil.which("chrome")):
+        if cand and os.path.exists(cand):
+            return cand
+    raise SystemExit("Chrome/Chromium not found; pass --chrome PATH")
+
+
+def start_chrome(chrome_bin, tmp):
+    port = free_port()
+    profile = os.path.join(tmp, "chrome-profile")
+    proc = subprocess.Popen(
+        [chrome_bin, "--headless=new", "--disable-gpu", "--mute-audio",
+         "--ignore-certificate-errors",
+         "--remote-debugging-port=%d" % port, "--user-data-dir=" + profile,
+         "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 30
+    ws_url = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/json/list" % port, timeout=2) as r:
+                for page in json.load(r):
+                    if page.get("type") == "page" and page.get("webSocketDebuggerUrl"):
+                        ws_url = page["webSocketDebuggerUrl"]
+                        break
+            if ws_url:
+                break
+        except Exception:
+            pass
+        time.sleep(0.2)
+    if not ws_url:
+        proc.kill()
+        raise SystemExit("Chrome did not expose a DevTools endpoint")
+    ws = WS(ws_url)
+    ws.call("Page.enable")
+    ws.call("Runtime.enable")
+    return proc, ws
+
+
+class RelayProxy:
+    """TLS-terminating adversarial relay stand-in (the Cloudflare seat).
+
+    Plain HTTP requests are fetched from the real daemon and re-served
+    (with an optional one-byte bundle tamper). WebSocket upgrades are
+    tunneled raw after rewriting Host to the bare public hostname, the
+    way a tunnel preserves the public Host. The proxy logs nothing.
+    """
+
+    def __init__(self, daemon_port, cert, key):
+        self.daemon_port = daemon_port
+        self.tamper = False
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(cert, key)
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.listen(16)
+        self.stop_flag = threading.Event()
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.stop_flag.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _accept(self):
+        while not self.stop_flag.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _read_headers(self, conn):
+        buf = b""
+        conn.settimeout(15)
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    def _handle(self, raw):
+        try:
+            conn = self.ctx.wrap_socket(raw, server_side=True)
+        except (ssl.SSLError, OSError):
+            try:
+                raw.close()
+            except OSError:
+                pass
+            return
+        try:
+            head = self._read_headers(conn)
+            if not head:
+                return
+            first = head.split(b"\r\n", 1)[0].decode("latin1")
+            parts = first.split(" ")
+            path = parts[1] if len(parts) > 1 else "/"
+            if b"upgrade: websocket" in head.lower():
+                self._tunnel(conn, head)
+            else:
+                self._http(conn, path)
+        except (ssl.SSLError, OSError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _http(self, conn, path):
+        c = http.client.HTTPConnection("127.0.0.1", self.daemon_port, timeout=10)
+        c.request("GET", path, headers={"Host": "127.0.0.1"})
+        resp = c.getresponse()
+        body = resp.read()
+        c.close()
+        if self.tamper and path.startswith("/bundle/app.js") and len(body) > 10:
+            b = bytearray(body)
+            b[len(b) // 2] ^= 0xFF
+            body = bytes(b)
+        reason = resp.reason or "OK"
+        headers = ["HTTP/1.1 %d %s" % (resp.status, reason),
+                   "Content-Type: " + (resp.getheader("Content-Type") or "application/octet-stream"),
+                   "Cache-Control: " + (resp.getheader("Cache-Control") or "no-store"),
+                   "Access-Control-Allow-Origin: *",
+                   "Content-Length: %d" % len(body),
+                   "Connection: close", "", ""]
+        conn.sendall(("\r\n".join(headers)).encode() + body)
+
+    def _tunnel(self, conn, head):
+        upstream = socket.create_connection(("127.0.0.1", self.daemon_port), timeout=10)
+        lines = head.split(b"\r\n")
+        out = []
+        for ln in lines:
+            if ln.lower().startswith(b"host:"):
+                out.append(b"Host: 127.0.0.1")
+            else:
+                out.append(ln)
+        upstream.sendall(b"\r\n".join(out))
+
+        def pump(src, dst):
+            try:
+                src.settimeout(300)
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except (ssl.SSLError, OSError):
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=pump, args=(conn, upstream), daemon=True)
+        t2 = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=310)
+        t2.join(timeout=310)
+        try:
+            upstream.close()
+        except OSError:
+            pass
+
+
+def start_verifier_server(repo, cert, key):
+    handler = lambda *a, **kw: SimpleHTTPRequestHandler(
+        *a, directory=os.path.join(repo, "verifier"), **kw)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
+def wait_for(ws, expr, timeout=30):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = ws.evaluate(expr)
+        except Exception:
+            last = None
+        if last:
+            return last
+        time.sleep(0.4)
+    return last
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep-tmp", action="store_true")
+    ap.add_argument("--chrome", default=None)
+    args = ap.parse_args()
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    tmp = tempfile.mkdtemp(prefix="rc-e2ee-browser-")
+    env = dict(os.environ)
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    env["TMUX_TMPDIR"] = os.path.join(tmp, "tmuxdir")
+    env["RC_HOME"] = os.path.join(tmp, "rc-home")
+    os.makedirs(env["TMUX_TMPDIR"], exist_ok=True)
+    os.makedirs(env["RC_HOME"], exist_ok=True)
+    os.chmod(env["RC_HOME"], 0o700)
+    chrome_bin = find_chrome(args.chrome)
+    if not shutil.which("openssl"):
+        raise SystemExit("openssl not found (needed for the throwaway test certificate)")
+
+    cert = os.path.join(tmp, "cert.pem")
+    key = os.path.join(tmp, "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", key, "-out", cert, "-days", "2", "-nodes",
+                    "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"],
+                   check=True, capture_output=True)
+
+    rc_bin = os.path.join(tmp, "rc")
+    subprocess.run(["go", "build", "-trimpath", "-o", rc_bin, "."], cwd=repo,
+                   env=env, check=True, capture_output=True)
+
+    daemon_port = free_port()   # E2EE ciphertext listener (loopback, plain HTTP)
+    admin_port = free_port()    # local admin API for rc CLI
+    verifier_srv, verifier_port = start_verifier_server(repo, cert, key)
+    proxy = RelayProxy(daemon_port, cert, key)
+    proxy.start()
+    relay_port = proxy.port
+    verifier_url = "https://127.0.0.1:%d" % verifier_port
+    relay_url = "https://127.0.0.1:%d" % relay_port
+
+    with open(os.path.join(env["RC_HOME"], "config.json"), "w") as f:
+        json.dump({"listen": "127.0.0.1:%d" % admin_port,
+                   "e2ee_listen": "127.0.0.1:%d" % daemon_port,
+                   "public_url": relay_url,
+                   "verifier_url": verifier_url}, f)
+    os.chmod(os.path.join(env["RC_HOME"], "config.json"), 0o600)
+
+    subprocess.run(["tmux", "new-session", "-d", "-s", "fixture", "-x", "120", "-y", "30"],
+                   env=env, check=True, capture_output=True)
+    subprocess.run(["tmux", "send-keys", "-t", "fixture",
+                    "echo E2E2EE_OUTPUT_MARKER", "Enter"],
+                   env=env, check=True, capture_output=True)
+
+    log_path = os.path.join(tmp, "daemon.log")
+    logf = open(log_path, "wb")
+    daemon = subprocess.Popen([rc_bin, "daemon"], env=env, stdout=logf, stderr=logf)
+    chrome_proc = None
+    enroll_secret = ""
+    canary_prompt = "echo E2E2EE_PASTE_CANARY"
+    try:
+        # Wait for the E2EE listener.
+        deadline = time.time() + 20
+        up = False
+        while time.time() < deadline:
+            try:
+                s = socket.create_connection(("127.0.0.1", daemon_port), timeout=1)
+                s.close()
+                up = True
+                break
+            except OSError:
+                time.sleep(0.2)
+        check("e2e2ee: daemon E2EE listener up", up)
+        if not up:
+            print(open(log_path).read()[-2000:])
+            return 1
+        subprocess.run([rc_bin, "attach", "fixture"], env=env, check=True, capture_output=True)
+
+        pair_out = subprocess.run([rc_bin, "pair"], env=env, check=True,
+                                  capture_output=True, text=True).stdout
+        m = re.search(r"https://\S*#v=2&\S+", pair_out)
+        check("e2e2ee: rc pair emits v2 verifier URL", bool(m), pair_out[:300])
+        if not m:
+            return 1
+        pair_url = m.group(0)
+        sm = re.search(r"[#&]secret=([^&]+)", pair_url)
+        enroll_secret = sm.group(1) if sm else ""
+
+        chrome_proc, ws = start_chrome(chrome_bin, tmp)
+        ws.call("Page.navigate", {"url": pair_url})
+        got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
+                           " return el && el.textContent.includes('fixture'); })()", 40)
+        if not got:
+            try:
+                dbg = ws.evaluate(
+                    "JSON.stringify({url: location.href, hash: location.hash,"
+                    " body: document.body ? document.body.innerText.slice(0, 500) : ''})")
+                print("DEBUG state:", dbg)
+            except Exception as exc:
+                print("DEBUG failed:", exc)
+        check("e2e2ee: verifier->bundle->NN enrollment lists shared session", bool(got))
+        scrubbed = ws.evaluate("location.hash === ''")
+        check("e2e2ee: URL fragment scrubbed after enrollment load", scrubbed is True)
+
+        ws.evaluate("(() => { const r = document.querySelector('.session-row');"
+                    " if (r) r.click(); return !!r; })()")
+        got = wait_for(ws, "(() => { const t = document.getElementById('terminal');"
+                           " return t && t.textContent.includes('E2E2EE_OUTPUT_MARKER'); })()", 20)
+        check("e2e2ee: encrypted snapshot shows terminal output", bool(got))
+
+        for wdt, hgt in ((320, 568), (375, 667)):
+            ws.call("Emulation.setDeviceMetricsOverride",
+                    {"width": wdt, "height": hgt, "deviceScaleFactor": 2, "mobile": True})
+            time.sleep(0.6)
+            ov = ws.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+            check("e2e2ee: no horizontal page overflow at %dpx" % wdt, ov is True)
+        ws.call("Emulation.clearDeviceMetricsOverride")
+
+        ws.evaluate("(() => { const p = document.getElementById('prompt');"
+                    " p.value = %s; p.dispatchEvent(new Event('input', {bubbles: true}));"
+                    " document.getElementById('send').click(); return true; })()"
+                    % json.dumps(canary_prompt))
+        deadline = time.time() + 15
+        pasted = False
+        while time.time() < deadline:
+            cap = subprocess.run(["tmux", "capture-pane", "-p", "-t", "fixture"],
+                                 env=env, capture_output=True, text=True).stdout
+            if "E2E2EE_PASTE_CANARY" in cap:
+                pasted = True
+                break
+            time.sleep(0.4)
+        check("e2e2ee: Send (paste+enter) reaches the tmux pane", pasted)
+
+        # Adversarial relay: flip a bundle byte. The verifier must refuse.
+        proxy.tamper = True
+        ws.call("Page.navigate", {"url": verifier_url + "/"})
+        got = wait_for(ws, "(() => { const o = document.getElementById('boot-out');"
+                           " return o && o.textContent.includes('hash mismatch'); })()", 25)
+        check("e2e2ee: tampered bundle rejected by verifier", bool(got))
+        proxy.tamper = False
+        ws.call("Page.navigate", {"url": verifier_url + "/"})
+        got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
+                           " return el && el.textContent.includes('fixture'); })()", 25)
+        check("e2e2ee: clean reload after tamper works (returning device)", bool(got))
+
+        # Revocation mid-session must cut access and clear the UI.
+        dev_id = ws.evaluate(
+            "new Promise((res, rej) => { const r = indexedDB.open('rc-device-key', 1);"
+            " r.onsuccess = () => { const g = r.result.transaction('keys')"
+            ".objectStore('keys').get('device');"
+            " g.onsuccess = () => res(g.result ? g.result.deviceID : '');"
+            " g.onerror = () => rej(g.error); }; r.onerror = () => rej(r.error); })")
+        check("e2e2ee: device record persisted with ID", bool(dev_id), str(dev_id)[:80])
+        if dev_id:
+            subprocess.run([rc_bin, "revoke", dev_id], env=env, check=True, capture_output=True)
+            got = wait_for(ws, "(() => document.body && document.body.innerText.includes('Re-pair'))()", 25)
+            check("e2e2ee: revocation cuts the live session and prompts re-pair", bool(got))
+
+        # Privacy canaries: terminal content and the enrollment secret
+        # must never appear in RC-managed files or daemon logs.
+        logf.flush()
+        leaks = []
+        needles = [b"E2E2EE_PASTE_CANARY", b"E2E2EE_OUTPUT_MARKER"]
+        if enroll_secret:
+            needles.append(enroll_secret.encode())
+        for root, _dirs, files in os.walk(env["RC_HOME"]):
+            for fn in files:
+                p = os.path.join(root, fn)
+                try:
+                    data = open(p, "rb").read()
+                except OSError:
+                    continue
+                for n in needles:
+                    if n in data:
+                        leaks.append(p)
+        try:
+            logdata = open(log_path, "rb").read()
+        except OSError:
+            logdata = b""
+        for n in needles:
+            if n in logdata:
+                leaks.append("daemon.log")
+        check("e2e2ee: no terminal content or enrollment secret in RC files/logs", not leaks, leaks)
+    finally:
+        if chrome_proc:
+            chrome_proc.terminate()
+            try:
+                chrome_proc.wait(timeout=5)
+            except Exception:
+                chrome_proc.kill()
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=5)
+        except Exception:
+            daemon.kill()
+        logf.close()
+        subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+        proxy.close()
+        verifier_srv.shutdown()
+        if not args.keep_tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            print("kept tmp:", tmp)
+    print("FAILURES:", FAILURES if FAILURES else "none")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
