@@ -65,12 +65,10 @@ func TestResolvePathsEnvOverrides(t *testing.T) {
 }
 
 func TestCLICommandsWithoutDaemon(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	oldTTY, oldStdin, oldTmux := stdinIsTTY, cliStdin, newLocalTmux
+	oldTTY, oldStdin := stdinIsTTY, cliStdin
 	stdinIsTTY = func() bool { return false }
 	cliStdin = strings.NewReader("")
-	newLocalTmux = func() (*Tmux, error) { return e.tm, nil }
-	defer func() { stdinIsTTY, cliStdin, newLocalTmux = oldTTY, oldStdin, oldTmux }()
+	defer func() { stdinIsTTY, cliStdin = oldTTY, oldStdin }()
 	paths := testDaemonPaths(t)
 	var out, errOut bytes.Buffer
 	if code := cmdStatus(paths, &out, &errOut); code != 1 {
@@ -151,7 +149,7 @@ func TestWaitForDaemonHelpers(t *testing.T) {
 	if err := waitForDaemonGone(paths, 100*time.Millisecond); err != nil {
 		t.Fatalf("waitForDaemonGone without daemon: %v", err)
 	}
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "waitwork", 80, 12, "/bin/cat")
 	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	st, err := waitForDaemon(paths, 2*time.Second)
@@ -172,7 +170,7 @@ func TestWaitForDaemonHelpers(t *testing.T) {
 }
 
 func TestNewDaemonErrorPaths(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "bind", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
@@ -198,7 +196,7 @@ func TestNewDaemonErrorPaths(t *testing.T) {
 	}
 	defer ln.Close()
 	busyCfg := testDaemonConfig(ln.Addr().(*net.TCPAddr).Port)
-	d, err := newDaemon(paths, busyCfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, busyCfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,80 +209,18 @@ func TestNewDaemonErrorPaths(t *testing.T) {
 	cancel()
 }
 
-func TestTmuxRunHelpersAndCleanup(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	ctx := context.Background()
-	// AttachSession rejects invalid IDs without touching tmux.
-	if err := e.tm.AttachSession("bad id"); err == nil {
-		t.Fatal("AttachSession accepted bad id")
-	}
-	if err := e.tm.MarkManaged(ctx, "bad"); err == nil {
-		t.Fatal("MarkManaged accepted bad id")
-	}
-	if _, err := e.tm.SessionManaged(ctx, "bad"); err == nil {
-		t.Fatal("SessionManaged accepted bad id")
-	}
-	// CreateSessionWithEnv validation.
-	dir := shortTempDir(t)
-	badCases := []struct {
-		name, cwd, rcBin, envFile, command string
-		args                               []string
-	}{
-		{"bad name!", dir, "/bin/true", filepath.Join(dir, "env-x"), "/bin/true", nil},
-		{"ok", "relative", "/bin/true", filepath.Join(dir, "env-x"), "/bin/true", nil},
-		{"ok", dir, "relative", filepath.Join(dir, "env-x"), "/bin/true", nil},
-		{"ok", dir, "/bin/true", "relative", "/bin/true", nil},
-		{"ok", dir, "/bin/true", filepath.Join(dir, "env-x"), "relative", nil},
-		{"ok", dir, "/bin/true", filepath.Join(dir, "env-x"), "/bin/true", []string{"bad\narg"}},
-	}
-	for i, c := range badCases {
-		if _, err := e.tm.CreateSessionWithEnv(ctx, c.name, c.cwd, c.rcBin, c.envFile, c.command, c.args); err == nil {
-			t.Errorf("case %d accepted invalid CreateSessionWithEnv input", i)
-		}
-	}
-	// sanitizeSessionBase and session name validation.
+func TestSessionNameHelpers(t *testing.T) {
 	if got := sanitizeSessionBase("My Agent/v2!!"); got != "my-agent-v2" {
 		t.Fatalf("sanitizeSessionBase = %q", got)
 	}
 	if got := sanitizeSessionBase("!!!"); got != "session" {
 		t.Fatalf("empty sanitize = %q", got)
 	}
-	// cleanupStaleEnvFiles removes only old env-* files.
-	runDir := filepath.Join(dir, "run")
-	if err := os.Mkdir(runDir, 0o700); err != nil {
-		t.Fatal(err)
+	if sessionNameRe.MatchString("bad name!") {
+		t.Fatal("invalid session name accepted")
 	}
-	oldFile := filepath.Join(runDir, "env-old")
-	newFile := filepath.Join(runDir, "env-new")
-	other := filepath.Join(runDir, "other")
-	for _, f := range []string{oldFile, newFile, other} {
-		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	oldTime := time.Now().Add(-2 * time.Hour)
-	_ = os.Chtimes(oldFile, oldTime, oldTime)
-	_ = os.Chtimes(other, oldTime, oldTime)
-	cleanupStaleEnvFiles(runDir, time.Hour)
-	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
-		t.Fatal("stale env file not removed")
-	}
-	if _, err := os.Stat(newFile); err != nil {
-		t.Fatal("new env file removed")
-	}
-	if _, err := os.Stat(other); err != nil {
-		t.Fatal("non-env file removed")
-	}
-	// startOrReuseSession validation errors.
-	paths := Paths{DataDir: dir, RunDir: runDir}
-	if _, _, err := startOrReuseSession(ctx, e.tm, paths, "/bin/true", "bad name", dir, "/bin/true", nil, nil); err == nil {
-		t.Fatal("bad --name accepted")
-	}
-	if _, _, err := startOrReuseSession(ctx, e.tm, paths, "relative", "", dir, "/bin/true", nil, nil); err == nil {
-		t.Fatal("relative rcBin accepted")
-	}
-	if _, _, err := startOrReuseSession(ctx, e.tm, paths, "/bin/true", "relcmd", dir, "relative", nil, nil); err == nil {
-		t.Fatal("relative command accepted")
+	if !sessionNameRe.MatchString("ok-name_1") {
+		t.Fatal("valid session name rejected")
 	}
 }
 
@@ -420,13 +356,12 @@ func TestWaitHelpersBoundedWithHangingSocket(t *testing.T) {
 	}
 }
 
-func stubCLIEnv(t *testing.T, e *tmuxTestEnv, tty bool, stdin string) {
+func stubCLIEnv(t *testing.T, e *fakeTestEnv, tty bool, stdin string) {
 	t.Helper()
-	oldTTY, oldStdin, oldTmux := stdinIsTTY, cliStdin, newLocalTmux
+	oldTTY, oldStdin := stdinIsTTY, cliStdin
 	stdinIsTTY = func() bool { return tty }
 	cliStdin = strings.NewReader(stdin)
-	newLocalTmux = func() (*Tmux, error) { return e.tm, nil }
-	t.Cleanup(func() { stdinIsTTY, cliStdin, newLocalTmux = oldTTY, oldStdin, oldTmux })
+	t.Cleanup(func() { stdinIsTTY, cliStdin = oldTTY, oldStdin })
 }
 
 // startKeeperInPaths starts a real keeper (test binary via __keep)
@@ -455,7 +390,7 @@ func startKeeperInPaths(t *testing.T, paths Paths, name, command string, args ..
 }
 
 func TestDiscoverAndListDistinguishShared(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	alpha := startKeeperInPaths(t, paths, "alpha", "/bin/cat")
 	_ = startKeeperInPaths(t, paths, "beta", "/bin/sleep", "30")
@@ -484,7 +419,7 @@ func TestDiscoverAndListDistinguishShared(t *testing.T) {
 }
 
 func TestAttachInteractiveSelection(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	_ = startKeeperInPaths(t, paths, "alpha", "/bin/cat")
 	beta := startKeeperInPaths(t, paths, "beta", "/bin/sleep", "30")
@@ -527,7 +462,7 @@ func TestAttachInteractiveSelection(t *testing.T) {
 }
 
 func TestAttachInteractiveNoSessions(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	stubCLIEnv(t, e, true, "1\n")
 	var out, errOut bytes.Buffer
@@ -558,7 +493,7 @@ func TestLifecycleCommandsRejectExtraArgs(t *testing.T) {
 }
 
 func TestPairQRCode(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	binDir := t.TempDir()
@@ -602,7 +537,7 @@ func TestPairQRCode(t *testing.T) {
 }
 
 func TestPairQRCodeMissing(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	emptyBin := t.TempDir()

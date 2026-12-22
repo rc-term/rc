@@ -160,30 +160,30 @@ func TestStoreShareIdentityPin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta := SessionMeta{SessionID: "$0", Name: "work", PaneID: "%0", Width: 80, Height: 24, Created: 1234, ServerPID: 555}
-	sh, added, err := s.AddShare(tmuxMetaToBackend(meta))
-	if err != nil || !added || sh.SessionID != "$0" || sh.ServerPID != 555 {
+	meta := backendSession{ID: "aaaaaaaaaaaaaaaaaaaaaaaa", Name: "work", Width: 80, Height: 24, Created: 1234, KeeperPID: 555, KeeperStarted: 99}
+	sh, added, err := s.AddShare(meta)
+	if err != nil || !added || sh.SessionID != "aaaaaaaaaaaaaaaaaaaaaaaa" || sh.KeeperPID != 555 {
 		t.Fatalf("AddShare: %+v added=%v err=%v", sh, added, err)
 	}
-	if _, added, err := s.AddShare(tmuxMetaToBackend(meta)); err != nil || added {
+	if _, added, err := s.AddShare(meta); err != nil || added {
 		t.Fatalf("duplicate AddShare added=%v err=%v", added, err)
 	}
-	if !s.MatchShare(tmuxMetaToBackend(meta)) {
+	if !s.MatchShare(meta) {
 		t.Fatal("exact meta did not match")
 	}
 	renamed := meta
 	renamed.Name = "other"
-	if s.MatchShare(tmuxMetaToBackend(renamed)) {
+	if s.MatchShare(renamed) {
 		t.Fatal("renamed session matched share")
 	}
 	reused := meta
-	reused.ServerPID++
-	if s.MatchShare(tmuxMetaToBackend(reused)) {
-		t.Fatal("different tmux server matched share")
+	reused.KeeperPID++
+	if s.MatchShare(reused) {
+		t.Fatal("different keeper matched share")
 	}
 	recreated := meta
 	recreated.Created++
-	if s.MatchShare(tmuxMetaToBackend(recreated)) {
+	if s.MatchShare(recreated) {
 		t.Fatal("recreated session matched share")
 	}
 	// Reload persistence.
@@ -191,21 +191,21 @@ func TestStoreShareIdentityPin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s2.MatchShare(tmuxMetaToBackend(meta)) {
+	if !s2.MatchShare(meta) {
 		t.Fatal("share not persisted")
 	}
-	if _, _, err := s2.AddShare(tmuxMetaToBackend(renamed)); err != nil {
+	if _, _, err := s2.AddShare(renamed); err != nil {
 		t.Fatal(err)
 	}
-	if s2.MatchShare(tmuxMetaToBackend(meta)) || !s2.MatchShare(tmuxMetaToBackend(SessionMeta{SessionID: renamed.SessionID, Name: renamed.Name, Created: renamed.Created, ServerPID: renamed.ServerPID})) {
+	if s2.MatchShare(meta) || !s2.MatchShare(renamed) {
 		t.Fatal("replaced share identity mismatch")
 	}
 	// Add another name, remove by name/id.
-	m2 := SessionMeta{SessionID: "$1", Name: "two", Created: 44, ServerPID: 555}
-	if _, _, err := s2.AddShare(tmuxMetaToBackend(m2)); err != nil {
+	m2 := backendSession{ID: "bbbbbbbbbbbbbbbbbbbbbbbb", Name: "two", Created: 44, KeeperPID: 555, KeeperStarted: 99}
+	if _, _, err := s2.AddShare(m2); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s2.RemoveShare("$1"); err != nil || n != 1 {
+	if n, err := s2.RemoveShare("bbbbbbbbbbbbbbbbbbbbbbbb"); err != nil || n != 1 {
 		t.Fatalf("RemoveShare id n=%d err=%v", n, err)
 	}
 	if n, err := s2.RemoveShare(renamed.Name); err != nil || n != 1 {
@@ -415,8 +415,8 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta := SessionMeta{SessionID: "$0", Name: "work", Created: 100, ServerPID: 200}
-	if _, _, err := s.AddShare(tmuxMetaToBackend(meta)); err != nil {
+	meta := backendSession{ID: "cccccccccccccccccccccccc", Name: "work", Created: 100, KeeperPID: 200, KeeperStarted: 7}
+	if _, _, err := s.AddShare(meta); err != nil {
 		t.Fatal(err)
 	}
 	// Make the state directory read-only so atomic persistence fails.
@@ -431,20 +431,20 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if got, err := s.Authenticate(raw); err != nil || got.ID != dev.ID {
 		t.Fatalf("failed Revoke changed live auth: %+v err=%v", got, err)
 	}
-	newMeta := SessionMeta{SessionID: "$1", Name: "new", Created: 101, ServerPID: 200}
-	if _, added, err := s.AddShare(tmuxMetaToBackend(newMeta)); err == nil || added {
+	newMeta := backendSession{ID: "dddddddddddddddddddddddd", Name: "new", Created: 101, KeeperPID: 200, KeeperStarted: 7}
+	if _, added, err := s.AddShare(newMeta); err == nil || added {
 		t.Fatalf("AddShare on unwritable state added=%v err=%v", added, err)
 	}
-	if s.MatchShare(tmuxMetaToBackend(newMeta)) {
+	if s.MatchShare(newMeta) {
 		t.Fatal("failed AddShare became active in memory")
 	}
-	if !s.MatchShare(tmuxMetaToBackend(meta)) {
+	if !s.MatchShare(meta) {
 		t.Fatal("failed AddShare removed the prior share")
 	}
 	if _, err := s.RemoveShare("work"); err == nil {
 		t.Fatal("RemoveShare succeeded on unwritable state")
 	}
-	if !s.MatchShare(tmuxMetaToBackend(meta)) {
+	if !s.MatchShare(meta) {
 		t.Fatal("failed RemoveShare removed the share in memory")
 	}
 	if _, _, err := s.Off(); err == nil {
@@ -453,7 +453,7 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if _, err := s.Authenticate(raw); err != nil {
 		t.Fatalf("failed Off changed live auth: %v", err)
 	}
-	if !s.MatchShare(tmuxMetaToBackend(meta)) {
+	if !s.MatchShare(meta) {
 		t.Fatal("failed Off changed shares in memory")
 	}
 	// On-disk state still contains both device and share.
@@ -464,7 +464,7 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if _, err := reloaded.Authenticate(raw); err != nil {
 		t.Fatalf("on-disk state diverged after failed mutations: %v", err)
 	}
-	if !reloaded.MatchShare(tmuxMetaToBackend(meta)) {
+	if !reloaded.MatchShare(meta) {
 		t.Fatal("on-disk share missing after failed mutations")
 	}
 
@@ -479,7 +479,7 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if _, err := s.Authenticate(raw); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("device still authenticates after Off: %v", err)
 	}
-	if s.MatchShare(tmuxMetaToBackend(meta)) {
+	if s.MatchShare(meta) {
 		t.Fatal("share still matches after Off")
 	}
 	reloaded2, err := NewStore(path, time.Hour)
@@ -489,7 +489,7 @@ func TestStoreMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	if _, err := reloaded2.Authenticate(raw); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("device resurrected after persisted Off: %v", err)
 	}
-	if reloaded2.MatchShare(tmuxMetaToBackend(meta)) {
+	if reloaded2.MatchShare(meta) {
 		t.Fatal("share resurrected after persisted Off")
 	}
 }

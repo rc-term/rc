@@ -7,32 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 )
-
-var sessionNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$`)
-
-func sanitizeSessionBase(base string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(base) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	s := strings.Trim(b.String(), "-_")
-	if s == "" {
-		s = "session"
-	}
-	if len(s) > 36 {
-		s = s[:36]
-	}
-	return s
-}
 
 func (t *Tmux) SessionManaged(ctx context.Context, sessionID string) (bool, error) {
 	if !sessionIDRe.MatchString(sessionID) {
@@ -145,38 +122,6 @@ func (t *Tmux) AttachSession(sessionID string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
-}
-
-func encodeEnv(env []string) ([]byte, error) {
-	var b strings.Builder
-	for _, kv := range env {
-		key, _, ok := strings.Cut(kv, "=")
-		if !ok || key == "" || strings.ContainsRune(kv, 0) || hasControl(key) || strings.ContainsAny(key, "= \t\r\n") {
-			continue
-		}
-		b.WriteString(kv)
-		b.WriteByte(0)
-	}
-	return []byte(b.String()), nil
-}
-
-func decodeEnv(data []byte) ([]string, error) {
-	if len(data) > 4<<20 {
-		return nil, errors.New("environment snapshot too large")
-	}
-	parts := strings.Split(string(data), "\x00")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p == "" {
-			continue
-		}
-		key, _, ok := strings.Cut(p, "=")
-		if !ok || key == "" || strings.ContainsAny(key, "= \t\r\n") || hasControl(key) {
-			return nil, errors.New("invalid environment entry")
-		}
-		out = append(out, p)
-	}
-	return out, nil
 }
 
 func mergePaneEnv(fileEnv []string, lookup func(string) (string, bool)) []string {

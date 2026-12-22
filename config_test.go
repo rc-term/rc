@@ -346,7 +346,7 @@ func TestConfigureSetupLANMode(t *testing.T) {
 }
 
 func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","reverse_proxy":true,"device_ttl_days":3650,"max_lines":2000,"max_bytes":262144,"max_clients":8,"max_connections":64,"poll_interval":"350ms"}`)
 	if err := os.WriteFile(paths.Config, legacy, 0o600); err != nil {

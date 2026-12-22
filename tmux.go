@@ -22,17 +22,11 @@ const (
 )
 
 var (
-	sessionIDRe = regexp.MustCompile(`^\$[0-9]+$`)
-	paneIDRe    = regexp.MustCompile(`^%[0-9]+$`)
-	bufferSeq   atomic.Uint64
+	paneIDRe  = regexp.MustCompile(`^%[0-9]+$`)
+	bufferSeq atomic.Uint64
 )
 
-var (
-	errNotFound          = errors.New("tmux target not found")
-	errInvalidID         = errors.New("invalid tmux id")
-	errInvalidKey        = errors.New("invalid key")
-	errCopyModeSelection = errors.New("tmux copy mode with active selection")
-)
+var errCopyModeSelection = errors.New("tmux copy mode with active selection")
 
 // Tmux is a thin, argv-only wrapper around the tmux binary. It never invokes a
 // shell and never changes session lifecycle or window dimensions.
@@ -565,22 +559,6 @@ func (t *Tmux) Paste(ctx context.Context, paneID, text string) error {
 		cancel()
 	}
 	return err
-}
-
-var keyNames = map[string]string{
-	"enter":  "Enter",
-	"escape": "Escape",
-	"ctrl-c": "C-c",
-	"tab":    "Tab",
-	"up":     "Up",
-	"down":   "Down",
-	"left":   "Left",
-	"right":  "Right",
-}
-
-func ValidKey(key string) bool {
-	_, ok := keyNames[key]
-	return ok
 }
 
 func (t *Tmux) SendKey(ctx context.Context, paneID, key string) error {

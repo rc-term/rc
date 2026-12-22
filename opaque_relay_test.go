@@ -142,7 +142,7 @@ func (p *recordingProxy) bytes() []byte {
 // proves an active relay cannot modify the stream undetected (TLS record
 // authentication rejects it).
 func TestOpaqueRelaySeesOnlyCiphertext(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "relaycanary", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"relaycanary"}, func(c *Config) {
 		c.RequirePoP = true

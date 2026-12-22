@@ -517,7 +517,7 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeMethodNotAllowed(w, http.MethodGet)
 				return
 			}
-			if !sessionIDRe.MatchString(id) {
+			if !validBackendSessionID(id) {
 				writeError(w, http.StatusBadRequest, "invalid session id")
 				return
 			}
@@ -535,7 +535,7 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !s.checkMutation(w, r) {
 				return
 			}
-			if !sessionIDRe.MatchString(id) {
+			if !validBackendSessionID(id) {
 				writeError(w, http.StatusBadRequest, "invalid session id")
 				return
 			}
@@ -938,9 +938,7 @@ func (s *WebServer) sessionErrorStatus(err error) (int, string) {
 		return http.StatusConflict, "local terminal attached; remote input refused"
 	case errors.Is(err, errKeeperIncompatible):
 		return http.StatusConflict, "incompatible keeper protocol; session left running"
-	case errors.Is(err, errCopyModeSelection):
-		return http.StatusConflict, "pane is in tmux copy mode with an active selection"
-	case errors.Is(err, errForbidden), errors.Is(err, errNotFound):
+	case errors.Is(err, errForbidden), errors.Is(err, errNotFound), errors.Is(err, errSessionNotFound):
 		return http.StatusNotFound, "session not found"
 	case errors.Is(err, errInvalidID):
 		return http.StatusBadRequest, "invalid session id"

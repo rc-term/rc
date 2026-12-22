@@ -60,7 +60,7 @@ func TestPairJSAlgMatchesGo(t *testing.T) {
 }
 
 func TestLastSeenRecordedOnlyAfterPoP(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	priv, pub := testDeviceKey(t)
 	f := newWebFixture(t, e, nil, func(c *Config) { c.RequirePoP = true })
 	capability, secret, _, err := f.store.CreateEnrollment()
@@ -105,7 +105,7 @@ func TestLastSeenRecordedOnlyAfterPoP(t *testing.T) {
 }
 
 func TestPoPRejectsMismatchedProtoVersionAndAlg(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	priv, pub := testDeviceKey(t)
 	f := newWebFixture(t, e, nil, func(c *Config) { c.RequirePoP = true })
 	// Replace the fixture's keyless device with a keyed one.
@@ -206,7 +206,7 @@ func cookieFromHdr(t *testing.T, hdr http.Header) string {
 }
 
 func TestPoPEnrollmentBindsKeyAndSignsResponse(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	_, macPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -283,7 +283,7 @@ func TestPoPEnrollmentBindsKeyAndSignsResponse(t *testing.T) {
 }
 
 func TestPoPRequiredWhenDeviceKeyBound(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	priv, pubkey := testDeviceKey(t)
 	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
@@ -319,7 +319,7 @@ func TestPoPRequiredWhenDeviceKeyBound(t *testing.T) {
 }
 
 func TestPoPRequireModeRejectsPubkeylessDevices(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, func(c *Config) { c.RequirePoP = true })
 
 	// Enrollment without pubkey: generic 404, not consumed — same link then
@@ -347,7 +347,7 @@ func TestPoPRequireModeRejectsPubkeylessDevices(t *testing.T) {
 }
 
 func TestPoPChallengeStoreSemantics(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	nonce, _, err := f.web.issuePoPChallenge("dev-1")
 	if err != nil {
@@ -424,7 +424,7 @@ func TestMacIdentityLoadOrCreate(t *testing.T) {
 }
 
 func TestPoPTamperRejected(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	priv, pubkey := testDeviceKey(t)
 	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
@@ -469,7 +469,7 @@ func TestPoPTamperRejected(t *testing.T) {
 }
 
 func TestPoPChallengeRateLimitIsPerDevice(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	_, attackerPub := testDeviceKey(t)
 	_, victimPub := testDeviceKey(t)
@@ -511,7 +511,7 @@ func TestPoPChallengeRateLimitIsPerDevice(t *testing.T) {
 // over the decoded form must verify against encoded requests — and must
 // not verify against a different encoded ID.
 func TestPoPEncodedPathAccepted(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	priv, pubkey := testDeviceKey(t)
 	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
@@ -538,7 +538,7 @@ func TestPoPEncodedPathAccepted(t *testing.T) {
 }
 
 func TestPoPOversizedBodyReturns413(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	priv, pubkey := testDeviceKey(t)
 	status, hdr, _ := enrollWithPubkey(t, f, pubkey)
@@ -555,7 +555,7 @@ func TestPoPOversizedBodyReturns413(t *testing.T) {
 }
 
 func TestPoPEnrollmentRejectsNonCanonicalPubkey(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	_, pubkey := testDeviceKey(t)
 	capability, code, _, err := f.store.CreateEnrollment()
@@ -583,7 +583,7 @@ func TestPoPEnrollmentRejectsNonCanonicalPubkey(t *testing.T) {
 // must not starve other devices: challenge issuance is exempt from the
 // shared global limiter (its per-device limiter still applies).
 func TestPoPChallengeExemptFromGlobalAPILimiter(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	_, attackerPub := testDeviceKey(t)
 	_, victimPub := testDeviceKey(t)

@@ -8,8 +8,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+)
+
+// sessionIDRe also accepts legacy tmux-style ids ("$12") so state
+// files written before the native runtime still load; such shares
+// simply never resolve (fail closed) and are cleared by `rc off`.
+var sessionIDRe = regexp.MustCompile(`^\$[0-9]+$`)
+
+var (
+	errNotFound   = errors.New("session not found")
+	errInvalidID  = errors.New("invalid session id")
+	errInvalidKey = errors.New("invalid key")
 )
 
 const defaultBackendTimeout = 5 * time.Second

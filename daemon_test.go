@@ -45,9 +45,9 @@ func testDaemonConfig(port int) Config {
 	return cfg
 }
 
-func startTestDaemon(t *testing.T, e *tmuxTestEnv, paths Paths, cfg Config) *Daemon {
+func startTestDaemon(t *testing.T, e *fakeTestEnv, paths Paths, cfg Config) *Daemon {
 	t.Helper()
-	d, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("newDaemon: %v", err)
 	}
@@ -63,7 +63,7 @@ func startTestDaemon(t *testing.T, e *tmuxTestEnv, paths Paths, cfg Config) *Dae
 }
 
 func TestDaemonAdminLifecycle(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "work", 100, 30, "/bin/sh", "-c", `printf "READY\n"; exec cat`)
 	waitCapture(t, e, sid, "READY")
 	paths := testDaemonPaths(t)
@@ -97,7 +97,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	}
 
 	// Second daemon on same data dir fails and does not disturb first.
-	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if err := admin.do(http.MethodGet, "/admin/sessions", nil, &listResp); err != nil || len(listResp.Sessions) != 0 {
 		t.Fatalf("shares after off: %+v err=%v", listResp.Sessions, err)
 	}
-	if _, err := e.tm.SessionMeta(context.Background(), sid); err != nil {
+	if _, err := e.fake.Meta(context.Background(), sid); err != nil {
 		t.Fatalf("tmux session lost after off: %v", err)
 	}
 	// Stop removes socket and preserves tmux session.
@@ -260,7 +260,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if _, err := os.Lstat(paths.Socket); !os.IsNotExist(err) {
 		t.Fatalf("socket not removed: %v", err)
 	}
-	meta, err := e.tm.SessionMeta(context.Background(), sid)
+	meta, err := e.fake.Meta(context.Background(), sid)
 	if err != nil || meta.Width != 100 || meta.Height != 30 {
 		t.Fatalf("tmux session changed/lost after daemon stop: %+v err=%v", meta, err)
 	}
@@ -270,7 +270,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 }
 
 func TestAdminAttachPIDAndErrors(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "pidwork", 80, 12, "/bin/sleep", "30")
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
@@ -279,10 +279,13 @@ func TestAdminAttachPIDAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, _ := e.raw("list-panes", "-t", sid, "-F", "#{pane_pid}")
-	panePID, _ := strconv.Atoi(strings.TrimSpace(out))
+	fakeMeta, err := e.fake.Meta(context.Background(), sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panePID := fakeMeta.ChildPID
 	if panePID <= 1 {
-		t.Fatalf("pane pid not found: %q", out)
+		t.Fatalf("child pid not found: %d", panePID)
 	}
 	var sr AdminShareResponse
 	if err := admin.do(http.MethodPost, "/admin/share", map[string]int{"pid": panePID}, &sr); err != nil {
@@ -367,7 +370,7 @@ func TestAdminSocketClientSafetyAndStale(t *testing.T) {
 	ul2 := ln2.(*net.UnixListener)
 	ul2.SetUnlinkOnClose(false)
 	_ = ln2.Close()
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "stale", 80, 12, "/bin/cat")
 	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	if _, err := newAdminClient(paths); err != nil {
@@ -381,7 +384,7 @@ func TestAdminSocketClientSafetyAndStale(t *testing.T) {
 }
 
 func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "persist", 95, 25, "/bin/cat")
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
@@ -389,7 +392,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	d1, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d1, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +441,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	// Restart daemon on same data/config; tmux session never touched.
 	// The Mac identity file (paths.MacIdentity) must persist across restart
 	// so previously pinned pairings keep verifying.
-	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("restart newDaemon: %v", err)
 	}
@@ -464,14 +467,14 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(data), sid) {
 		t.Fatalf("device/share not preserved across restart: %d %s", resp.StatusCode, data)
 	}
-	meta, err := e.tm.SessionMeta(context.Background(), sid)
+	meta, err := e.fake.Meta(context.Background(), sid)
 	if err != nil || meta.Width != 95 || meta.Height != 25 {
 		t.Fatalf("tmux session changed after daemon restart: %+v err=%v", meta, err)
 	}
 }
 
 func TestDaemonAttachAndUnshareCommands(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "cliwork", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
 	startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
@@ -496,7 +499,7 @@ func TestDaemonAttachAndUnshareCommands(t *testing.T) {
 }
 
 func TestAdminExactShareIdentity(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "race", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
 	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
@@ -504,24 +507,25 @@ func TestAdminExactShareIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta, err := e.tm.ResolveSessionName(context.Background(), "race")
+	meta, err := e.fake.ResolveSelector(context.Background(), "race")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var resp AdminShareResponse
 	exact := map[string]any{
-		"session_id": meta.SessionID,
-		"name":       meta.Name,
-		"created":    meta.Created,
-		"server_pid": meta.ServerPID,
+		"session_id":     meta.ID,
+		"name":           meta.Name,
+		"created":        meta.Created,
+		"keeper_pid":     meta.KeeperPID,
+		"keeper_started": meta.KeeperStarted,
 	}
 	if err := admin.do(http.MethodPost, "/admin/share", exact, &resp); err != nil || !resp.Added {
 		t.Fatalf("exact share: %+v err=%v", resp, err)
 	}
 	// Simulate identity replacement with the same session name.
-	e.mustRaw(t, "kill-session", "-t", sid)
+	e.fake.Remove(sid)
 	newID := e.startSession(t, "race", 80, 12, "/bin/cat")
-	newMeta, err := e.tm.ResolveSessionName(context.Background(), "race")
+	newMeta, err := e.fake.ResolveSelector(context.Background(), "race")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,40 +533,42 @@ func TestAdminExactShareIdentity(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/share", exact, nil); err == nil {
 		t.Fatal("exact share of replaced session unexpectedly succeeded")
 	}
-	if d.store.MatchShare(tmuxMetaToBackend(newMeta)) {
+	if d.store.MatchShare(newMeta) {
 		t.Fatal("replacement session was shared by stale identity")
 	}
 	// Mismatched identity for the current session is rejected.
 	bad := map[string]any{
-		"session_id": newMeta.SessionID,
-		"name":       newMeta.Name,
-		"created":    newMeta.Created + 1,
-		"server_pid": newMeta.ServerPID,
+		"session_id":     newMeta.ID,
+		"name":           newMeta.Name,
+		"created":        newMeta.Created + 1,
+		"keeper_pid":     newMeta.KeeperPID,
+		"keeper_started": newMeta.KeeperStarted,
 	}
 	if err := admin.do(http.MethodPost, "/admin/share", bad, nil); err == nil || !strings.Contains(err.Error(), "identity changed") {
 		t.Fatalf("mismatched exact share error = %v", err)
 	}
 	good := map[string]any{
-		"session_id": newMeta.SessionID,
-		"name":       newMeta.Name,
-		"created":    newMeta.Created,
-		"server_pid": newMeta.ServerPID,
+		"session_id":     newMeta.ID,
+		"name":           newMeta.Name,
+		"created":        newMeta.Created,
+		"keeper_pid":     newMeta.KeeperPID,
+		"keeper_started": newMeta.KeeperStarted,
 	}
 	if err := admin.do(http.MethodPost, "/admin/share", good, &resp); err != nil || !resp.Added {
 		t.Fatalf("exact share new identity: %+v err=%v", resp, err)
 	}
 	// Partial exact identity is rejected.
-	partial := map[string]any{"session_id": newMeta.SessionID, "name": newMeta.Name}
+	partial := map[string]any{"session_id": newMeta.ID, "name": newMeta.Name}
 	if err := admin.do(http.MethodPost, "/admin/share", partial, nil); err == nil {
 		t.Fatal("partial exact identity accepted")
 	}
 }
 
 func TestDaemonStopBoundedWithStalledPoll(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "stall", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
-	d, err := newDaemon(paths, testDaemonConfig(freeTCPPort(t)), &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, testDaemonConfig(freeTCPPort(t)), &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,13 +616,13 @@ func TestDaemonStopBoundedWithStalledPoll(t *testing.T) {
 }
 
 func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "locktest", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
 	badPaths := paths
 	badPaths.Socket = filepath.Join(paths.DataDir, "missing-parent", "rc.sock")
-	d1, err := newDaemon(badPaths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d1, err := newDaemon(badPaths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +633,7 @@ func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
 		t.Fatalf("failed Start leaked daemon lock: held=%v err=%v", held, err)
 	}
 	// Same data dir can start on a retry / new daemon immediately.
-	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
+	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,7 +648,7 @@ func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
 }
 
 func TestDaemonStopFlushesBeforeUnlock(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "stopflush", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
 	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
@@ -695,7 +701,7 @@ func TestDaemonStopFlushesBeforeUnlock(t *testing.T) {
 func TestAdminErrorDetailNotOpaque(t *testing.T) {
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
-	d, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: &Tmux{Bin: "/bin/false"}}, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, cfg, &daemonDeps{backend: &FakeBackend{ListErr: errors.New("backend unavailable")}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +725,7 @@ func TestAdminErrorDetailNotOpaque(t *testing.T) {
 }
 
 func TestDaemonPairMaxDevicesReplace(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
@@ -804,7 +810,7 @@ func TestDaemonPairMaxDevicesReplace(t *testing.T) {
 }
 
 func TestDaemonPairReplaceExcessDevices(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
@@ -880,7 +886,7 @@ func dialRetry(t *testing.T, addr string) net.Conn {
 // Exposure never survives a daemon restart: the gate starts off and
 // the underlying socket stays closed until `rc expose on` again.
 func TestExposureDoesNotSurviveRestart(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
@@ -918,7 +924,7 @@ func TestExposureDoesNotSurviveRestart(t *testing.T) {
 // slip through on the cleared flag), and in-flight writes drain before
 // an exposure transition returns.
 func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "gatecat", 80, 12, "/bin/sh", "-c", "exec cat")
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
@@ -934,11 +940,11 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	d := startTestDaemon(t, e, paths, cfg)
 	// Share the fixture session through the store directly (the
 	// daemon's tmux handle is the same test env).
-	meta, err := e.tm.ResolveSessionName(context.Background(), "gatecat")
+	meta, err := e.fake.ResolveSelector(context.Background(), "gatecat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := d.store.AddShare(tmuxMetaToBackend(meta)); err != nil {
+	if _, _, err := d.store.AddShare(meta); err != nil {
 		t.Fatal(err)
 	}
 	_ = sid
@@ -1172,7 +1178,7 @@ func TestGatedListenerServeSurvivesToggleStorm(t *testing.T) {
 }
 
 func TestTLSListenGatedByExposure(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
@@ -1309,7 +1315,7 @@ func TestGatedListenerNoSurvivorAfterOff(t *testing.T) {
 }
 
 func TestDaemonExposeTTL(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	directPort := freeTCPPort(t)
@@ -1523,7 +1529,7 @@ func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, htt
 }
 
 func TestDaemonDirectListenExposeGate(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	directPort := freeTCPPort(t)
@@ -1663,7 +1669,7 @@ func TestSetExposureNegativeTTL(t *testing.T) {
 // rc off is the emergency stop: it must close direct exposure (and
 // with it live direct connections), not only devices and shares.
 func TestAdminOffDisablesDirectExposure(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	directPort := freeTCPPort(t)
@@ -1712,7 +1718,7 @@ func TestAdminOffDisablesDirectExposure(t *testing.T) {
 // no non-Secure cookie path. Local administration stays on the
 // Unix socket (covered by the admin lifecycle tests).
 func TestPlainHTTPNotBoundWhenRemoteTLSConfigured(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
@@ -1737,7 +1743,7 @@ func TestPlainHTTPNotBoundWhenRemoteTLSConfigured(t *testing.T) {
 
 // The public connection budget still bounds a tls_listen flood.
 func TestTLSListenFloodBounded(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
@@ -1773,7 +1779,7 @@ func TestTLSListenFloodBounded(t *testing.T) {
 // pair --replace must invalidate earlier pending enrollments so
 // they cannot seize the freed single-owner slot.
 func TestPairReplaceClearsPriorPendingEnrollments(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
 	cfg.MaxDevices = 1
@@ -1834,7 +1840,7 @@ func TestPairReplaceClearsPriorPendingEnrollments(t *testing.T) {
 // Stop invalidates the exposure generation so a late watchdog
 // tick (or TTL timer) can never act on a stopped daemon.
 func TestDaemonStopBumpsExposureGeneration(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
 	d.mu.Lock()

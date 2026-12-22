@@ -10,19 +10,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
 
-type tmuxTestEnv struct {
-	bin string
-	dir string
-	env []string
-	tm  *Tmux
+// fakeTestEnv replaces the old tmux-backed fixture: sessions are
+// in-memory FakeBackend entries (echo semantics, keeper-style tail
+// truncation). Tests needing a real process use startKeeperInPaths.
+type fakeTestEnv struct {
+	dir  string
+	fake *FakeBackend
 }
 
 func TestMain(m *testing.M) {
@@ -66,12 +66,8 @@ func filterEnv(env []string, drop ...string) []string {
 	return out
 }
 
-func newTmuxTestEnv(t *testing.T) *tmuxTestEnv {
+func newFakeTestEnv(t *testing.T) *fakeTestEnv {
 	t.Helper()
-	bin, err := exec.LookPath("tmux")
-	if err != nil {
-		t.Skip("tmux not installed")
-	}
 	dir, err := os.MkdirTemp("/tmp", "rc-tmp-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -79,83 +75,62 @@ func newTmuxTestEnv(t *testing.T) *tmuxTestEnv {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatalf("Chmod tempdir: %v", err)
 	}
-	env := filterEnv(os.Environ(), "TMUX", "TMUX_PANE", "TMUX_TMPDIR")
-	env = append(env, "TMUX_TMPDIR="+dir, "SHELL=/bin/sh", "TERM=xterm-256color")
-	e := &tmuxTestEnv{bin: bin, dir: dir, env: env}
-	e.tm = &Tmux{Bin: bin, Env: env, Timeout: 3 * time.Second}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, e.bin, "-f", "/dev/null", "kill-server")
-		cmd.Env = e.env
-		_ = cmd.Run()
-		_ = os.RemoveAll(dir)
-	})
+	e := &fakeTestEnv{dir: dir, fake: NewFakeBackend()}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return e
 }
 
-func (e *tmuxTestEnv) raw(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	full := append([]string{"-f", "/dev/null"}, args...)
-	cmd := exec.CommandContext(ctx, e.bin, full...)
-	cmd.Env = e.env
-	cmd.Dir = e.dir
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+var printfInitialRe = regexp.MustCompile(`printf "([^"]*)\\n"`)
+
+// startSession registers a fake session. The command is not run;
+// the only honored effect is a leading `printf "TEXT\n"` in a shell
+// command, which becomes the initial scrollback (tests using real
+// commands go through startKeeperInPaths instead).
+func (e *fakeTestEnv) startSession(t *testing.T, name string, width, height int, command ...string) string {
+	t.Helper()
+	initial := ""
+	if joined := strings.Join(command, " "); printfInitialRe.MatchString(joined) {
+		initial = printfInitialRe.FindStringSubmatch(joined)[1] + "\n"
+	}
+	meta := e.fake.AddSession(name, width, height, initial, command...)
+	return meta.ID
 }
 
-func (e *tmuxTestEnv) mustRaw(t *testing.T, args ...string) string {
+func (e *fakeTestEnv) resolveID(t *testing.T, target string) string {
 	t.Helper()
-	out, err := e.raw(args...)
+	meta, err := e.fake.ResolveSelector(context.Background(), target)
 	if err != nil {
-		t.Fatalf("tmux %v: %v: %s", args, err, out)
+		t.Fatalf("resolve %q: %v", target, err)
 	}
-	return out
+	return meta.ID
 }
 
-func (e *tmuxTestEnv) startSession(t *testing.T, name string, width, height int, command ...string) string {
+func (e *fakeTestEnv) sessionID(t *testing.T, name string) string {
 	t.Helper()
-	args := []string{"new-session", "-d", "-s", name, "-x", strconv.Itoa(width), "-y", strconv.Itoa(height)}
-	args = append(args, command...)
-	e.mustRaw(t, args...)
-	out := e.mustRaw(t, "list-sessions", "-F", "#{session_id}\t#{session_name}")
-	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-		id, n, ok := strings.Cut(line, "\t")
-		if ok && n == name {
-			return id
-		}
+	return e.resolveID(t, name)
+}
+
+func (e *fakeTestEnv) sendLiteral(t *testing.T, target, text string) {
+	t.Helper()
+	if err := e.fake.PasteText(context.Background(), e.resolveID(t, target), text); err != nil {
+		t.Fatalf("sendLiteral: %v", err)
 	}
-	t.Fatalf("session %q not found after create: %s", name, out)
-	return ""
 }
 
-func (e *tmuxTestEnv) sessionID(t *testing.T, name string) string {
+func (e *fakeTestEnv) sendKey(t *testing.T, target, key string) {
 	t.Helper()
-	out := e.mustRaw(t, "list-sessions", "-F", "#{session_id}\t#{session_name}")
-	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-		id, n, ok := strings.Cut(line, "\t")
-		if ok && n == name {
-			return id
-		}
+	if err := e.fake.SendKey(context.Background(), e.resolveID(t, target), strings.ToLower(key)); err != nil {
+		t.Fatalf("sendKey: %v", err)
 	}
-	t.Fatalf("session %q not found", name)
-	return ""
 }
 
-func (e *tmuxTestEnv) sendLiteral(t *testing.T, target, text string) {
+func (e *fakeTestEnv) capture(t *testing.T, target string) string {
 	t.Helper()
-	e.mustRaw(t, "send-keys", "-t", target, "-l", text)
-}
-
-func (e *tmuxTestEnv) sendKey(t *testing.T, target, key string) {
-	t.Helper()
-	e.mustRaw(t, "send-keys", "-t", target, key)
-}
-
-func (e *tmuxTestEnv) capture(t *testing.T, target string) string {
-	t.Helper()
-	return e.mustRaw(t, "capture-pane", "-p", "-t", target, "-S", "-500")
+	snap, err := e.fake.Snapshot(context.Background(), e.resolveID(t, target), 5000, 1<<20)
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	return snap.Text
 }
 
 func waitFor(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
@@ -170,7 +145,7 @@ func waitFor(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
 	t.Fatalf("timed out waiting for %s", msg)
 }
 
-func waitCapture(t *testing.T, e *tmuxTestEnv, target, substring string) {
+func waitCapture(t *testing.T, e *fakeTestEnv, target, substring string) {
 	t.Helper()
 	waitFor(t, 3*time.Second, func() bool {
 		return strings.Contains(e.capture(t, target), substring)
@@ -181,7 +156,7 @@ type webFixture struct {
 	web     *WebServer
 	ts      *httptest.Server
 	store   *Store
-	tm      *Tmux
+	fake    *FakeBackend
 	dir     string
 	paths   Paths
 	device  Device
@@ -190,7 +165,7 @@ type webFixture struct {
 	baseURL string
 }
 
-func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*Config)) *webFixture {
+func newWebFixture(t *testing.T, e *fakeTestEnv, shareNames []string, mod func(*Config)) *webFixture {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -220,11 +195,11 @@ func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*
 		t.Fatalf("NewStore: %v", err)
 	}
 	for _, name := range shareNames {
-		meta, err := e.tm.ResolveSessionName(context.Background(), name)
+		meta, err := e.fake.ResolveSelector(context.Background(), name)
 		if err != nil {
 			t.Fatalf("resolve share %q: %v", name, err)
 		}
-		if _, _, err := store.AddShare(tmuxMetaToBackend(meta)); err != nil {
+		if _, _, err := store.AddShare(meta); err != nil {
 			t.Fatalf("add share %q: %v", name, err)
 		}
 	}
@@ -236,13 +211,13 @@ func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*
 	if err != nil {
 		t.Fatalf("ConsumeEnrollment: %v", err)
 	}
-	web, err := NewWebServer(WebOptions{Config: cfg, Backend: &TmuxBackend{Tm: e.tm}, Store: store, Logger: log.New(io.Discard, "", 0)})
+	web, err := NewWebServer(WebOptions{Config: cfg, Backend: e.fake, Store: store, Logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("NewWebServer: %v", err)
 	}
 	ts := httptest.NewServer(web)
 	f := &webFixture{
-		web: web, ts: ts, store: store, tm: e.tm, dir: dir, paths: paths,
+		web: web, ts: ts, store: store, fake: e.fake, dir: dir, paths: paths,
 		device: device, token: rawToken, client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, baseURL: ts.URL,
 	}
 	t.Cleanup(func() {
@@ -315,7 +290,7 @@ func (f *webFixture) sessionURL(id, action string) string {
 	return f.baseURL + "/api/sessions/" + url.PathEscape(id) + "/" + action
 }
 
-func newTestServer(t *testing.T, e *tmuxTestEnv, shares []string, mod func(*Config)) (*WebServer, *httptest.Server) {
+func newTestServer(t *testing.T, e *fakeTestEnv, shares []string, mod func(*Config)) (*WebServer, *httptest.Server) {
 	t.Helper()
 	f := newWebFixture(t, e, shares, mod)
 	return f.web, f.ts

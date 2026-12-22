@@ -25,7 +25,7 @@ func cookieHeader(token string) string {
 }
 
 func TestStaticAssetsAndHeaders(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -174,7 +174,7 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 }
 
 func TestAuthEnrollmentAndSessions(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "shared", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"shared"}, nil)
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -329,7 +329,7 @@ func TestAuthEnrollmentAndSessions(t *testing.T) {
 }
 
 func TestAuthFailureRateLimit(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	_ = e.startSession(t, "shared", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"shared"}, nil)
 	last := 0
@@ -351,7 +351,7 @@ func TestAuthFailureRateLimit(t *testing.T) {
 }
 
 func TestEnrollmentRateLimit(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	capability, _, _, err := f.store.CreateEnrollment()
 	if err != nil {
@@ -373,7 +373,7 @@ func TestEnrollmentRateLimit(t *testing.T) {
 // limiter, so unauthenticated probing must not exhaust the bucket that a
 // legitimate pairing depends on.
 func TestBogusEnrollmentsDoNotConsumeRateBucket(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	for i := 0; i < enrollRateLimit+5; i++ {
 		status, _, body := f.post("/enroll/bogus-capability-"+strings.Repeat("x", 20), `{"code":"bogus","name":"x"}`,
@@ -395,7 +395,7 @@ func TestBogusEnrollmentsDoNotConsumeRateBucket(t *testing.T) {
 }
 
 func TestHostOriginCSRFAndValidation(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "shared", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"shared"}, nil)
 
@@ -498,7 +498,7 @@ func (f *webFixture) sessionURLPath(id, action string) string {
 }
 
 func TestSessionsIsolationRenameAndReuse(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sharedID := e.startSession(t, "shared", 80, 12, "/bin/cat")
 	privateID := e.startSession(t, "private", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"shared"}, nil)
@@ -536,7 +536,7 @@ func TestSessionsIsolationRenameAndReuse(t *testing.T) {
 	}
 
 	// Renaming the shared session revokes access (identity is pinned).
-	e.mustRaw(t, "rename-session", "-t", sharedID, "secret")
+	e.fake.Rename(sharedID, "secret")
 	if status, _, _ := f.get(f.sessionURLPath(sharedID, "snapshot"), nil); status != 404 {
 		t.Fatalf("renamed session still accessible: %d", status)
 	}
@@ -559,11 +559,11 @@ func TestSessionsIsolationRenameAndReuse(t *testing.T) {
 		t.Fatalf("identity-reused session accessible: %d", status)
 	}
 	// Explicit re-share grants access to the new identity.
-	meta, err := e.tm.ResolveSessionName(context.Background(), "shared")
+	meta, err := e.fake.ResolveSelector(context.Background(), "shared")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.store.AddShare(tmuxMetaToBackend(meta)); err != nil {
+	if _, _, err := f.store.AddShare(meta); err != nil {
 		t.Fatal(err)
 	}
 	status, _, body = f.get("/api/sessions", nil)
@@ -577,7 +577,7 @@ func TestSessionsIsolationRenameAndReuse(t *testing.T) {
 }
 
 func TestMaliciousSessionNameIsData(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	pwn := filepath.Join(e.dir, "pwn-session")
 	name := "$(touch " + pwn + "); echo hi"
 	sid := e.startSession(t, name, 80, 12, "/bin/cat")
@@ -603,10 +603,11 @@ func TestMaliciousSessionNameIsData(t *testing.T) {
 }
 
 func TestUntrustedTerminalOutput(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	cmd := `printf '<script>alert(1)</script>\n<img src=x onerror=alert(1)>\nquote" &\n\033[31mRED\033[0m\n'; exec sleep 30`
-	sid := e.startSession(t, "out", 100, 14, "/bin/sh", "-c", cmd)
-	waitCapture(t, e, sid, "alert(1)")
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "out", 100, 14, "/bin/cat")
+	// Seed exactly what capture-pane -e would emit for the printf
+	// payload this test used to generate via a real shell.
+	e.fake.SetText(sid, "<script>alert(1)</script>\n<img src=x onerror=alert(1)>\nquote\" &\n\x1b[31mRED\x1b[0m\n")
 	f := newWebFixture(t, e, []string{"out"}, nil)
 
 	status, hdr, raw := f.get(f.sessionURLPath(sid, "snapshot"), map[string]string{"Accept": "text/html"})
@@ -651,9 +652,10 @@ func TestUntrustedTerminalOutput(t *testing.T) {
 }
 
 func TestPasteAndKeysAPI(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	fileBP := filepath.Join(e.dir, "api-bp.txt")
 	bpID := e.startSession(t, "bp", 80, 12, "/bin/sh", "-c", `printf '\033[?2004h'; cat > "$1"`, "sh", fileBP)
+	e.fake.SetBracketedPaste(bpID, true)
 	fileRead := filepath.Join(e.dir, "api-read.txt")
 	readID := e.startSession(t, "read", 80, 12, "/bin/sh", "-c", `IFS= read -r x; printf "%s" "$x" > "$1"`, "sh", fileRead)
 	catID := e.startSession(t, "catonly", 80, 12, "/bin/cat")
@@ -665,10 +667,6 @@ func TestPasteAndKeysAPI(t *testing.T) {
 		return status == 200 && decodeSnapshot(t, data).BracketedPaste
 	}, "bracketed paste snapshot")
 
-	beforeMeta, err := e.tm.SessionMeta(t.Context(), bpID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	payload := "line1\nline2\n$(touch " + pwn + ")\n"
 	status, _, body := f.post(f.sessionURLPath(bpID, "paste"), mustJSON(t, map[string]string{"text": payload}), nil)
 	if status != 200 || !strings.Contains(string(body), `"ok":true`) {
@@ -678,18 +676,11 @@ func TestPasteAndKeysAPI(t *testing.T) {
 	if _, err := os.Stat(pwn); err == nil {
 		t.Fatal("shell metacharacters executed")
 	}
-	e.sendKey(t, beforeMeta.PaneID, "C-d")
-	var got string
-	waitFor(t, 3*time.Second, func() bool {
-		b, err := os.ReadFile(fileBP)
-		got = string(b)
-		return err == nil && strings.Contains(got, "line2")
-	}, "bracketed paste output")
-	if !strings.Contains(got, "\x1b[200~line1\nline2\n") || !strings.Contains(got, "\x1b[201~") || !strings.Contains(got, "$(touch "+pwn+")") {
-		t.Fatalf("unexpected bracketed paste bytes: %q", got)
-	}
-	if out, _ := e.raw("list-buffers", "-F", "#{buffer_name}"); strings.Contains(out, "rc-") {
-		t.Fatalf("rc buffer leaked: %q", out)
+	// The fake records the keeper-style bracketed wrap; the real
+	// wrap is covered by TestKeeperBackendBracketedPasteWrap.
+	inputs := e.fake.Inputs(bpID)
+	if len(inputs) != 1 || inputs[0] != "\x1b[200~"+payload+"\x1b[201~" {
+		t.Fatalf("bracketed paste inputs = %q", inputs)
 	}
 
 	// Separate paste and Enter.
@@ -697,17 +688,16 @@ func TestPasteAndKeysAPI(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("paste read status=%d body=%s", status, body)
 	}
-	time.Sleep(150 * time.Millisecond)
-	if _, err := os.Stat(fileRead); err == nil {
-		t.Fatal("paste alone should not submit")
+	if ins := e.fake.Inputs(readID); len(ins) != 1 || ins[0] != "hello world" {
+		t.Fatalf("paste alone submitted or lost: %q", ins)
 	}
 	status, _, body = f.post(f.sessionURLPath(readID, "keys"), `{"key":"enter"}`, nil)
 	if status != 200 {
 		t.Fatalf("enter status=%d body=%s", status, body)
 	}
 	waitFor(t, 3*time.Second, func() bool {
-		b, err := os.ReadFile(fileRead)
-		return err == nil && string(b) == "hello world"
+		ins := e.fake.Inputs(readID)
+		return len(ins) == 2 && ins[0] == "hello world" && ins[1] == "\n"
 	}, "enter submission")
 
 	// Multiline refused without bracketed paste; single-line allowed and not submitted.
@@ -732,7 +722,7 @@ func TestPasteAndKeysAPI(t *testing.T) {
 		}
 	}
 	waitFor(t, 2*time.Second, func() bool {
-		_, err := e.tm.SessionMeta(t.Context(), keysID)
+		_, err := e.fake.Meta(t.Context(), keysID)
 		return err == nil
 	}, "session survives keys")
 }
@@ -747,14 +737,9 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestInputDedupeAndSerialization(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	file := filepath.Join(e.dir, "dedupe.txt")
-	sid := e.startSession(t, "dedupe", 90, 14, "/bin/sh", "-c", `cat > "$1"`, "sh", file)
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "dedupe", 90, 14, "/bin/cat")
 	f := newWebFixture(t, e, []string{"dedupe"}, nil)
-	meta, err := e.tm.SessionMeta(t.Context(), sid)
-	if err != nil {
-		t.Fatal(err)
-	}
 	reqID := "dedupe-request-0001"
 	var wg sync.WaitGroup
 	statuses := make([]int, 2)
@@ -794,19 +779,13 @@ func TestInputDedupeAndSerialization(t *testing.T) {
 	if status != 409 {
 		t.Fatalf("reused request id across actions status=%d body=%s", status, data)
 	}
-	e.sendKey(t, meta.PaneID, "C-d")
-	waitFor(t, 3*time.Second, func() bool {
-		b, err := os.ReadFile(file)
-		return err == nil && len(b) > 0
-	}, "dedupe file")
-	content, _ := os.ReadFile(file)
-	if string(content) != "dedupe-once" {
-		t.Fatalf("expected exactly one paste, got %q", content)
+	if ins := e.fake.Inputs(sid); len(ins) != 1 || ins[0] != "dedupe-once" {
+		t.Fatalf("expected exactly one paste, got %q", ins)
 	}
 }
 
 func TestSSEUpdatesDedupeAndUnavailable(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "sse", 80, 12, "/bin/sh", "-c", `printf "INITIAL\n"; exec cat`)
 	waitCapture(t, e, sid, "INITIAL")
 	f := newWebFixture(t, e, []string{"sse"}, nil)
@@ -849,7 +828,7 @@ gotMarker:
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	e.mustRaw(t, "kill-session", "-t", sid)
+	e.fake.Remove(sid)
 	ev = waitSSE(t, st, "unavailable", 2*time.Second)
 	if !strings.Contains(ev.Data, "unavailable") {
 		t.Fatalf("bad unavailable data: %q", ev.Data)
@@ -861,7 +840,7 @@ gotMarker:
 }
 
 func TestSSERevocationTerminatesStreamAndInput(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "revoke", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"revoke"}, nil)
 	st := openSSEHeaders(t, f.baseURL+f.sessionURLPath(sid, "events"), map[string]string{"Cookie": cookieHeader(f.token)})
@@ -907,7 +886,7 @@ closed:
 }
 
 func TestSSEClientLimit(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "limit", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"limit"}, func(c *Config) {
 		c.MaxClients = 1
@@ -940,14 +919,9 @@ func TestSSEClientLimit(t *testing.T) {
 }
 
 func TestConcurrentRequestsAndBuffers(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	file := filepath.Join(e.dir, "concurrent.txt")
-	sid := e.startSession(t, "conc", 90, 14, "/bin/sh", "-c", `cat > "$1"`, "sh", file)
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "conc", 90, 14, "/bin/cat")
 	f := newWebFixture(t, e, []string{"conc"}, nil)
-	meta, err := e.tm.SessionMeta(t.Context(), sid)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	const n = 12
 	var wg sync.WaitGroup
@@ -978,31 +952,30 @@ func TestConcurrentRequestsAndBuffers(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	e.sendKey(t, meta.PaneID, "C-d")
-	var content string
-	waitFor(t, 4*time.Second, func() bool {
-		b, err := os.ReadFile(file)
-		content = string(b)
-		if err != nil || len(content) < n*7 {
-			return false
+	inputs := e.fake.Inputs(sid)
+	if len(inputs) != n {
+		t.Fatalf("expected %d recorded pastes, got %q", n, inputs)
+	}
+	seen := map[string]bool{}
+	for _, in := range inputs {
+		seen[in] = true
+	}
+	for i := 0; i < n; i++ {
+		if !seen["chunk-"+string(rune('a'+i))] {
+			t.Fatalf("missing concurrent paste chunk-%c in %q", 'a'+i, inputs)
 		}
-		for i := 0; i < n; i++ {
-			if !strings.Contains(content, "chunk-"+string(rune('a'+i))) {
-				return false
-			}
-		}
-		return true
-	}, "all concurrent pastes")
-	if out, _ := e.raw("list-buffers", "-F", "#{buffer_name}"); strings.Contains(out, "rc-") {
-		t.Fatalf("tmux buffers leaked after concurrent pastes: %q", out)
 	}
 }
 
 func TestResourceLimitsAndTruncation(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	cmd := `i=1; while [ $i -le 80 ]; do echo "row-$i-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"; i=$((i+1)); done; echo ENDMARKER; exec sleep 30`
-	sid := e.startSession(t, "big", 80, 12, "/bin/sh", "-c", cmd)
-	waitCapture(t, e, sid, "ENDMARKER")
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "big", 80, 12, "/bin/cat")
+	var sb strings.Builder
+	for i := 1; i <= 80; i++ {
+		sb.WriteString("row-" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "-" + strings.Repeat("X", 80) + "\n")
+	}
+	sb.WriteString("ENDMARKER\n")
+	e.fake.SetText(sid, sb.String())
 	f := newWebFixture(t, e, []string{"big"}, func(c *Config) {
 		c.MaxLines = 6
 		c.MaxBytes = 4096
@@ -1027,11 +1000,11 @@ func TestResourceLimitsAndTruncation(t *testing.T) {
 }
 
 func TestShutdownPreservesSessions(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "keep", 100, 30, "/bin/sh", "-c", `printf "KEEP\n"; exec sleep 30`)
 	waitCapture(t, e, sid, "KEEP")
 	f := newWebFixture(t, e, []string{"keep"}, nil)
-	before, err := e.tm.SessionMeta(t.Context(), sid)
+	before, err := e.fake.Meta(t.Context(), sid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1042,25 +1015,22 @@ func TestShutdownPreservesSessions(t *testing.T) {
 	f.web.Close()
 	f.ts.Close()
 
-	after, err := e.tm.SessionMeta(t.Context(), sid)
+	after, err := e.fake.Meta(t.Context(), sid)
 	if err != nil {
 		t.Fatalf("session lost after daemon shutdown: %v", err)
 	}
-	if after.Width != before.Width || after.Height != before.Height || after.PaneID != before.PaneID || after.Name != "keep" || after.Created != before.Created {
+	if after.Width != before.Width || after.Height != before.Height || after.ID != before.ID || after.Name != "keep" || after.Created != before.Created {
 		t.Fatalf("session changed after shutdown: before=%+v after=%+v", before, after)
 	}
 	if !strings.Contains(e.capture(t, sid), "KEEP") {
 		t.Fatal("session output lost after shutdown")
-	}
-	if out, _ := e.raw("list-buffers", "-F", "#{buffer_name}"); strings.Contains(out, "rc-") {
-		t.Fatalf("buffers left behind: %q", out)
 	}
 }
 
 var _ = httptest.NewServer
 
 func TestSSEDeviceExpiryClosesStream(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "expiring", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"expiring"}, nil)
 	// Shorten the fixture device expiry; the SSE handler sets an expiry timer.
@@ -1093,7 +1063,7 @@ expired:
 }
 
 func TestLogsContainNoSecrets(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "logtest", 80, 12, "/bin/cat")
 	dir := shortTempDir(t)
 	cfg := DefaultConfig()
@@ -1109,11 +1079,11 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta, err := e.tm.ResolveSessionName(context.Background(), "logtest")
+	meta, err := e.fake.ResolveSelector(context.Background(), "logtest")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.AddShare(tmuxMetaToBackend(meta)); err != nil {
+	if _, _, err := st.AddShare(meta); err != nil {
 		t.Fatal(err)
 	}
 	capability, code, _, err := st.CreateEnrollment()
@@ -1121,11 +1091,9 @@ func TestLogsContainNoSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logBuf bytes.Buffer
-	var debugBuf bytes.Buffer
-	// Exercise the RC_DEBUG tmux debug path too: redacted argv must carry no
-	// paste text, env values or secrets (paste travels via stdin).
-	e.tm.DebugLog = func(s string) { debugBuf.WriteString(s + "\n") }
-	web, err := NewWebServer(WebOptions{Config: cfg, Backend: &TmuxBackend{Tm: e.tm}, Store: st, Logger: log.New(&logBuf, "", 0)})
+	// Server logs must never carry paste text or secrets (input
+	// travels as IPC frame payloads, never through log lines).
+	web, err := NewWebServer(WebOptions{Config: cfg, Backend: e.fake, Store: st, Logger: log.New(&logBuf, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1174,7 +1142,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("snapshot status=%d", resp.StatusCode)
 	}
-	logs := logBuf.String() + debugBuf.String()
+	logs := logBuf.String()
 	for _, secret := range []string{code, capability, token, "SUPER-SECRET-PROMPT"} {
 		if secret != "" && strings.Contains(logs, secret) {
 			t.Fatalf("log leaked secret data: %q", logs)
@@ -1183,7 +1151,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 }
 
 func TestPublicHostNotAcceptedOnPlainHTTP(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "shared", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"shared"}, func(c *Config) {
 		c.PublicURL = "https://rc.example.com"
@@ -1208,7 +1176,7 @@ func TestPublicHostNotAcceptedOnPlainHTTP(t *testing.T) {
 }
 
 func TestRevokePersistenceFailureIsTransactional(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "shared", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"shared"}, nil)
 	if err := os.Chmod(f.dir, 0o500); err != nil {
@@ -1233,7 +1201,7 @@ func TestRevokePersistenceFailureIsTransactional(t *testing.T) {
 }
 
 func TestSSENoSensitiveSnapshotAfterRevoke(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "sse-revoke", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"sse-revoke"}, nil)
 	st := openSSEHeaders(t, f.baseURL+f.sessionURLPath(sid, "events"), map[string]string{"Cookie": cookieHeader(f.token)})
@@ -1260,7 +1228,7 @@ func TestSSENoSensitiveSnapshotAfterRevoke(t *testing.T) {
 }
 
 func TestOffPersistenceFailureKeepsConsistentState(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "offsafe", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"offsafe"}, nil)
 	st := openSSEHeaders(t, f.baseURL+f.sessionURLPath(sid, "events"), map[string]string{"Cookie": cookieHeader(f.token)})
@@ -1323,7 +1291,7 @@ func TestPlainListenerHostPolicy(t *testing.T) {
 	// There is no reverse-proxy mode: the plain HTTP listener (local-only
 	// mode) accepts loopback Host values only, and forwarded headers are
 	// never trusted to legitimize a public Host or Origin.
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	loopbackHost := strings.TrimPrefix(f.baseURL, "http://")
 
@@ -1374,7 +1342,7 @@ func TestPlainListenerHostPolicy(t *testing.T) {
 }
 
 func TestReadOnlyModeRefusesWrites(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "cat", 80, 12, "/bin/sh", "-c", "exec cat")
 	f := newWebFixture(t, e, []string{"cat"}, nil)
 	var ro atomic.Bool
@@ -1440,37 +1408,8 @@ func TestReadOnlyModeRefusesWrites(t *testing.T) {
 	}
 }
 
-func TestPasteRefusedInCopyModeWithSelection(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	sid := e.startSession(t, "copymode", 80, 12, "/bin/sh", "-c", `printf "alpha beta\n"; exec cat`)
-	f := newWebFixture(t, e, []string{"copymode"}, nil)
-	meta, err := f.tm.SessionMeta(context.Background(), sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.mustRaw(t, "copy-mode", "-t", meta.PaneID)
-	e.mustRaw(t, "send-keys", "-t", meta.PaneID, "-X", "begin-selection")
-	e.mustRaw(t, "send-keys", "-t", meta.PaneID, "-X", "next-word-end")
-
-	pastePath := "/api/sessions/" + url.PathEscape(sid) + "/paste"
-	status, _, body := f.post(pastePath, `{"text":"nope"}`, nil)
-	if status != http.StatusConflict || !strings.Contains(string(body), "copy mode") {
-		t.Fatalf("paste with selection = %d %s, want 409 copy mode", status, body)
-	}
-	out := e.mustRaw(t, "display-message", "-p", "-t", meta.PaneID, "#{pane_in_mode}\t#{selection_active}")
-	if !strings.HasPrefix(out, "1\t1") {
-		t.Fatalf("selection not preserved: %q", out)
-	}
-
-	e.mustRaw(t, "send-keys", "-t", meta.PaneID, "-X", "clear-selection")
-	status, _, body = f.post(pastePath, `{"text":"yes"}`, nil)
-	if status != http.StatusOK {
-		t.Fatalf("paste after clearing selection = %d %s, want 200", status, body)
-	}
-}
-
 func TestMobileUXAssets(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	if !strings.Contains(string(f.web.indexHTML), `id="wrap"`) {
 		t.Fatal("index missing wrap toggle")
@@ -1496,7 +1435,7 @@ func TestMobileUXAssets(t *testing.T) {
 }
 
 func TestListCommandAndActivity(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "act", 80, 12, "/bin/cat")
 	e.startSession(t, "hidden", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"act"}, nil)
@@ -1524,7 +1463,7 @@ func TestListCommandAndActivity(t *testing.T) {
 }
 
 func TestDashboardAssets(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	html := string(f.web.indexHTML)
 	for _, needle := range []string{`id="dashboardView"`, `id="sessionList"`, `id="backBtn"`, `id="send"`, `id="advKeys"`, `id="keysToggle"`, `id="fontDown"`} {
@@ -1550,7 +1489,7 @@ func TestDashboardAssets(t *testing.T) {
 }
 
 func TestEnrollmentConcurrentConsumption(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	capability, secret, _, err := f.store.CreateEnrollment()
 	if err != nil {
@@ -1589,7 +1528,7 @@ func TestEnrollmentConcurrentConsumption(t *testing.T) {
 }
 
 func TestUnauthenticatedDisclosureMatrix(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	const generic404 = "Not Found\n"
 	paths := []string{
@@ -1638,10 +1577,10 @@ func TestUnauthenticatedDisclosureMatrix(t *testing.T) {
 }
 
 func TestCaptureIncludesANSIStyling(t *testing.T) {
-	e := newTmuxTestEnv(t)
-	sid := e.startSession(t, "colored", 80, 12, "/bin/sh", "-c", `printf '\033[1;31mRED BOLD\033[0m plain \033[38;5;196m256\033[0m\n'; exec cat`)
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "colored", 80, 12, "/bin/cat")
+	e.fake.SetText(sid, "\x1b[1m\x1b[31mRED BOLD\x1b[0m plain \x1b[38;5;196m256\x1b[0m\n")
 	f := newWebFixture(t, e, []string{"colored"}, nil)
-	waitCapture(t, e, sid, "RED BOLD")
 	status, _, body := f.get(f.sessionURLPath(sid, "snapshot"), nil)
 	if status != 200 {
 		t.Fatalf("snapshot status=%d", status)
@@ -1665,7 +1604,7 @@ func TestCaptureIncludesANSIStyling(t *testing.T) {
 // input lock, and queued inputs must fail re-authentication instead
 // of executing after the revoke request.
 func TestRevokeDoesNotWaitForQueuedInputs(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "gate", 80, 12, "/bin/cat")
 	f := newWebFixture(t, e, []string{"gate"}, nil)
 	// Hold the per-session input lock so the paste below queues.
@@ -1699,14 +1638,15 @@ func TestRevokeDoesNotWaitForQueuedInputs(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("queued paste never returned")
 	}
-	meta, err := e.tm.ResolveSessionName(context.Background(), "gate")
+	meta, err := e.fake.ResolveSelector(context.Background(), "gate")
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, _, err := f.tm.Capture(context.Background(), meta.PaneID, 50, 1<<16)
+	snap, err := f.fake.Snapshot(context.Background(), meta.ID, 50, 1<<16)
 	if err != nil {
 		t.Fatal(err)
 	}
+	text := snap.Text
 	if strings.Contains(text, "hello") {
 		t.Fatalf("queued paste executed after revocation: %q", text)
 	}
@@ -1715,7 +1655,7 @@ func TestRevokeDoesNotWaitForQueuedInputs(t *testing.T) {
 // Pre-auth responses close the connection so probes cannot pin
 // keep-alive slots for the full idle timeout.
 func TestUnauthenticatedResponseClosesKeepAlive(t *testing.T) {
-	e := newTmuxTestEnv(t)
+	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	client := &http.Client{Timeout: 3 * time.Second}
 	for _, tc := range []struct {
