@@ -139,3 +139,62 @@ func FuzzParseDevicePublicKey(f *testing.F) {
 		}
 	})
 }
+
+// FuzzVTWrite: arbitrary bytes into the terminal emulator must
+// never panic, and snapshots must contain only CSI escape
+// sequences (the SGR-only snapshot contract).
+func FuzzVTWrite(f *testing.F) {
+	for _, seed := range []string{
+		"plain text",
+		"\x1b[31mred\x1b[0m",
+		"\x1b[?1049h alt \x1b[?1049l main",
+		"\x1b]52;c;evil\x07after",
+		"\x90dcs-body\x9cok",
+		"\x1b[38;2;1;2;3mtruecolor",
+		"\xff\xfe invalid utf8 \xc3\x28",
+		strings.Repeat("\x1b[2J\x1b[H", 50),
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data string) {
+		v := NewVT(40, 10)
+		v.Write([]byte(data))
+		_ = v.TakeResponses()
+		text, _ := v.Snapshot(100, 64<<10)
+		for i := 0; i < len(text); i++ {
+			if text[i] == 0x1b {
+				if i+1 >= len(text) || text[i+1] != '[' {
+					t.Fatalf("non-CSI escape in snapshot at %d: %q", i, text[max(0, i-10):min(len(text), i+20)])
+				}
+			}
+		}
+		v.Resize(10, 5)
+		v.Write([]byte(data))
+	})
+}
+
+// FuzzReadFrame: arbitrary bytes framed as IPC must never panic
+// and never yield an over-limit payload.
+func FuzzReadFrame(f *testing.F) {
+	for _, seed := range []string{
+		"\x02\x00\x00\x00\x05hello",
+		"\x02\xff\xff\xff\xffjunk",
+		"",
+		"\x02\x00",
+		"\x12\x00\x00\x00\x00",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data string) {
+		r := strings.NewReader(data)
+		for {
+			_, payload, err := readFrame(r)
+			if err != nil {
+				return
+			}
+			if len(payload) > maxFrameBytes {
+				t.Fatalf("payload %d bytes over limit", len(payload))
+			}
+		}
+	})
+}

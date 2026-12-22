@@ -143,6 +143,20 @@ func killExact(t *testing.T, pid int, what string) {
 	t.Logf("SIGKILL %s pid=%d", what, pid)
 }
 
+// killExactVerified SIGKILLs a detached test keeper only after
+// re-verifying pid+start-token identity against fresh metadata
+// (never a bare pid from possibly stale data).
+func killExactVerified(t *testing.T, pid int, started int64, what string) {
+	t.Helper()
+	if pid <= 1 || started == 0 {
+		t.Fatalf("refusing unverified kill %s pid=%d token=%d", what, pid, started)
+	}
+	if pidStartToken(pid) != started {
+		t.Fatalf("refusing kill %s pid=%d: start token mismatch (pid reused?)", what, pid)
+	}
+	killExact(t, pid, what)
+}
+
 func TestAcceptanceThreeKeepersServerKillAndRediscovery(t *testing.T) {
 	rcHome := shortTempDir(t)
 	paths := acceptancePaths(rcHome)
@@ -196,7 +210,9 @@ func TestAcceptanceThreeKeepersServerKillAndRediscovery(t *testing.T) {
 	for i, c := range counters {
 		before[i] = readCounter(c)
 	}
-	killExact(t, daemon.Process.Pid, "daemon")
+	if err := daemon.Process.Kill(); err != nil {
+		t.Fatalf("kill daemon: %v", err)
+	}
 	_, _ = daemon.Process.Wait()
 	// Heartbeats must keep advancing with the daemon dead, PIDs same.
 	for i, c := range counters {
@@ -255,15 +271,18 @@ func startAcceptanceKeeper(t *testing.T, rcHome, name string) (discoveredSession
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("rc run %s: %v (%s)", name, err, out)
 	}
+	// Register cleanup IMMEDIATELY after launch succeeds, before
+	// any assertion that could fail: a leaked keeper from this
+	// test must never survive it.
+	t.Cleanup(func() {
+		stop := exec.Command(acceptanceRCBin(t), "stop", name)
+		stop.Env = acceptanceEnv(rcHome)
+		_ = stop.Run()
+	})
 	waitCounter(t, counter, 3)
 	paths := acceptancePaths(rcHome)
 	for _, s := range discoverSessions(paths.RunDir) {
 		if s.Meta.Name == name {
-			t.Cleanup(func() {
-				stop := exec.Command(acceptanceRCBin(t), "stop", name)
-				stop.Env = acceptanceEnv(rcHome)
-				_ = stop.Run()
-			})
 			return s, counter
 		}
 	}
@@ -294,7 +313,9 @@ func TestAcceptanceClientKillAndTerminalClose(t *testing.T) {
 		return len(s) == 1 && s[0].Meta.Attached == 1
 	}, "subprocess client attached")
 	before := readCounter(counter)
-	killExact(t, cmd.Process.Pid, "attach client")
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill attach client: %v", err)
+	}
 	_, _ = cmd.Process.Wait()
 	stdinPipe.Close()
 	waitCounter(t, counter, before+5)
@@ -328,7 +349,7 @@ func TestAcceptanceClientKillAndTerminalClose(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		killExact(t, cmd2.Process.Pid, "pty client (hung)")
+		_ = cmd2.Process.Kill()
 		t.Fatal("pty client did not exit after terminal close")
 	}
 	waitCounter(t, counter, before+5)
@@ -345,8 +366,8 @@ func TestAcceptanceKillOneKeeperIsolatesOthers(t *testing.T) {
 	_, c3 := startAcceptanceKeeper(t, rcHome, "iso3")
 	_ = s1
 	before2, before3 := readCounter(c2), readCounter(c3)
-	// Kill the middle keeper with SIGKILL (exact verified pid).
-	killExact(t, s2.Meta.KeeperPID, "keeper iso2")
+	// Kill the middle keeper with SIGKILL (verified pid+token).
+	killExactVerified(t, s2.Meta.KeeperPID, s2.Meta.KeeperStarted, "keeper iso2")
 	waitFor(t, 5*time.Second, func() bool {
 		return !pidAlive(s2.Meta.ChildPID)
 	}, "iso2 child death after keeper SIGKILL (documented)")
@@ -367,11 +388,16 @@ func TestAcceptanceSlowReaderFloodBounded(t *testing.T) {
 	rcHome := shortTempDir(t)
 	paths := acceptancePaths(rcHome)
 	flood := filepath.Join(rcHome, "flood.sh")
-	content := "#!/bin/sh\ni=0\nwhile [ $i -lt 20000 ]; do echo flood-line-$i-aaaaaaaaaaaaaaaaaaaaaaaa; i=$((i+1)); done\necho FLOOD-DONE\nwhile true; do sleep 1; done\n"
+	// The flood is gated on a flag file the test creates only
+	// AFTER the slow reader is registered as controller, so the
+	// eviction path is exercised deterministically (no race
+	// between flood completion and reader attach).
+	content := "#!/bin/sh\nwhile [ ! -f \"$1\" ]; do sleep 0.05; done\ni=0\nwhile [ $i -lt 20000 ]; do echo flood-line-$i-aaaaaaaaaaaaaaaaaaaaaaaa; i=$((i+1)); done\necho FLOOD-DONE\nwhile true; do sleep 1; done\n"
 	if err := os.WriteFile(flood, []byte(content), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(acceptanceRCBin(t), "run", "--detach", "--name", "flood", "--", "/bin/sh", flood)
+	gate := filepath.Join(rcHome, "flood.go")
+	cmd := exec.Command(acceptanceRCBin(t), "run", "--detach", "--name", "flood", "--", "/bin/sh", flood, gate)
 	cmd.Env = acceptanceEnv(rcHome)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("run flood: %v (%s)", out, err)
@@ -395,14 +421,23 @@ func TestAcceptanceSlowReaderFloodBounded(t *testing.T) {
 	if _, err := keeperHello(slow, "local", 80, 24); err != nil {
 		t.Fatal(err)
 	}
-	rssBefore := keeperRSS(t, sess.Meta.KeeperPID)
-	// Flood must complete in the keeper despite the stuck reader:
-	// snapshot (remote role) becomes responsive and contains the
-	// completion marker; the slow conn is dropped by the keeper.
 	b := &KeeperBackend{RunDir: paths.RunDir}
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	// Slow reader must be the registered controller BEFORE the
+	// flood starts (gated above).
+	waitFor(t, 5*time.Second, func() bool {
+		m, err := b.Meta(ctx, sess.Meta.SID)
+		return err == nil && m.Attached == 1
+	}, "slow reader registered as controller")
+	rssBefore := keeperRSS(t, sess.Meta.KeeperPID)
+	if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Flood must complete in the keeper despite the stuck reader:
+	// snapshot (remote role) becomes responsive and contains the
+	// completion marker; the slow conn is dropped by the keeper.
 	waitFor(t, 15*time.Second, func() bool {
 		snap, err := b.Snapshot(ctx, sess.Meta.SID, 50, 64<<10)
 		return err == nil && strings.Contains(snap.Text, "FLOOD-DONE")
@@ -410,9 +445,25 @@ func TestAcceptanceSlowReaderFloodBounded(t *testing.T) {
 	if _, err := controlPing(sess.SocketPath); err != nil {
 		t.Fatalf("keeper unresponsive after flood: %v", err)
 	}
+	// The slow conn must have been evicted (socket closed by the
+	// keeper after its bounded queue filled): drain any buffered
+	// frames and require a terminal read error.
+	_ = slow.SetReadDeadline(time.Now().Add(5 * time.Second))
+	evicted := false
+	for i := 0; i < 200; i++ {
+		if _, _, err := readFrame(slow); err != nil {
+			evicted = true
+			break
+		}
+	}
+	if !evicted {
+		t.Fatal("slow reader was not evicted by the keeper")
+	}
 	rssAfter := keeperRSS(t, sess.Meta.KeeperPID)
 	t.Logf("keeper RSS before=%dKB after=%dKB", rssBefore, rssAfter)
-	if rssAfter > rssBefore+(64<<10) && rssAfter > 128<<10 {
+	if rssBefore == 0 || rssAfter == 0 {
+		t.Logf("RSS unavailable on this platform; skipping RSS bound assert")
+	} else if rssAfter > rssBefore+(64<<10) && rssAfter > 128<<10 {
 		t.Fatalf("keeper RSS grew unboundedly during flood: %d -> %d KB", rssBefore, rssAfter)
 	}
 }
