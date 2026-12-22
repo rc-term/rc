@@ -462,6 +462,10 @@ def main():
                     "JSON.stringify({url: location.href, hash: location.hash,"
                     " body: document.body ? document.body.innerText.slice(0, 500) : ''})")
                 print("DEBUG state:", dbg)
+                try:
+                    print("DEBUG steps:", ws.evaluate("JSON.stringify(window.__dbg || [])"))
+                except Exception as exc:
+                    print("DEBUG steps failed:", exc)
             except Exception as exc:
                 print("DEBUG failed:", exc)
             # Probe the raw WS upgrade separately: distinguishes

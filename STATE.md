@@ -17,10 +17,11 @@
   `__keep` dispatch fix `abc63d9`, browser harness ports `6996ef9`.
 - Gates: `go test ./...` green; `-race` keeper/VT/acceptance green;
   Linux cross-build green; `tools/ansi_browser_test.py` PASS on native
-  keepers. `tools/e2ee_browser_test.py` still fails at the Noise
-  handshake — pre-existing at the checkpoint (old harness fails there
-  too), isolated to bundle-JS ↔ Go interop; Go E2EE suite passes.
-  Physical iPhone acceptance remains the release gate.
+  keepers. `tools/e2ee_browser_test.py` passes fully (Noise enrollment,
+  encrypted snapshot/Send, tamper rejection, revocation) after fixing
+  three bundle-JS interop bugs (AES-GCM AD handling, X25519 deriveBits
+  params name, ready-frame phase race). Physical iPhone acceptance
+  remains the release gate.
 - Migration on a live machine: `make install && rc restart` — running
   keepers and their agents are untouched; legacy tmux-pinned shares
   fail closed and are cleared by `rc off` (re-share with `rc share`).

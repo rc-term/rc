@@ -312,15 +312,17 @@
   }
   async function e2eeSeal(key, ad, pt, nonce) {
     const k = await crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, false, ['encrypt']);
-    return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce) }, k, e2eeCat(pt, ad)));
+    // Noise EncryptWithAd: AD is authenticated, not appended to the
+    // plaintext (WebCrypto additionalData, tag appended on output).
+    return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce), additionalData: ad }, k, pt));
   }
   async function e2eeOpen(key, ad, ct, nonce) {
     const k = await crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, false, ['decrypt']);
-    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce) }, k, ct));
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e2eeNonce(nonce), additionalData: ad }, k, ct));
   }
   async function e2eeDH(priv, pubRaw) {
     const pub = await crypto.subtle.importKey('raw', pubRaw, { name: 'X25519' }, false, []);
-    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'X25519', publicKey: pub }, priv, 256));
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'X25519', public: pub }, priv, 256));
   }
   class E2EESym {
     constructor(protoName) {
@@ -496,9 +498,13 @@
     } else {
       throw e2eeAuthError();
     }
-    phase = 'live';
+    // Stay in 'hs' phase until the ready frame has been consumed
+    // via nextMsg: flipping to 'live' first would route the ready
+    // frame through the live decrypt-and-deliver path and drop it
+    // while nextMsg waits forever.
     const readyPt = await e2eeOpen(conn.recvCS.k, new Uint8Array(0), await nextMsg().catch(() => { throw e2eeAuthError(); }), conn.recvCS.n);
     conn.recvCS.n++;
+    phase = 'live';
     const ready = JSON.parse(__E2EE_DEC__.decode(readyPt));
     if (!ready || ready.type !== 'ready' || typeof ready.deviceId !== 'string') throw e2eeAuthError();
     if (record && !record.deviceID) {
