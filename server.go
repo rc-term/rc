@@ -57,7 +57,7 @@ const (
 
 type WebOptions struct {
 	Config      Config
-	Tmux        *Tmux
+	Backend     Backend
 	Store       *Store
 	Logger      *log.Logger
 	MacIdentity ed25519.PrivateKey
@@ -73,7 +73,7 @@ type WebOptions struct {
 
 type WebServer struct {
 	cfg           Config
-	tmux          *Tmux
+	backend       Backend
 	store         *Store
 	logger        *log.Logger
 	allowed       map[string]struct{}
@@ -139,17 +139,14 @@ func authFromContext(ctx context.Context) (authInfo, bool) {
 }
 
 func NewWebServer(opt WebOptions) (*WebServer, error) {
-	if opt.Tmux == nil || opt.Tmux.Bin == "" {
-		return nil, errors.New("tmux binary is required")
+	if opt.Backend == nil {
+		return nil, errors.New("session backend is required")
 	}
 	if opt.Store == nil {
 		return nil, errors.New("store is required")
 	}
 	if err := ValidateConfig(opt.Config); err != nil {
 		return nil, err
-	}
-	if opt.Tmux.Timeout <= 0 {
-		opt.Tmux.Timeout = defaultTmuxTimeout
 	}
 	poll, err := parsePollInterval(opt.Config.PollInterval)
 	if err != nil {
@@ -180,7 +177,7 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 	}
 	s := &WebServer{
 		cfg:           opt.Config,
-		tmux:          opt.Tmux,
+		backend:       opt.Backend,
 		store:         opt.Store,
 		logger:        logger,
 		allowed:       PublicAllowedHosts(opt.Config),
@@ -207,7 +204,7 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		exposureHook:  opt.ExposureLive,
 		activity:      make(map[string]sessionActivity),
 	}
-	s.hub = newHub(poll, opt.Tmux.Timeout, s.captureShared)
+	s.hub = newHub(poll, opt.Backend.Timeout(), s.captureShared)
 	return s, nil
 }
 
@@ -798,16 +795,16 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 	})
 }
 
-func (s *WebServer) authorizeMeta(ctx context.Context, id string) (SessionMeta, error) {
-	if !sessionIDRe.MatchString(id) {
-		return SessionMeta{}, errInvalidID
+func (s *WebServer) authorizeMeta(ctx context.Context, id string) (backendSession, error) {
+	if !validBackendSessionID(id) {
+		return backendSession{}, errInvalidID
 	}
-	meta, err := s.tmux.SessionMeta(ctx, id)
+	meta, err := s.backend.Meta(ctx, id)
 	if err != nil {
-		return SessionMeta{}, err
+		return backendSession{}, err
 	}
 	if !s.store.MatchShare(meta) {
-		return SessionMeta{}, errForbidden
+		return backendSession{}, errForbidden
 	}
 	return meta, nil
 }
@@ -817,21 +814,14 @@ func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, err
 	if err != nil {
 		return Snapshot{}, err
 	}
-	text, truncated, err := s.tmux.Capture(ctx, meta.PaneID, s.cfg.MaxLines, s.cfg.MaxBytes)
+	snap, err := s.backend.Snapshot(ctx, id, s.cfg.MaxLines, s.cfg.MaxBytes)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	s.noteActivity(id, text)
-	return Snapshot{
-		SessionID:      id,
-		SessionName:    meta.Name,
-		PaneID:         meta.PaneID,
-		Width:          meta.Width,
-		Height:         meta.Height,
-		BracketedPaste: meta.BracketedPaste,
-		Text:           text,
-		Truncated:      truncated,
-	}, nil
+	snap.SessionID = id
+	snap.SessionName = meta.Name
+	s.noteActivity(id, snap.Text)
+	return snap, nil
 }
 
 // noteActivity records a content change for a session and returns the
@@ -886,21 +876,15 @@ func (s *WebServer) listExec(ctx context.Context, reauth func() (Device, bool)) 
 	if _, ok := reauth(); !ok {
 		return nil, http.StatusUnauthorized, "authentication required"
 	}
-	raw, err := s.tmux.ListSessions(ctx)
+	raw, err := s.backend.List(ctx)
 	if err != nil {
 		s.logger.Printf("list sessions failed: %v", err)
-		return nil, http.StatusBadGateway, "tmux unavailable"
-	}
-	shares := s.store.ListShares()
-	byID := make(map[string]Share, len(shares))
-	for _, sh := range shares {
-		byID[sh.SessionID] = sh
+		return nil, http.StatusBadGateway, "session backend unavailable"
 	}
 	out := make([]apiSession, 0)
 	alive := make(map[string]bool)
 	for _, rs := range raw {
-		sh, ok := byID[rs.ID]
-		if !ok || sh.Name != rs.Name || sh.Created != rs.Created || sh.ServerPID != rs.ServerPID {
+		if !s.store.MatchShare(rs) {
 			continue
 		}
 		entry := apiSession{
@@ -911,12 +895,12 @@ func (s *WebServer) listExec(ctx context.Context, reauth func() (Device, bool)) 
 			Width:          rs.Width,
 			Height:         rs.Height,
 			Active:         true,
-			CurrentCommand: rs.CurrentCommand,
+			CurrentCommand: rs.Command,
 			LastActivity:   s.lastActivityOf(rs.ID),
 		}
-		if meta, merr := s.authorizeMeta(ctx, rs.ID); merr == nil {
-			if small, _, cerr := s.tmux.Capture(ctx, meta.PaneID, 50, 16<<10); cerr == nil {
-				entry.LastActivity = s.noteActivity(rs.ID, small)
+		if _, merr := s.authorizeMeta(ctx, rs.ID); merr == nil {
+			if small, cerr := s.backend.Snapshot(ctx, rs.ID, 50, 16<<10); cerr == nil {
+				entry.LastActivity = s.noteActivity(rs.ID, small.Text)
 			}
 		}
 		alive[rs.ID] = true
@@ -933,7 +917,7 @@ func (s *WebServer) listExec(ctx context.Context, reauth func() (Device, bool)) 
 }
 
 func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.backend.Timeout())
 	defer cancel()
 	// Re-authenticate under the gate (as paste/keys/SSE do) so a device
 	// revoked mid-request does not receive this list response.
@@ -945,10 +929,14 @@ func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
-// sessionErrorStatus maps tmux/session errors to (status, message)
+// sessionErrorStatus maps backend/session errors to (status, message)
 // shared by the HTTP handlers and the E2EE channel dispatch.
 func (s *WebServer) sessionErrorStatus(err error) (int, string) {
 	switch {
+	case errors.Is(err, errInputOwned):
+		return http.StatusConflict, "local terminal attached; remote input refused"
+	case errors.Is(err, errKeeperIncompatible):
+		return http.StatusConflict, "incompatible keeper protocol; session left running"
 	case errors.Is(err, errCopyModeSelection):
 		return http.StatusConflict, "pane is in tmux copy mode with an active selection"
 	case errors.Is(err, errForbidden), errors.Is(err, errNotFound):
@@ -956,10 +944,10 @@ func (s *WebServer) sessionErrorStatus(err error) (int, string) {
 	case errors.Is(err, errInvalidID):
 		return http.StatusBadRequest, "invalid session id"
 	case errors.Is(err, context.DeadlineExceeded):
-		return http.StatusGatewayTimeout, "tmux timeout"
+		return http.StatusGatewayTimeout, "backend timeout"
 	default:
 		s.logger.Printf("session request failed: %v", err)
-		return http.StatusBadGateway, "tmux unavailable"
+		return http.StatusBadGateway, "session backend unavailable"
 	}
 }
 
@@ -969,7 +957,7 @@ func (s *WebServer) writeSessionError(w http.ResponseWriter, err error) {
 }
 
 func (s *WebServer) handleSnapshot(w http.ResponseWriter, r *http.Request, id string) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.backend.Timeout())
 	defer cancel()
 	// Re-authenticate under the gate (as paste/keys/SSE do) so a device
 	// revoked mid-request does not receive this snapshot.
@@ -1079,7 +1067,7 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 	if _, ok := reauth(); !ok {
 		return http.StatusUnauthorized, "authentication required", false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*s.tmux.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, 2*s.backend.Timeout())
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)
 	if err != nil {
@@ -1095,7 +1083,7 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 	if s.readOnly() {
 		return http.StatusForbidden, "read-only mode", false
 	}
-	if err := s.tmux.Paste(ctx, meta.PaneID, text); err != nil {
+	if err := s.backend.PasteText(ctx, id, text); err != nil {
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
 	}
@@ -1158,17 +1146,16 @@ func (s *WebServer) keysExec(ctx context.Context, deviceID string, reauth func()
 	if _, ok := reauth(); !ok {
 		return http.StatusUnauthorized, "authentication required", false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*s.tmux.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, 2*s.backend.Timeout())
 	defer cancel()
-	meta, err := s.authorizeMeta(ctx, id)
-	if err != nil {
+	if _, err := s.authorizeMeta(ctx, id); err != nil {
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
 	}
 	if s.readOnly() {
 		return http.StatusForbidden, "read-only mode", false
 	}
-	if err := s.tmux.SendKey(ctx, meta.PaneID, key); err != nil {
+	if err := s.backend.SendKey(ctx, id, key); err != nil {
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
 	}
@@ -1207,7 +1194,7 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 }
 
 func (s *WebServer) handleEvents(w http.ResponseWriter, r *http.Request, id string) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.backend.Timeout())
 	_, err := s.authorizeMeta(ctx, id)
 	cancel()
 	if err != nil {

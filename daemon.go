@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,18 +18,18 @@ import (
 )
 
 type daemonDeps struct {
-	tmux   *Tmux
-	logger *log.Logger
+	backend Backend
+	logger  *log.Logger
 }
 
 type Daemon struct {
-	paths  Paths
-	cfg    Config
-	tmux   *Tmux
-	store  *Store
-	web    *WebServer
-	tlsCfg *tls.Config
-	logger *log.Logger
+	paths   Paths
+	cfg     Config
+	backend Backend
+	store   *Store
+	web     *WebServer
+	tlsCfg  *tls.Config
+	logger  *log.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -81,25 +80,15 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		return nil, err
 	}
 	logger := log.New(os.Stderr, "rc: ", log.LstdFlags)
-	var tm *Tmux
+	var backend Backend
 	if deps != nil {
 		if deps.logger != nil {
 			logger = deps.logger
 		}
-		tm = deps.tmux
+		backend = deps.backend
 	}
-	if tm == nil {
-		bin, err := exec.LookPath("tmux")
-		if err != nil {
-			return nil, errors.New("tmux not found in PATH; install tmux (e.g. brew install tmux) and retry")
-		}
-		tm = &Tmux{Bin: bin, Timeout: defaultTmuxTimeout}
-	}
-	if tm.Timeout <= 0 {
-		tm.Timeout = defaultTmuxTimeout
-	}
-	if tm.DebugLog == nil && os.Getenv("RC_DEBUG") == "1" {
-		tm.DebugLog = func(cmd string) { logger.Printf("tmux: %s", cmd) }
+	if backend == nil {
+		backend = &KeeperBackend{RunDir: paths.RunDir}
 	}
 	deviceTTL := time.Duration(cfg.DeviceTTLDays) * 24 * time.Hour
 	store, err := NewStore(paths.State, deviceTTL)
@@ -128,7 +117,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 			return nil, fmt.Errorf("generate mac identity: %w", err)
 		}
 	}
-	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: tm, Store: store, Logger: logger, MacIdentity: macIdentity})
+	web, err := NewWebServer(WebOptions{Config: cfg, Backend: backend, Store: store, Logger: logger, MacIdentity: macIdentity})
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +133,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 	d := &Daemon{
 		paths:   paths,
 		cfg:     cfg,
-		tmux:    tm,
+		backend: backend,
 		store:   store,
 		web:     web,
 		tlsCfg:  tlsCfg,

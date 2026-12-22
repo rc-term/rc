@@ -563,7 +563,7 @@ func TestSessionsIsolationRenameAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.store.AddShare(meta); err != nil {
+	if _, _, err := f.store.AddShare(tmuxMetaToBackend(meta)); err != nil {
 		t.Fatal(err)
 	}
 	status, _, body = f.get("/api/sessions", nil)
@@ -1113,7 +1113,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.AddShare(meta); err != nil {
+	if _, _, err := st.AddShare(tmuxMetaToBackend(meta)); err != nil {
 		t.Fatal(err)
 	}
 	capability, code, _, err := st.CreateEnrollment()
@@ -1125,7 +1125,7 @@ func TestLogsContainNoSecrets(t *testing.T) {
 	// Exercise the RC_DEBUG tmux debug path too: redacted argv must carry no
 	// paste text, env values or secrets (paste travels via stdin).
 	e.tm.DebugLog = func(s string) { debugBuf.WriteString(s + "\n") }
-	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: e.tm, Store: st, Logger: log.New(&logBuf, "", 0)})
+	web, err := NewWebServer(WebOptions{Config: cfg, Backend: &TmuxBackend{Tm: e.tm}, Store: st, Logger: log.New(&logBuf, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}

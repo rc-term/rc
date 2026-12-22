@@ -47,7 +47,7 @@ func testDaemonConfig(port int) Config {
 
 func startTestDaemon(t *testing.T, e *tmuxTestEnv, paths Paths, cfg Config) *Daemon {
 	t.Helper()
-	d, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("newDaemon: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	}
 
 	// Second daemon on same data dir fails and does not disturb first.
-	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	d1, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d1, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +438,7 @@ func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	// Restart daemon on same data/config; tmux session never touched.
 	// The Mac identity file (paths.MacIdentity) must persist across restart
 	// so previously pinned pairings keep verifying.
-	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("restart newDaemon: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestAdminExactShareIdentity(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/share", exact, nil); err == nil {
 		t.Fatal("exact share of replaced session unexpectedly succeeded")
 	}
-	if d.store.MatchShare(newMeta) {
+	if d.store.MatchShare(tmuxMetaToBackend(newMeta)) {
 		t.Fatal("replacement session was shared by stale identity")
 	}
 	// Mismatched identity for the current session is rejected.
@@ -562,7 +562,7 @@ func TestDaemonStopBoundedWithStalledPoll(t *testing.T) {
 	e := newTmuxTestEnv(t)
 	_ = e.startSession(t, "stall", 80, 12, "/bin/cat")
 	paths := testDaemonPaths(t)
-	d, err := newDaemon(paths, testDaemonConfig(freeTCPPort(t)), &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, testDaemonConfig(freeTCPPort(t)), &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +616,7 @@ func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
 	cfg := testDaemonConfig(freeTCPPort(t))
 	badPaths := paths
 	badPaths.Socket = filepath.Join(paths.DataDir, "missing-parent", "rc.sock")
-	d1, err := newDaemon(badPaths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d1, err := newDaemon(badPaths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestDaemonStartReleasesLockOnUnixListenFailure(t *testing.T) {
 		t.Fatalf("failed Start leaked daemon lock: held=%v err=%v", held, err)
 	}
 	// Same data dir can start on a retry / new daemon immediately.
-	d2, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d2, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +695,7 @@ func TestDaemonStopFlushesBeforeUnlock(t *testing.T) {
 func TestAdminErrorDetailNotOpaque(t *testing.T) {
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
-	d, err := newDaemon(paths, cfg, &daemonDeps{tmux: &Tmux{Bin: "/bin/false"}, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: &Tmux{Bin: "/bin/false"}}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -938,7 +938,7 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := d.store.AddShare(meta); err != nil {
+	if _, _, err := d.store.AddShare(tmuxMetaToBackend(meta)); err != nil {
 		t.Fatal(err)
 	}
 	_ = sid

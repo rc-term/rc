@@ -62,11 +62,16 @@ type DeviceView struct {
 }
 
 type Share struct {
-	SessionID string    `json:"session_id"`
-	Name      string    `json:"name"`
-	Created   int64     `json:"session_created"`
-	ServerPID int       `json:"tmux_server_pid"`
-	AddedAt   time.Time `json:"added_at"`
+	SessionID string `json:"session_id"`
+	Name      string `json:"name"`
+	Created   int64  `json:"session_created"`
+	ServerPID int    `json:"tmux_server_pid,omitempty"`
+	// Keeper identity (native backend). A share pinned to a tmux
+	// server (KeeperPID == 0) can never match a keeper session, and
+	// vice versa: migration fails closed and requires re-sharing.
+	KeeperPID     int       `json:"keeper_pid,omitempty"`
+	KeeperStarted int64     `json:"keeper_started,omitempty"`
+	AddedAt       time.Time `json:"added_at"`
 }
 
 type persistedState struct {
@@ -255,7 +260,7 @@ func (s *Store) load() error {
 }
 
 func clonePersistedState(st persistedState) persistedState {
-	out := persistedState{Version: st.Version}
+	out := persistedState{Version: st.Version, BundleVersion: st.BundleVersion, MinBundleVersion: st.MinBundleVersion}
 	if st.Devices != nil {
 		out.Devices = append([]Device(nil), st.Devices...)
 	}
@@ -835,37 +840,42 @@ func (s *Store) ClearPendingEnrollments() {
 	s.enrollments = make(map[[32]byte]enrollment)
 }
 
-func (s *Store) AddShare(meta SessionMeta) (Share, bool, error) {
-	if !sessionIDRe.MatchString(meta.SessionID) || meta.Created <= 0 || meta.ServerPID <= 0 || meta.Name == "" || hasControl(meta.Name) {
+func (s *Store) AddShare(meta backendSession) (Share, bool, error) {
+	hasKeeperID := meta.KeeperPID > 0
+	hasLegacyID := meta.ServerPID > 0
+	if !validBackendSessionID(meta.ID) || meta.Created <= 0 || (!hasKeeperID && !hasLegacyID) || meta.Name == "" || hasControl(meta.Name) {
 		return Share{}, false, errors.New("invalid session metadata")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i, existing := range s.state.Shares {
-		if existing.SessionID == meta.SessionID &&
+	for _, existing := range s.state.Shares {
+		if existing.SessionID == meta.ID &&
 			existing.Name == meta.Name &&
 			existing.Created == meta.Created &&
+			existing.KeeperPID == meta.KeeperPID &&
+			existing.KeeperStarted == meta.KeeperStarted &&
 			existing.ServerPID == meta.ServerPID {
 			return existing, false, nil
 		}
-		_ = i
 	}
 	old := clonePersistedState(s.state)
 	oldDirty := s.dirty
 	// Drop stale records with the same name or id before pinning the new identity.
 	filtered := s.state.Shares[:0]
 	for _, existing := range s.state.Shares {
-		if existing.SessionID == meta.SessionID || existing.Name == meta.Name {
+		if existing.SessionID == meta.ID || existing.Name == meta.Name {
 			continue
 		}
 		filtered = append(filtered, existing)
 	}
 	share := Share{
-		SessionID: meta.SessionID,
-		Name:      meta.Name,
-		Created:   meta.Created,
-		ServerPID: meta.ServerPID,
-		AddedAt:   s.now(),
+		SessionID:     meta.ID,
+		Name:          meta.Name,
+		Created:       meta.Created,
+		ServerPID:     meta.ServerPID,
+		KeeperPID:     meta.KeeperPID,
+		KeeperStarted: meta.KeeperStarted,
+		AddedAt:       s.now(),
 	}
 	s.state.Shares = append(filtered, share)
 	s.dirty = true
@@ -875,11 +885,22 @@ func (s *Store) AddShare(meta SessionMeta) (Share, bool, error) {
 	return share, true, nil
 }
 
-func (s *Store) MatchShare(meta SessionMeta) bool {
+func (s *Store) MatchShare(meta backendSession) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sh := range s.state.Shares {
-		if sh.SessionID == meta.SessionID && sh.Name == meta.Name && sh.Created == meta.Created && sh.ServerPID == meta.ServerPID {
+		if sh.SessionID != meta.ID || sh.Name != meta.Name || sh.Created != meta.Created {
+			continue
+		}
+		if meta.KeeperPID > 0 {
+			// Keeper sessions match only keeper-pinned shares.
+			if sh.KeeperPID == meta.KeeperPID && sh.KeeperStarted == meta.KeeperStarted {
+				return true
+			}
+			continue
+		}
+		// Legacy tmux-pinned shares (temporary adapter path).
+		if sh.ServerPID == meta.ServerPID && sh.KeeperPID == 0 {
 			return true
 		}
 	}

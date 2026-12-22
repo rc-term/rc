@@ -177,9 +177,12 @@ func TestNewDaemonErrorPaths(t *testing.T) {
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
 	t.Setenv("PATH", "")
-	// Missing tmux in PATH.
-	if _, err := NewDaemon(paths, cfg); err == nil || !strings.Contains(err.Error(), "tmux not found") {
-		t.Fatalf("missing tmux error = %v", err)
+	// The native keeper backend needs no tmux in PATH: daemon
+	// construction succeeds with an empty PATH.
+	if d0, err := NewDaemon(paths, cfg); err != nil {
+		t.Fatalf("daemon without tmux in PATH: %v", err)
+	} else {
+		d0.web.Close()
 	}
 	// Invalid config.
 	t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -195,7 +198,7 @@ func TestNewDaemonErrorPaths(t *testing.T) {
 	}
 	defer ln.Close()
 	busyCfg := testDaemonConfig(ln.Addr().(*net.TCPAddr).Port)
-	d, err := newDaemon(paths, busyCfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, busyCfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatal(err)
 	}

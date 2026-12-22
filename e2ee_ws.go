@@ -167,7 +167,7 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		OriginPatterns:      []string{e.verifierOrigin},
+		OriginPatterns:  []string{e.verifierOrigin},
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {
@@ -351,7 +351,7 @@ func (c *e2eeConn) writeOpError(ctx context.Context, rid string, status int, msg
 }
 
 func (c *e2eeConn) opList(ctx context.Context, rid string) {
-	opCtx, cancel := context.WithTimeout(ctx, c.e.web.tmux.Timeout)
+	opCtx, cancel := context.WithTimeout(ctx, c.e.web.backend.Timeout())
 	defer cancel()
 	out, status, msg := c.e.web.listExec(opCtx, c.reauth)
 	if status != http.StatusOK {
@@ -370,7 +370,7 @@ func (c *e2eeConn) opSnapshot(ctx context.Context, op e2eeOp) {
 		c.writeOpError(ctx, op.RID, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	snapCtx, cancel := context.WithTimeout(ctx, c.e.web.tmux.Timeout)
+	snapCtx, cancel := context.WithTimeout(ctx, c.e.web.backend.Timeout())
 	defer cancel()
 	snap, err := c.e.web.captureShared(snapCtx, op.SessionID)
 	if err != nil {
@@ -440,7 +440,7 @@ func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan st
 	}
 	c.subMu.Unlock()
 
-	authCtx, cancel := context.WithTimeout(ctx, c.e.web.tmux.Timeout)
+	authCtx, cancel := context.WithTimeout(ctx, c.e.web.backend.Timeout())
 	_, err := c.e.web.authorizeMeta(authCtx, op.SessionID)
 	cancel()
 	if err != nil {

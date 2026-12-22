@@ -1,0 +1,223 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func keeperBackendForTest(t *testing.T, paths Paths, name, command string, args ...string) (*KeeperBackend, discoveredSession) {
+	t.Helper()
+	sess := startKeeperInPaths(t, paths, name, command, args...)
+	b := &KeeperBackend{RunDir: paths.RunDir}
+	t.Cleanup(b.Close)
+	return b, sess
+}
+
+func TestKeeperBackendListMetaSnapshotPasteKeys(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "bk", "/bin/cat")
+	ctx := context.Background()
+
+	list, err := b.List(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != sess.Meta.SID {
+		t.Fatalf("List: %+v err=%v", list, err)
+	}
+	meta, err := b.Meta(ctx, sess.Meta.SID)
+	if err != nil || meta.KeeperPID != sess.Meta.KeeperPID || meta.ChildPID != sess.Meta.ChildPID {
+		t.Fatalf("Meta: %+v err=%v", meta, err)
+	}
+	if err := b.PasteText(ctx, sess.Meta.SID, "hello-keeper\n"); err != nil {
+		t.Fatalf("PasteText: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		snap, err := b.Snapshot(ctx, sess.Meta.SID, 100, 16<<10)
+		return err == nil && strings.Contains(snap.Text, "hello-keeper")
+	}, "paste visible in snapshot")
+	if err := b.SendKey(ctx, sess.Meta.SID, "tab"); err != nil {
+		t.Fatalf("SendKey tab: %v", err)
+	}
+	if err := b.SendKey(ctx, sess.Meta.SID, "bogus-key"); err == nil {
+		t.Fatal("SendKey bogus accepted")
+	}
+	if _, err := b.Meta(ctx, "ffffffffffffffffffffffff"); err == nil {
+		t.Fatal("Meta unknown sid accepted")
+	}
+	if _, err := b.Meta(ctx, "../escape"); err == nil {
+		t.Fatal("Meta invalid sid accepted")
+	}
+}
+
+func TestKeeperBackendBracketedPasteWrap(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "bp", "/bin/sh", "-c", "printf '\\033[?2004h'; exec cat")
+	ctx := context.Background()
+	waitFor(t, 3*time.Second, func() bool {
+		m, err := b.Meta(ctx, sess.Meta.SID)
+		return err == nil && m.BracketedPaste
+	}, "bracketed paste mode on")
+	if err := b.PasteText(ctx, sess.Meta.SID, "wrapped\n"); err != nil {
+		t.Fatalf("PasteText: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		snap, err := b.Snapshot(ctx, sess.Meta.SID, 100, 16<<10)
+		return err == nil && strings.Contains(snap.Text, "200~")
+	}, "bracketed markers in echoed paste")
+}
+
+func TestKeeperBackendOwnershipRefusal(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "own", "/bin/cat")
+	ctx := context.Background()
+
+	stdinR, stdinW := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		done <- runLocalClient(sess.SocketPath, "own", stdinR, nil, nil, io.Discard, io.Discard)
+	}()
+	waitFor(t, 3*time.Second, func() bool {
+		m, err := b.Meta(ctx, sess.Meta.SID)
+		return err == nil && m.Attached == 1
+	}, "local attached")
+	if err := b.PasteText(ctx, sess.Meta.SID, "nope\n"); err != errInputOwned {
+		t.Fatalf("PasteText while local attached = %v, want errInputOwned", err)
+	}
+	if err := b.SendKey(ctx, sess.Meta.SID, "enter"); err != errInputOwned {
+		t.Fatalf("SendKey while local attached = %v, want errInputOwned", err)
+	}
+	stdinW.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("local client did not detach")
+	}
+	if err := b.PasteText(ctx, sess.Meta.SID, "now-ok\n"); err != nil {
+		t.Fatalf("PasteText after detach: %v", err)
+	}
+}
+
+func TestKeeperBackendResolveAndShareIdentity(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "pinme", "/bin/cat")
+	ctx := context.Background()
+	for _, sel := range []string{"pinme", sess.Meta.SID, sess.Meta.SID[:10]} {
+		got, err := b.ResolveSelector(ctx, sel)
+		if err != nil || got.ID != sess.Meta.SID {
+			t.Fatalf("ResolveSelector %q: %+v err=%v", sel, got, err)
+		}
+	}
+	meta, err := b.Meta(ctx, sess.Meta.SID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(paths.State, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, added, err := store.AddShare(meta); err != nil || !added {
+		t.Fatalf("AddShare: added=%v err=%v", added, err)
+	}
+	if !store.MatchShare(meta) {
+		t.Fatal("share does not match its keeper session")
+	}
+	// A restarted same-name keeper (new sid/pid) must not match the
+	// old pin: migration fails closed.
+	if err := stopKeeper(sess.SocketPath); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		return len(discoverSessions(paths.RunDir)) == 0
+	}, "first keeper gone")
+	sess2 := startKeeperInPaths(t, paths, "pinme", "/bin/cat")
+	meta2, err := b.Meta(ctx, sess2.Meta.SID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.MatchShare(meta2) {
+		t.Fatal("stale pin matched restarted session")
+	}
+}
+
+func TestKeeperDaemonAdminShare(t *testing.T) {
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	d, err := NewDaemon(paths, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.backend.(*KeeperBackend); !ok {
+		t.Fatalf("default backend = %T, want KeeperBackend", d.backend)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+	sess := startKeeperInPaths(t, paths, "adminshare", "/bin/cat")
+
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp AdminShareResponse
+	req := struct {
+		Session string `json:"session"`
+	}{Session: "adminshare"}
+	if err := admin.do(http.MethodPost, "/admin/share", req, &resp); err != nil || !resp.Added {
+		t.Fatalf("admin share by name: %+v err=%v", resp, err)
+	}
+	if resp.Share.KeeperPID != sess.Meta.KeeperPID || resp.Share.SessionID != sess.Meta.SID {
+		t.Fatalf("share identity: %+v", resp.Share)
+	}
+	var listResp struct {
+		Sessions []AdminSession `json:"sessions"`
+	}
+	if err := admin.do(http.MethodGet, "/admin/sessions", nil, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, s := range listResp.Sessions {
+		if s.ID == sess.Meta.SID && s.Active {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("admin sessions missing active keeper share: %+v", listResp.Sessions)
+	}
+	// Share by managed child PID.
+	_, _ = d.store.RemoveShare(sess.Meta.SID)
+	pidReq := struct {
+		PID int `json:"pid"`
+	}{PID: sess.Meta.ChildPID}
+	if err := admin.do(http.MethodPost, "/admin/share", pidReq, &resp); err != nil || !resp.Added {
+		t.Fatalf("admin share by pid: %+v err=%v", resp, err)
+	}
+}
+
+func TestKeeperHelloIncompatibleProto(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	go func() {
+		// Consume hello, reply with incompatible ack proto.
+		_, _, _ = readFrame(server)
+		payload, _ := marshalFrame(ackMsg{SID: "aaaaaaaaaaaaaaaaaaaaaaaa", Proto: 99})
+		_ = writeFrame(server, frameHelloAck, payload)
+		time.Sleep(50 * time.Millisecond)
+	}()
+	if _, err := keeperHello(client, "remote", 0, 0); err == nil {
+		t.Fatal("incompatible proto accepted")
+	} else if !strings.Contains(err.Error(), "incompatible") {
+		t.Fatalf("err = %v", err)
+	}
+	// Encoding sanity for the pipe helpers used above.
+	if _, err := json.Marshal(ackMsg{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Getpid
+}

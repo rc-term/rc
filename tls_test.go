@@ -212,7 +212,7 @@ func TestDaemonTLSEnrollmentAndVerification(t *testing.T) {
 	cfg.MaxBytes = 64 << 10
 	cfg.MaxClients = 4
 	cfg.MaxConnections = 16
-	d, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+	d, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("newDaemon: %v", err)
 	}
@@ -467,7 +467,7 @@ func TestDaemonTLSRepeatedShutdown(t *testing.T) {
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
 	for i := 0; i < 5; i++ {
-		d, err := newDaemon(paths, cfg, &daemonDeps{tmux: e.tm, logger: log.New(io.Discard, "", 0)})
+		d, err := newDaemon(paths, cfg, &daemonDeps{backend: &TmuxBackend{Tm: e.tm}, logger: log.New(io.Discard, "", 0)})
 		if err != nil {
 			t.Fatalf("iteration %d newDaemon: %v", i, err)
 		}

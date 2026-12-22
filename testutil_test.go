@@ -221,7 +221,7 @@ func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*
 		if err != nil {
 			t.Fatalf("resolve share %q: %v", name, err)
 		}
-		if _, _, err := store.AddShare(meta); err != nil {
+		if _, _, err := store.AddShare(tmuxMetaToBackend(meta)); err != nil {
 			t.Fatalf("add share %q: %v", name, err)
 		}
 	}
@@ -233,7 +233,7 @@ func newWebFixture(t *testing.T, e *tmuxTestEnv, shareNames []string, mod func(*
 	if err != nil {
 		t.Fatalf("ConsumeEnrollment: %v", err)
 	}
-	web, err := NewWebServer(WebOptions{Config: cfg, Tmux: e.tm, Store: store, Logger: log.New(io.Discard, "", 0)})
+	web, err := NewWebServer(WebOptions{Config: cfg, Backend: &TmuxBackend{Tm: e.tm}, Store: store, Logger: log.New(io.Discard, "", 0)})
 	if err != nil {
 		t.Fatalf("NewWebServer: %v", err)
 	}

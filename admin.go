@@ -35,15 +35,17 @@ type AdminStatus struct {
 }
 
 type AdminSession struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Created   int64  `json:"created"`
-	ServerPID int    `json:"tmux_server_pid"`
-	Active    bool   `json:"active"`
-	Attached  int    `json:"attached"`
-	Windows   int    `json:"windows"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Created       int64  `json:"created"`
+	ServerPID     int    `json:"tmux_server_pid,omitempty"`
+	KeeperPID     int    `json:"keeper_pid,omitempty"`
+	KeeperStarted int64  `json:"keeper_started,omitempty"`
+	Active        bool   `json:"active"`
+	Attached      int    `json:"attached"`
+	Windows       int    `json:"windows"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
 }
 
 type AdminPairResponse struct {
@@ -105,18 +107,18 @@ func (d *Daemon) status() AdminStatus {
 
 func (d *Daemon) adminSessions(ctx context.Context) ([]AdminSession, error) {
 	shares := d.store.ListShares()
-	raw, err := d.tmux.ListSessions(ctx)
+	raw, err := d.backend.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[string]RawSession, len(raw))
+	byID := make(map[string]backendSession, len(raw))
 	for _, rs := range raw {
 		byID[rs.ID] = rs
 	}
 	out := make([]AdminSession, 0, len(shares))
 	for _, sh := range shares {
-		row := AdminSession{ID: sh.SessionID, Name: sh.Name, Created: sh.Created, ServerPID: sh.ServerPID}
-		if rs, ok := byID[sh.SessionID]; ok && rs.Name == sh.Name && rs.Created == sh.Created && rs.ServerPID == sh.ServerPID {
+		row := AdminSession{ID: sh.SessionID, Name: sh.Name, Created: sh.Created, ServerPID: sh.ServerPID, KeeperPID: sh.KeeperPID, KeeperStarted: sh.KeeperStarted}
+		if rs, ok := byID[sh.SessionID]; ok && d.store.MatchShare(rs) {
 			row.Active = true
 			row.Attached = rs.Attached
 			row.Windows = rs.Windows
@@ -128,7 +130,7 @@ func (d *Daemon) adminSessions(ctx context.Context) ([]AdminSession, error) {
 	return out, nil
 }
 
-func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, exact *SessionMeta) (AdminShareResponse, error) {
+func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, exact *backendSession) (AdminShareResponse, error) {
 	modes := 0
 	if sessionName != "" {
 		modes++
@@ -142,19 +144,19 @@ func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, ex
 	if modes != 1 {
 		return AdminShareResponse{}, &adminError{http.StatusBadRequest, "provide exactly one of session, pid, or exact identity"}
 	}
-	var meta SessionMeta
+	var meta backendSession
 	var err error
 	switch {
 	case sessionName != "":
-		meta, err = d.tmux.ResolveSessionName(ctx, sessionName)
+		meta, err = d.backend.ResolveSelector(ctx, sessionName)
 	case pid != 0:
-		meta, err = d.tmux.ResolveSessionPID(ctx, pid)
+		meta, err = d.backend.ResolveSelector(ctx, strconv.Itoa(pid))
 	default:
-		if !sessionIDRe.MatchString(exact.SessionID) || exact.Name == "" || exact.Created <= 0 || exact.ServerPID <= 0 {
+		if !validBackendSessionID(exact.ID) || exact.Name == "" || exact.Created <= 0 || (exact.KeeperPID <= 0 && exact.ServerPID <= 0) {
 			return AdminShareResponse{}, &adminError{http.StatusBadRequest, "incomplete exact session identity"}
 		}
-		meta, err = d.tmux.SessionMeta(ctx, exact.SessionID)
-		if err == nil && (meta.Name != exact.Name || meta.Created != exact.Created || meta.ServerPID != exact.ServerPID) {
+		meta, err = d.backend.Meta(ctx, exact.ID)
+		if err == nil && (meta.Name != exact.Name || meta.Created != exact.Created || meta.KeeperPID != exact.KeeperPID || meta.KeeperStarted != exact.KeeperStarted || meta.ServerPID != exact.ServerPID) {
 			return AdminShareResponse{}, &adminError{http.StatusConflict, "session identity changed; refusing to share"}
 		}
 	}
@@ -191,7 +193,7 @@ func writeAdminError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errAmbiguousDevice):
 		status, msg = http.StatusConflict, "device id is ambiguous; use a longer prefix"
 	case errors.Is(err, context.DeadlineExceeded):
-		status, msg = http.StatusGatewayTimeout, "tmux timeout"
+		status, msg = http.StatusGatewayTimeout, "backend timeout"
 	}
 	if msg == "" {
 		// The admin API is a same-user Unix socket, so a sanitized detail
@@ -271,20 +273,22 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			var req struct {
-				Session   string `json:"session"`
-				PID       int    `json:"pid"`
-				SessionID string `json:"session_id"`
-				Name      string `json:"name"`
-				Created   int64  `json:"created"`
-				ServerPID int    `json:"server_pid"`
+				Session       string `json:"session"`
+				PID           int    `json:"pid"`
+				SessionID     string `json:"session_id"`
+				Name          string `json:"name"`
+				Created       int64  `json:"created"`
+				ServerPID     int    `json:"server_pid"`
+				KeeperPID     int    `json:"keeper_pid"`
+				KeeperStarted int64  `json:"keeper_started"`
 			}
 			if err := decodeAdminBody(r, &req); err != nil {
 				writeAdminError(w, err)
 				return
 			}
-			var exact *SessionMeta
-			if req.SessionID != "" || req.Name != "" || req.Created != 0 || req.ServerPID != 0 {
-				exact = &SessionMeta{SessionID: req.SessionID, Name: req.Name, Created: req.Created, ServerPID: req.ServerPID}
+			var exact *backendSession
+			if req.SessionID != "" || req.Name != "" || req.Created != 0 || req.ServerPID != 0 || req.KeeperPID != 0 || req.KeeperStarted != 0 {
+				exact = &backendSession{ID: req.SessionID, Name: req.Name, Created: req.Created, ServerPID: req.ServerPID, KeeperPID: req.KeeperPID, KeeperStarted: req.KeeperStarted}
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			defer cancel()
