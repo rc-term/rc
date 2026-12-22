@@ -13,7 +13,9 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +26,9 @@ import (
 const (
 	e2eeHandshakeTimeout = 15 * time.Second
 	e2eePendingCap       = 8
+	e2eeMaxAuthedConns   = 16
+	e2eeOpQueueCap       = 32
+	e2eeReadIdleTimeout  = 30 * time.Second
 	e2eeMaxSubsPerConn   = 16
 	e2eeMaxOpJSON        = 256 << 10
 )
@@ -35,6 +40,7 @@ type E2EEServer struct {
 	verifierOrigin string
 	publicHost     string
 	pending        chan struct{}
+	authed         chan struct{}
 }
 
 func NewE2EEServer(web *WebServer, pub *bundlePublisher, macPriv ed25519.PrivateKey, cfg Config) (*E2EEServer, error) {
@@ -48,6 +54,7 @@ func NewE2EEServer(web *WebServer, pub *bundlePublisher, macPriv ed25519.Private
 		macPriv:        macPriv,
 		verifierOrigin: origin,
 		pending:        make(chan struct{}, e2eePendingCap),
+		authed:         make(chan struct{}, e2eeMaxAuthedConns),
 	}
 	if u, perr := parsePublicURL(cfg.PublicURL); perr == nil {
 		e.publicHost = hostFromURL(u)
@@ -70,7 +77,7 @@ func (e *E2EEServer) Handler() http.Handler {
 		// public hostname (the tunnel preserves Host). Local
 		// processes probing the loopback bind get the same generic
 		// 404 as any other unauthorized request.
-		if e.publicHost != "" && r.Host != e.publicHost {
+		if e.publicHost != "" && !e2eeHostMatches(r.Host, e.publicHost) {
 			writeGenericNotFound(w)
 			return
 		}
@@ -78,7 +85,19 @@ func (e *E2EEServer) Handler() http.Handler {
 	})
 }
 
+// e2eeHostMatches compares request Host against the configured public
+// hostname, ignoring case and any port (tunnels preserve the public
+// Host, which may carry an explicit port).
+func e2eeHostMatches(reqHost, publicHost string) bool {
+	h := reqHost
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.EqualFold(h, publicHost)
+}
+
 func (e *E2EEServer) handleManifest(w http.ResponseWriter, r *http.Request) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	if r.Method != http.MethodGet {
 		writeGenericNotFound(w)
 		return
@@ -95,6 +114,7 @@ func (e *E2EEServer) handleManifest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *E2EEServer) handleBundleApp(w http.ResponseWriter, r *http.Request) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 	if r.Method != http.MethodGet {
 		writeGenericNotFound(w)
 		return
@@ -114,6 +134,8 @@ type e2eeConn struct {
 	recvCS   *noise.CipherState
 	writeMu  sync.Mutex
 	deviceID string
+
+	opQueue chan func()
 
 	subMu sync.Mutex
 	subs  map[string]*e2eeSub
@@ -158,10 +180,16 @@ func (c *e2eeConn) readFrame(ctx context.Context) ([]byte, error) {
 
 func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	// Bound concurrent unauthenticated handshakes; failures before a
-	// completed handshake are indistinguishable generic 404s.
+	// completed handshake are indistinguishable generic 404s. The
+	// pending slot is released as soon as the handshake authenticates
+	// (authed connections get their own cap below) — holding it for
+	// the whole connection let 8 sessions exhaust handshakes.
+	releasePending := func() {}
 	select {
 	case e.pending <- struct{}{}:
-		defer func() { <-e.pending }()
+		var once sync.Once
+		releasePending = func() { once.Do(func() { <-e.pending }) }
+		defer releasePending()
 	default:
 		writeGenericNotFound(w)
 		return
@@ -205,7 +233,7 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sendCS, recvCS := resp.transport()
-	conn := &e2eeConn{e: e, ws: ws, sendCS: sendCS, recvCS: recvCS, subs: make(map[string]*e2eeSub)}
+	conn := &e2eeConn{e: e, ws: ws, sendCS: sendCS, recvCS: recvCS, subs: make(map[string]*e2eeSub), opQueue: make(chan func(), e2eeOpQueueCap)}
 
 	// Flight 3: first transport frame authenticates (or enrolls).
 	_, f3raw, err := ws.Read(hsCtx)
@@ -223,8 +251,31 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn.deviceID = device.ID
 	e.web.store.TouchDevice(device.ID)
 
+	// Authenticated-connection cap (separate from pending), then
+	// release the pending handshake slot.
+	select {
+	case e.authed <- struct{}{}:
+		defer func() { <-e.authed }()
+		releasePending()
+	default:
+		return
+	}
+
 	// Revocation/exposure watcher: same hub the SSE streams use.
-	regID, revoked := e.web.revocations.register(device.ID)
+	// Re-verify enrollment and register atomically under authGate
+	// so a revoke landing between flight-3 authentication and
+	// registration cannot leave a live channel for a dead device.
+	e.web.authGate.RLock()
+	_, stillEnrolled := e.web.store.DeviceByID(device.ID)
+	var regID uint64
+	var revoked <-chan struct{}
+	if stillEnrolled {
+		regID, revoked = e.web.revocations.register(device.ID)
+	}
+	e.web.authGate.RUnlock()
+	if !stillEnrolled {
+		return
+	}
 	defer e.web.revocations.unregister(regID)
 	watchDone := make(chan struct{})
 	defer close(watchDone)
@@ -258,6 +309,12 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 			return Device{}, false
 		}
 		if err := verifyFlight3EnrollSig(f, hFinal, minVersion); err != nil {
+			return Device{}, false
+		}
+		// Only spend the shared enrollment budget on capabilities
+		// that actually exist (mirrors the HTTP enrollment check);
+		// otherwise self-signed junk exhausts it for the owner.
+		if !e.web.store.ValidEnrollment(f.Capability) {
 			return Device{}, false
 		}
 		if !e.web.limiter.Allow("enroll", enrollRateLimit, enrollRateWindow) {
@@ -304,6 +361,15 @@ func (c *e2eeConn) reauth() (Device, bool) {
 
 func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 	defer c.closeSubs()
+	// Serialized worker for write ops: paste/keys execute in
+	// arrival order on one goroutine with a bounded queue, instead
+	// of an unbounded goroutine per op racing nonce allocation.
+	go func() {
+		for job := range c.opQueue {
+			job()
+		}
+	}()
+	defer close(c.opQueue)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -313,9 +379,23 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 			return
 		default:
 		}
-		plain, err := c.readFrame(ctx)
-		if err != nil {
-			return
+		// Idle keepalive: bound each read wait and ping on timeout
+		// so half-open peers are reaped instead of pinning a slot.
+		var plain []byte
+		for {
+			rctx, cancel := context.WithTimeout(ctx, e2eeReadIdleTimeout)
+			var err error
+			plain, err = c.readFrame(rctx)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+					if perr := c.ws.Ping(ctx); perr == nil {
+						continue
+					}
+				}
+				return
+			}
+			break
 		}
 		if len(plain) > e2eeMaxOpJSON {
 			return
@@ -337,9 +417,17 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 		case "unsubscribe":
 			c.opUnsubscribe(op.SessionID)
 		case "paste":
-			go c.opPaste(ctx, op)
+			select {
+			case c.opQueue <- func() { c.opPaste(ctx, op) }:
+			default:
+				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
+			}
 		case "keys":
-			go c.opKeys(ctx, op)
+			select {
+			case c.opQueue <- func() { c.opKeys(ctx, op) }:
+			default:
+				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
+			}
 		default:
 			c.writeOpError(ctx, op.RID, http.StatusBadRequest, "unknown op")
 		}
@@ -427,6 +515,15 @@ func (c *e2eeConn) opKeys(ctx context.Context, op e2eeOp) {
 }
 
 func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan struct{}) {
+	// Re-authenticate like every other op: subscribe must not be an
+	// existence oracle for revoked devices.
+	c.e.web.authGate.RLock()
+	_, enrolled := c.reauth()
+	c.e.web.authGate.RUnlock()
+	if !enrolled {
+		c.writeOpError(ctx, op.RID, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	c.subMu.Lock()
 	if _, exists := c.subs[op.SessionID]; exists {
 		c.subMu.Unlock()
@@ -457,6 +554,11 @@ func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan st
 	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
 	go func() {
 		defer unsubscribe()
+		defer func() {
+			c.subMu.Lock()
+			delete(c.subs, op.SessionID)
+			c.subMu.Unlock()
+		}()
 		for {
 			select {
 			case <-subCtx.Done():
