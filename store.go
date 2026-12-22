@@ -247,7 +247,10 @@ func (s *Store) load() error {
 	}
 	seenSession := make(map[string]bool)
 	for _, sh := range st.Shares {
-		if !sessionIDRe.MatchString(sh.SessionID) || sh.Created <= 0 || sh.ServerPID <= 0 || sh.Name == "" || hasControl(sh.Name) {
+		// Keeper shares pin KeeperPID (+start token) with ServerPID 0;
+		// legacy tmux shares pin ServerPID with KeeperPID 0. Either
+		// identity is valid state (matching stays fail-closed).
+		if !validBackendSessionID(sh.SessionID) || sh.Created <= 0 || (sh.KeeperPID <= 0 && sh.ServerPID <= 0) || sh.Name == "" || hasControl(sh.Name) {
 			return errors.New("invalid shared session in state")
 		}
 		if seenSession[sh.SessionID] {

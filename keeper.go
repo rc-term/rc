@@ -865,12 +865,22 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 func keeperProcessEnv() []string {
 	env := os.Environ()
 	out := env[:0]
+	hasMemLimit := false
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
 		if key == "TMUX" || key == "TMUX_PANE" || key == "TMUX_TMPDIR" {
 			continue
 		}
+		if key == "GOMEMLIMIT" {
+			hasMemLimit = true
+		}
 		out = append(out, kv)
+	}
+	if !hasMemLimit {
+		// Soft heap ceiling for the long-lived keeper process only:
+		// scrollback/ring caps bound the live set well below this;
+		// the limit just stops GC retention from hoarding churn.
+		out = append(out, "GOMEMLIMIT=256MiB")
 	}
 	return out
 }

@@ -16,7 +16,9 @@ import (
 )
 
 const (
-	vtDefaultScrollbackLines = 5000
+	// 2000 lines matches the server's max snapshot depth: deeper
+	// scrollback is unobservable remotely and only costs keeper RSS.
+	vtDefaultScrollbackLines = 2000
 	vtMaxScrollbackCells     = 1 << 20
 	vtMaxCols                = 1000
 	vtMaxRows                = 1000

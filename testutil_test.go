@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 2 && os.Args[1] == "__keep" {
 		os.Exit(cmdKeep(os.Args[2:], os.Stderr))
 	}
+	if os.Getenv("RC_AS_CLI") == "1" {
+		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	os.Exit(m.Run())
 }
 
