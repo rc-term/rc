@@ -307,15 +307,6 @@ func newGatedListener(bind func() (net.Listener, error), gate *gateState, stop <
 
 func (g *gatedListener) state() *gateState { return g.gate }
 
-func (g *gatedListener) setWallDeadline(t time.Time) {
-	s := g.state()
-	if t.IsZero() {
-		s.wallDeadline.Store(0)
-		return
-	}
-	s.wallDeadline.Store(t.UnixNano())
-}
-
 // snapshotLocked returns tracked conns; caller holds s.mu.
 func (s *gateState) snapshotLocked() []net.Conn {
 	live := make([]net.Conn, 0, len(s.conns))
@@ -554,8 +545,7 @@ func (g *gatedListener) Addr() net.Addr {
 	return &net.TCPAddr{}
 }
 
-func (g *gatedListener) SetEnabled(on bool) { g.state().setEnabled(on) }
-func (g *gatedListener) Enabled() bool      { return g.state().enabled.Load() }
+func (g *gatedListener) Enabled() bool { return g.state().enabled.Load() }
 
 // applyExposure atomically publishes a full exposure transition
 // (enabled, generation, wall deadline, read-only) under s.mu, so an
@@ -593,27 +583,6 @@ func (s *gateState) applyExposure(enabled bool, gen uint64, deadline time.Time, 
 		_ = c.Close()
 	}
 	if !enabled {
-		s.closeUnderlyings()
-	}
-}
-
-func (s *gateState) setEnabled(on bool) {
-	s.mu.Lock()
-	s.enabled.Store(on)
-	s.broadcastLocked()
-	var live []net.Conn
-	if !on {
-		// Exposure off is immediate: snapshot every tracked connection
-		// (keep-alive requests, SSE streams) under the same lock
-		// Accept uses, then close them outside it.
-		s.wallDeadline.Store(0)
-		live = s.snapshotLocked()
-	}
-	s.mu.Unlock()
-	for _, c := range live {
-		_ = c.Close()
-	}
-	if !on {
 		s.closeUnderlyings()
 	}
 }

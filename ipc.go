@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -197,10 +196,9 @@ func newSessionID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func keeperDirName(sid string) string { return sid }
-func socketFileName() string          { return "s" }
-func metaFileName() string            { return "meta.json" }
-func launchFileName() string          { return "launch.json" }
+func socketFileName() string { return "s" }
+func metaFileName() string   { return "meta.json" }
+func launchFileName() string { return "launch.json" }
 
 func socketPathValid(path string) bool { return len(path) < 100 }
 
@@ -320,63 +318,21 @@ func pidAlive(pid int) bool {
 
 // resolveSelector maps a user selector (name, session id or prefix,
 // child/keeper PID) to exactly one live session.
+// resolveSelector adapts discovered sessions to the shared backend
+// selector resolution (exact name, exact/prefix id, managed PID)
+// so CLI and backend paths cannot drift apart.
 func resolveSelector(sessions []discoveredSession, sel string) (discoveredSession, error) {
-	if sel == "" {
-		return discoveredSession{}, errSessionNotFound
-	}
-	// Exact name.
-	var byName []discoveredSession
+	converted := make([]backendSession, 0, len(sessions))
 	for _, s := range sessions {
-		if s.Meta.Name == sel {
-			byName = append(byName, s)
-		}
+		converted = append(converted, keeperToBackend(s))
 	}
-	if len(byName) == 1 {
-		return byName[0], nil
+	match, err := resolveBackendSelector(converted, sel)
+	if err != nil {
+		return discoveredSession{}, err
 	}
-	if len(byName) > 1 {
-		return discoveredSession{}, fmt.Errorf("%w: %q matches %d sessions", errAmbiguousSession, sel, len(byName))
-	}
-	// Exact session id, then unique prefix (min 6 chars).
 	for _, s := range sessions {
-		if s.Meta.SID == sel {
+		if s.Meta.SID == match.ID {
 			return s, nil
-		}
-	}
-	if len(sel) >= 6 {
-		var byPrefix []discoveredSession
-		for _, s := range sessions {
-			if strings.HasPrefix(s.Meta.SID, sel) {
-				byPrefix = append(byPrefix, s)
-			}
-		}
-		if len(byPrefix) == 1 {
-			return byPrefix[0], nil
-		}
-		if len(byPrefix) > 1 {
-			return discoveredSession{}, fmt.Errorf("%w: %q matches %d sessions", errAmbiguousSession, sel, len(byPrefix))
-		}
-	}
-	// PID selectors apply to RC-managed processes only.
-	if pid, err := parseDecimalPID(sel); err == nil {
-		var byChild, byKeeper []discoveredSession
-		for _, s := range sessions {
-			if s.Meta.ChildPID == pid {
-				byChild = append(byChild, s)
-			}
-			if s.Meta.KeeperPID == pid {
-				byKeeper = append(byKeeper, s)
-			}
-		}
-		switch {
-		case len(byChild) == 1 && len(byKeeper) == 0:
-			return byChild[0], nil
-		case len(byKeeper) == 1 && len(byChild) == 0:
-			return byKeeper[0], nil
-		case len(byChild) == 1 && len(byKeeper) == 1 && byChild[0].Meta.SID == byKeeper[0].Meta.SID:
-			return byChild[0], nil
-		case len(byChild)+len(byKeeper) > 0:
-			return discoveredSession{}, fmt.Errorf("%w: pid %d matches multiple sessions", errAmbiguousSession, pid)
 		}
 	}
 	return discoveredSession{}, errSessionNotFound

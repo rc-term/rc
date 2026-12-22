@@ -45,8 +45,6 @@
   let sessions = [];
   let currentId = null;
   let streamAbort = null;
-  let popKey = null;
-  let popDeviceID = '';
   let retryTimer = null;
   let retryDelay = 1000;
   let snapshotText = '';
@@ -250,13 +248,6 @@
       return null;
     }
   }
-
-  const popReady = loadDeviceKey().then((record) => {
-    if (record) {
-      popKey = record.privateKey;
-      popDeviceID = record.deviceID || '';
-    }
-  });
 
   // --- E2EE transport -------------------------------------------------------
   // Noise_NN_25519_AESGCM_SHA256 with transcript-bound signatures, matching
@@ -549,11 +540,7 @@
     if (record && !record.deviceID) {
       record.deviceID = ready.deviceId;
       try { await saveDeviceRecord(record); } catch (_) { /* keep in-memory key for this load */ }
-      popKey = record.privateKey;
-      popDeviceID = ready.deviceId;
     } else if (record) {
-      popKey = record.privateKey;
-      popDeviceID = record.deviceID;
       devID = record.deviceID;
     }
     return conn;

@@ -18,7 +18,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -100,29 +99,3 @@ func (p *bundlePublisher) manifestJSON() ([]byte, error) {
 
 // appBytes returns the exact embedded bundle bytes.
 func (p *bundlePublisher) appBytes() []byte { return p.app }
-
-// bundleManifestVerify is the Go-side mirror of the verifier checks,
-// used by tests and `rc doctor`-style diagnostics: signature, expiry,
-// schema shape. Version policy (monotonic/floor) is client+server
-// state, not part of the signature check.
-func bundleManifestVerify(man bundleManifest, macPub ed25519.PublicKey, now time.Time) error {
-	if man.Version == 0 || man.App != bundleAppName {
-		return fmt.Errorf("invalid manifest fields")
-	}
-	sumBytes, err := hex.DecodeString(man.SHA256)
-	if err != nil || len(sumBytes) != 32 || strings.ToLower(man.SHA256) != man.SHA256 {
-		return fmt.Errorf("invalid manifest sha256")
-	}
-	sig, err := base64.StdEncoding.DecodeString(man.Sig)
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		return fmt.Errorf("invalid manifest signature encoding")
-	}
-	if now.Unix() > man.ExpiresUnix {
-		return fmt.Errorf("manifest expired")
-	}
-	canon := bundleManifestCanonical(man.Version, man.ExpiresUnix, man.SHA256)
-	if !ed25519.Verify(macPub, []byte(canon), sig) {
-		return fmt.Errorf("manifest signature invalid")
-	}
-	return nil
-}

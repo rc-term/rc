@@ -346,13 +346,12 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 }
 
 type e2eeOp struct {
-	Op            string `json:"op"`
-	RID           string `json:"rid"`
-	SessionID     string `json:"sessionId"`
-	Text          string `json:"text"`
-	Key           string `json:"key"`
-	RequestID     string `json:"requestId"`
-	BundleVersion uint32 `json:"bundleVersion"`
+	Op        string `json:"op"`
+	RID       string `json:"rid"`
+	SessionID string `json:"sessionId"`
+	Text      string `json:"text"`
+	Key       string `json:"key"`
+	RequestID string `json:"requestId"`
 }
 
 func (c *e2eeConn) reauth() (Device, bool) {

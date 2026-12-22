@@ -563,7 +563,6 @@ func (d *Daemon) adminHandler() http.Handler {
 }
 
 type adminClient struct {
-	socket string
 	client *http.Client
 }
 
@@ -593,7 +592,7 @@ func newAdminClient(paths Paths) (*adminClient, error) {
 		},
 	}
 	c := &http.Client{Transport: tr, Timeout: 10 * time.Second}
-	return &adminClient{socket: socket, client: c}, nil
+	return &adminClient{client: c}, nil
 }
 
 func (c *adminClient) do(method, path string, in, out any) error {

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"os"
 	"syscall"
 )
 
@@ -21,13 +20,4 @@ func termMakeRaw(tio *syscall.Termios) {
 		tio.Cc[syscall.VTIME] = 0
 		tio.Cc[syscall.VMIN] = 1
 	}
-}
-
-func stdinTermios() (*os.File, *syscall.Termios, bool) {
-	f := os.Stdin
-	tio, err := termGet(f)
-	if err != nil {
-		return f, nil, false
-	}
-	return f, tio, true
 }

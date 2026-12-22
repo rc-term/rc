@@ -1277,12 +1277,13 @@ func TestDedupeErrorStatuses(t *testing.T) {
 		{context.Canceled, http.StatusServiceUnavailable},
 	} {
 		rec := httptest.NewRecorder()
-		ws.writeDedupeError(rec, tc.err)
+		status, msg := ws.dedupeErrorStatus(tc.err)
+		writeError(rec, status, msg)
 		if rec.Code != tc.want {
-			t.Errorf("writeDedupeError(%v) status=%d want=%d", tc.err, rec.Code, tc.want)
+			t.Errorf("dedupeErrorStatus(%v) status=%d want=%d", tc.err, rec.Code, tc.want)
 		}
 		if !strings.Contains(rec.Body.String(), `"error"`) {
-			t.Errorf("writeDedupeError(%v) missing JSON error", tc.err)
+			t.Errorf("dedupeErrorStatus(%v) missing JSON error", tc.err)
 		}
 	}
 }

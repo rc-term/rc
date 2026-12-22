@@ -577,7 +577,7 @@ func TestDaemonStopBoundedWithStalledPoll(t *testing.T) {
 	}
 	// Replace the hub with a poller that deliberately ignores cancellation.
 	oldHub := d.web.hub
-	oldHub.close()
+	_ = oldHub.closeContext(context.Background())
 	pollStarted := make(chan struct{}, 1)
 	release := make(chan struct{})
 	stalled := newHub(10*time.Millisecond, time.Hour, func(ctx context.Context, id string) (Snapshot, error) {
@@ -1906,5 +1906,39 @@ func TestAdminOffDisablesExposureOnPersistFailure(t *testing.T) {
 	}
 	if st.Exposed {
 		t.Fatal("exposure still enabled after failed /admin/off persistence")
+	}
+}
+
+// Test-only gate drivers (moved from daemon.go: production toggles
+// exposure exclusively through Daemon.setExposure/applyExposure).
+func (g *gatedListener) SetEnabled(on bool) { g.state().setEnabled(on) }
+
+func (g *gatedListener) setWallDeadline(t time.Time) {
+	s := g.state()
+	if t.IsZero() {
+		s.wallDeadline.Store(0)
+		return
+	}
+	s.wallDeadline.Store(t.UnixNano())
+}
+
+func (s *gateState) setEnabled(on bool) {
+	s.mu.Lock()
+	s.enabled.Store(on)
+	s.broadcastLocked()
+	var live []net.Conn
+	if !on {
+		// Exposure off is immediate: snapshot every tracked connection
+		// (keep-alive requests, SSE streams) under the same lock
+		// Accept uses, then close them outside it.
+		s.wallDeadline.Store(0)
+		live = s.snapshotLocked()
+	}
+	s.mu.Unlock()
+	for _, c := range live {
+		_ = c.Close()
+	}
+	if !on {
+		s.closeUnderlyings()
 	}
 }

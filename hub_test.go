@@ -14,7 +14,7 @@ func TestHubNoPollingWithoutSubscribers(t *testing.T) {
 		calls.Add(1)
 		return Snapshot{SessionID: id, Text: "same"}, nil
 	})
-	defer h.close()
+	defer func() { _ = h.closeContext(context.Background()) }()
 
 	time.Sleep(150 * time.Millisecond)
 	if got := calls.Load(); got != 0 {
@@ -45,7 +45,7 @@ func TestHubDedupesAndSharesSubscriptions(t *testing.T) {
 		calls.Add(1)
 		return Snapshot{SessionID: id, Text: "constant"}, nil
 	})
-	defer h.close()
+	defer func() { _ = h.closeContext(context.Background()) }()
 	ch1, unsub1 := h.subscribe("$0")
 	defer unsub1()
 	ch2, unsub2 := h.subscribe("$0")
@@ -82,7 +82,7 @@ func TestHubLatestWinsAndConcurrentSubscribers(t *testing.T) {
 		n.Add(1)
 		return Snapshot{SessionID: id, Text: "x"}, nil
 	})
-	defer h.close()
+	defer func() { _ = h.closeContext(context.Background()) }()
 
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
@@ -114,7 +114,7 @@ func TestHubUnavailableStopsPollErrors(t *testing.T) {
 		calls.Add(1)
 		return Snapshot{}, errForbidden
 	})
-	defer h.close()
+	defer func() { _ = h.closeContext(context.Background()) }()
 	ch, unsub := h.subscribe("$0")
 	defer unsub()
 	select {

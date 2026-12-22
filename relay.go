@@ -36,7 +36,6 @@ import (
 // (pre-shared token from the environment, never argv/logs).
 
 const (
-	relayMaxPending      = 64
 	relayMaxStreams      = 64
 	relayMaxPendingPerIP = 4  // one source cannot pin every pending slot
 	relayMaxStreamsPerIP = 16 // promoted streams per source IP (of 64 global)
@@ -611,34 +610,6 @@ func pinRelayTarget(target string) ([]string, error) {
 	return out, nil
 }
 
-// validateRelayTarget refuses non-loopback connector targets: with a
-// LAN target the relay would become a pivot to that one service.
-// Hostnames must resolve entirely to loopback addresses. There is
-// deliberately no override.
-func validateRelayTarget(target string) error {
-	host, _, err := net.SplitHostPort(target)
-	if err != nil {
-		return fmt.Errorf("invalid relay target %q: %w", target, err)
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() {
-			return nil
-		}
-		return fmt.Errorf("relay target %q is not loopback", target)
-	}
-	ips, err := relayLookupHost(host)
-	if err != nil {
-		return fmt.Errorf("relay target %q: %w", target, err)
-	}
-	for _, s := range ips {
-		ip := net.ParseIP(s)
-		if ip == nil || !ip.IsLoopback() {
-			return fmt.Errorf("relay target %q does not resolve only to loopback", target)
-		}
-	}
-	return nil
-}
-
 // relayDialTLS is a var so tests can inject dial failures.
 var relayDialTLS = func(addr, fingerprint string) (*tls.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
@@ -1147,7 +1118,11 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	if target == "" {
 		target = "127.0.0.1:8788"
 	}
-	if err := validateRelayTarget(target); err != nil {
+	// Single DNS lookup: pin the loopback-only target here and
+	// hand the literals to runRelayConnect (its preset path
+	// re-validates format without resolving again).
+	pinned, err := pinRelayTarget(target)
+	if err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 2
 	}
@@ -1156,7 +1131,7 @@ func cmdRelayConnect(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "rc relay: connecting to %s, target %s (Ctrl-C to stop)\n", flags["relay"], target)
 	if err := runRelayConnect(ctx, relayConnectOptions{
 		relayAddr: flags["relay"], token: token,
-		fingerprint: strings.ToLower(flags["fingerprint"]), target: target,
+		fingerprint: strings.ToLower(flags["fingerprint"]), target: target, targetAddrs: pinned,
 		logf: func(format string, a ...any) { fmt.Fprintf(stdout, format+"\n", a...) },
 	}); err != nil {
 		fmt.Fprintf(stderr, "rc: relay connect: %v\n", err)

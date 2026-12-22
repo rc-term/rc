@@ -786,7 +786,7 @@ func cmdList(paths Paths, args []string, stdout, stderr io.Writer) int {
 			shared[sh.ID] = true
 		}
 	}
-	printKeeperTable(stdout, sessions, shared, true)
+	printKeeperTable(stdout, sessions, shared)
 	return 0
 }
 
@@ -797,7 +797,7 @@ func keeperState(s discoveredSession) string {
 	return "detached"
 }
 
-func printKeeperTable(w io.Writer, sessions []discoveredSession, shared map[string]bool, _ bool) {
+func printKeeperTable(w io.Writer, sessions []discoveredSession, shared map[string]bool) {
 	fmt.Fprintf(w, "%-24s  %-8s  %-7s  %-18s  %-10s  %-8s  %s\n", "NAME", "ID", "PID", "COMMAND", "STATE", "SIZE", "CWD")
 	for _, s := range sessions {
 		sharedMark := ""
@@ -883,7 +883,7 @@ func resolveSessionArg(paths Paths, selector string, stdout, stderr io.Writer) (
 			if len(sessions) == 0 {
 				fmt.Fprintln(stdout, "No sessions. Start one with 'rc run -- <command>'.")
 			} else {
-				printKeeperTable(stdout, sessions, nil, false)
+				printKeeperTable(stdout, sessions, nil)
 			}
 			fmt.Fprintln(stderr, "rc: usage: select a session (run in a terminal for interactive selection)")
 			return discoveredSession{}, 2

@@ -115,10 +115,6 @@ func (h *hub) unsubscribe(sessionID string, ch chan snapshotEvent) {
 	h.signal()
 }
 
-func (h *hub) close() {
-	_ = h.closeContext(context.Background())
-}
-
 // closeContext cancels polling and waits for the hub goroutine to exit, bounded
 // by ctx.
 func (h *hub) closeContext(ctx context.Context) error {

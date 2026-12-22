@@ -76,7 +76,6 @@ type WebServer struct {
 	logger        *log.Logger
 	allowed       map[string]struct{}
 	publicURL     *url.URL
-	poll          time.Duration
 	hub           *hub
 	sseSlots      chan struct{}
 	done          chan struct{}
@@ -180,7 +179,6 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		logger:        logger,
 		allowed:       PublicAllowedHosts(opt.Config),
 		publicURL:     publicURL,
-		poll:          poll,
 		sseSlots:      make(chan struct{}, opt.Config.MaxClients),
 		done:          make(chan struct{}),
 		indexHTML:     assets["web/index.html"],
@@ -1018,17 +1016,6 @@ func (s *WebServer) dedupeErrorStatus(err error) (int, string) {
 	}
 }
 
-func (s *WebServer) writeDedupeError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, errDedupeConflict):
-		writeError(w, http.StatusConflict, "request id reused with different input")
-	case errors.Is(err, errDedupeBusy):
-		writeError(w, http.StatusServiceUnavailable, "too many pending input requests")
-	default:
-		writeError(w, http.StatusServiceUnavailable, "input request cancelled")
-	}
-}
-
 // readOnly reports whether the current exposure window forbids writes.
 // Checked under authGate after re-authentication, so a write queued
 // behind the per-session input lock observes the newest window state
@@ -1078,9 +1065,6 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 	}
 	if strings.ContainsRune(text, '\n') && !meta.BracketedPaste {
 		return http.StatusConflict, "target has not enabled bracketed paste; multiline paste refused", false
-	}
-	if s.readOnly() {
-		return http.StatusForbidden, "read-only mode", false
 	}
 	if err := s.backend.PasteText(ctx, id, text); err != nil {
 		// Uncertain delivery: keep the dedupe reservation

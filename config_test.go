@@ -356,9 +356,9 @@ func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrated load: %v", err)
 	}
-	out, host, _, changed, err := configureLANSetup(paths, cfg)
+	out, host, _, changed, err := configureSetup(paths, cfg, false)
 	if err != nil {
-		t.Fatalf("configureLANSetup: %v", err)
+		t.Fatalf("configureSetup: %v", err)
 	}
 	if !changed || host != "rc.example.com" {
 		t.Fatalf("setup host=%q changed=%v, want rc.example.com/true (hostname recovered from backup)", host, changed)
@@ -378,7 +378,7 @@ func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 		t.Fatalf("tls key perm=%o, want 0600", info.Mode().Perm())
 	}
 	// Idempotent second setup run.
-	out2, _, _, changed2, err := configureLANSetup(paths, out)
+	out2, _, _, changed2, err := configureSetup(paths, out, false)
 	if err != nil || changed2 {
 		t.Fatalf("second setup changed=%v err=%v, want no-op", changed2, err)
 	}

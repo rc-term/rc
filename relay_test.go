@@ -548,18 +548,20 @@ func TestRelayPendingPerIPCap(t *testing.T) {
 }
 
 func TestValidateRelayTarget(t *testing.T) {
+	// Production path: pinRelayTarget is the single validation +
+	// resolution step used by the connector.
 	for _, tg := range []string{"127.0.0.1:8788", "[::1]:8788", "localhost:8788"} {
-		if err := validateRelayTarget(tg); err != nil {
+		if _, err := pinRelayTarget(tg); err != nil {
 			t.Errorf("%s rejected: %v", tg, err)
 		}
 	}
-	if err := validateRelayTarget("192.168.1.10:8788"); err == nil {
+	if _, err := pinRelayTarget("192.168.1.10:8788"); err == nil {
 		t.Error("LAN IPv4 target accepted; connector must stay loopback-only")
 	}
-	if err := validateRelayTarget("not-a-host.invalid:8788"); err == nil {
+	if _, err := pinRelayTarget("not-a-host.invalid:8788"); err == nil {
 		t.Error("unresolvable hostname target accepted")
 	}
-	if err := validateRelayTarget("missing-port"); err == nil {
+	if _, err := pinRelayTarget("missing-port"); err == nil {
 		t.Error("target without port accepted")
 	}
 }

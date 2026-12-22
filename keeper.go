@@ -60,7 +60,6 @@ type keeper struct {
 	doneOnce  sync.Once
 	childDone chan struct{} // closed when the child Wait returns
 	exited    chan struct{}
-	exitCode  int
 	drainDone chan struct{}
 
 	// Dedicated PTY input writer: check-and-enqueue is atomic under
@@ -424,7 +423,7 @@ func (k *keeper) run() int {
 	select {
 	case <-time.After(time.Second):
 	}
-	k.shutdown(code)
+	k.shutdown()
 	<-k.exited
 	return code
 }
@@ -763,9 +762,8 @@ func waitExited(ch <-chan struct{}, d time.Duration) bool {
 	}
 }
 
-func (k *keeper) shutdown(code int) {
+func (k *keeper) shutdown() {
 	k.doneOnce.Do(func() {
-		k.exitCode = code
 		k.listener.Close()
 		k.mu.Lock()
 		conns := make([]*kconn, 0, len(k.conns))
@@ -1318,7 +1316,7 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 		if err != nil {
 			return discoveredSession{}, err
 		}
-		dir = filepath.Join(runDir, keeperDirName(sid))
+		dir = filepath.Join(runDir, sid)
 		if err := os.Mkdir(dir, 0o700); err == nil {
 			break
 		} else if !os.IsExist(err) {

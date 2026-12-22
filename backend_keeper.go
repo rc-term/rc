@@ -29,7 +29,6 @@ type keeperCachedConn struct {
 	conn net.Conn
 	mu   sync.Mutex // serializes request/response exchanges
 	sid  string
-	sock string
 }
 
 func (b *KeeperBackend) timeout() time.Duration {
@@ -185,7 +184,7 @@ func (b *KeeperBackend) cachedConn(sess discoveredSession) (*keeperCachedConn, e
 		conn.Close()
 		return nil, fmt.Errorf("%w: keeper identity mismatch for session %s", errBackendUnavailable, sess.Meta.SID)
 	}
-	c := &keeperCachedConn{conn: conn, sid: sess.Meta.SID, sock: sess.SocketPath}
+	c := &keeperCachedConn{conn: conn, sid: sess.Meta.SID}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -271,11 +270,6 @@ func (b *KeeperBackend) callOn(ctx context.Context, c *keeperCachedConn, reqTyp 
 		case frameError:
 			var em errorMsg
 			_ = json.Unmarshal(p, &em)
-			if strings.Contains(em.Msg, errInputOwned.Error()) {
-				// Stale refusal for an earlier input frame (its
-				// poll window elapsed); not this call's result.
-				continue
-			}
 			if em.Fatal {
 				return nil, fmt.Errorf("%w: %s", errKeeperIncompatible, em.Msg)
 			}
