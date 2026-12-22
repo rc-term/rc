@@ -600,3 +600,39 @@ func TestUninstallPurgeRefusedWithLiveKeeper(t *testing.T) {
 		t.Fatalf("purge refusal message missing: %q", errOut.String())
 	}
 }
+
+// Regression: session names are claimed atomically (O_EXCL) so
+// concurrent rc run invocations cannot both take the same name;
+// dead-claimant claims are reclaimable, live ones are not.
+func TestSessionNameClaim(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.Chmod(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release, claimed, err := claimSessionName(runDir, "takename")
+	if err != nil || !claimed {
+		t.Fatalf("first claim = %v/%v", claimed, err)
+	}
+	if _, claimed2, err := claimSessionName(runDir, "takename"); err != nil || claimed2 {
+		t.Fatalf("second claim = %v/%v, want refused", claimed2, err)
+	}
+	if !nameClaimAlive(runDir, "takename") {
+		t.Fatal("own live claim not reported alive")
+	}
+	release()
+	if _, claimed3, err := claimSessionName(runDir, "takename"); err != nil || !claimed3 {
+		t.Fatalf("claim after release = %v/%v", claimed3, err)
+	}
+	// Stale claim from a dead pid: reclaimable.
+	dir := filepath.Join(runDir, ".names")
+	if err := os.WriteFile(filepath.Join(dir, "stale.claim"), []byte("2147483647 424242"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if nameClaimAlive(runDir, "stale") {
+		t.Fatal("dead-pid claim reported alive")
+	}
+	clearStaleNameClaim(runDir, "stale")
+	if _, claimed4, err := claimSessionName(runDir, "stale"); err != nil || !claimed4 {
+		t.Fatalf("claim after stale clear = %v/%v", claimed4, err)
+	}
+}

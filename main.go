@@ -1020,7 +1020,7 @@ func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
 		if code != 0 {
 			return code
 		}
-		selector = sess.Meta.Name
+		selector = sess.Meta.SID
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
@@ -1132,8 +1132,11 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	command, cmdArgs := rest[0], rest[1:]
 	for _, a := range cmdArgs {
-		if hasControl(a) {
-			fmt.Fprintf(stderr, "rc: invalid argument (control characters are not allowed)\n")
+		// Arguments go to execve verbatim (never a shell), so
+		// tabs/newlines are legitimate child input. NUL is the
+		// only byte an argv string cannot represent.
+		if strings.ContainsRune(a, 0) {
+			fmt.Fprintf(stderr, "rc: invalid argument (NUL byte not allowed)\n")
 			return 2
 		}
 	}
@@ -1163,6 +1166,12 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	live := discoverSessions(paths.RunDir)
+	// Reserve the name atomically before keeper launch so two
+	// concurrent `rc run` invocations cannot both claim it
+	// (duplicate names would make later selectors ambiguous).
+	// Claims are released once the keeper's metadata is published
+	// (startKeeper only returns after readiness).
+	var releaseName func()
 	if name != "" {
 		if !sessionNameRe.MatchString(name) {
 			fmt.Fprintf(stderr, "rc: invalid --name %q: use letters, digits, '-' and '_' (max 48 chars)\n", name)
@@ -1174,9 +1183,54 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 		}
+		rel, claimed, cerr := claimSessionName(paths.RunDir, name)
+		if cerr != nil {
+			fmt.Fprintf(stderr, "rc: reserve session name: %v\n", cerr)
+			return 1
+		}
+		if !claimed {
+			if nameClaimAlive(paths.RunDir, name) {
+				fmt.Fprintf(stderr, "rc: session name %q is being started by another rc run; choose --name\n", name)
+				return 1
+			}
+			clearStaleNameClaim(paths.RunDir, name)
+			rel, claimed, cerr = claimSessionName(paths.RunDir, name)
+			if cerr != nil || !claimed {
+				fmt.Fprintf(stderr, "rc: session name %q is being started by another rc run; choose --name\n", name)
+				return 1
+			}
+		}
+		releaseName = rel
 	} else {
-		name = deriveSessionName(cwd, cmdPath, live)
+		for attempt := 0; attempt < 16 && releaseName == nil; attempt++ {
+			cand := deriveSessionName(cwd, cmdPath, live)
+			rel, claimed, cerr := claimSessionName(paths.RunDir, cand)
+			if cerr != nil {
+				fmt.Fprintf(stderr, "rc: reserve session name: %v\n", cerr)
+				return 1
+			}
+			if claimed {
+				name = cand
+				releaseName = rel
+				break
+			}
+			if !nameClaimAlive(paths.RunDir, cand) {
+				clearStaleNameClaim(paths.RunDir, cand)
+				continue
+			}
+			// A concurrent rc run owns this name: uniquify.
+			live = append(live, discoveredSession{Meta: sessionMeta{Name: cand}})
+		}
+		if releaseName == nil {
+			fmt.Fprintf(stderr, "rc: could not reserve a session name; try --name\n")
+			return 1
+		}
 	}
+	defer func() {
+		if releaseName != nil {
+			releaseName()
+		}
+	}()
 	termFile, winsizeFile := localAttachFiles()
 	cols, rows := 80, 24
 	if c, r, ok := winsizeOfFile(winsizeFile); ok {
@@ -1187,21 +1241,83 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
-	// Best-effort share with the daemon when it is running. Local
-	// sessions must work with no daemon at all.
-	if client, cerr := newAdminClient(paths); cerr == nil {
+	// Keeper metadata is published now: the name reservation has
+	// done its job (live discovery sees the session).
+	releaseName()
+	releaseName = nil
+	// Best-effort share with the daemon when it is running, by
+	// exact session id (never a re-resolved name). Local sessions
+	// must work with no daemon at all. In attach mode the share
+	// runs in the background so a fast-exiting command is already
+	// being interacted with; in --detach mode it completes before
+	// this process exits.
+	shareWithDaemon := func() {
+		client, cerr := newAdminClient(paths)
+		if cerr != nil {
+			return
+		}
 		var resp AdminShareResponse
 		if serr := client.do(http.MethodPost, "/admin/share", struct {
 			Session string `json:"session"`
-		}{Session: sess.Meta.Name}, &resp); serr != nil && os.Getenv("RC_DEBUG") == "1" {
+		}{Session: sess.Meta.SID}, &resp); serr != nil && os.Getenv("RC_DEBUG") == "1" {
 			fmt.Fprintf(stderr, "rc: note: session not shared with daemon: %v\n", serr)
 		}
+	}
+	if detach {
+		shareWithDaemon()
+	} else {
+		go shareWithDaemon()
 	}
 	if detach {
 		fmt.Fprintf(stdout, "%s (%s)\n", sess.Meta.Name, sess.Meta.SID)
 		return 0
 	}
 	return runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, stderr)
+}
+
+// claimSessionName atomically reserves name for a starting keeper
+// via an O_EXCL claim file holding claimant pid + start token.
+// claimed=false means the file already existed (inspect with
+// nameClaimAlive; clearStaleNameClaim removes dead claims).
+func claimSessionName(runDir, name string) (release func(), claimed bool, err error) {
+	dir := filepath.Join(runDir, ".names")
+	if err := ensurePrivateDir(dir); err != nil {
+		return nil, false, err
+	}
+	p := filepath.Join(dir, name+".claim")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	_, _ = fmt.Fprintf(f, "%d %d", os.Getpid(), pidStartTokenRetry(os.Getpid()))
+	f.Close()
+	return func() { _ = os.Remove(p) }, true, nil
+}
+
+// nameClaimAlive reports whether a live rc process holds the claim
+// (pid start token still matches; 0-token claims fail closed as
+// alive so an unverifiable claim is never stolen).
+func nameClaimAlive(runDir, name string) bool {
+	data, err := os.ReadFile(filepath.Join(runDir, ".names", name+".claim"))
+	if err != nil {
+		return false
+	}
+	var pid int
+	var tok int64
+	if _, err := fmt.Sscanf(string(data), "%d %d", &pid, &tok); err != nil || pid <= 0 {
+		return true
+	}
+	if tok == 0 {
+		return true
+	}
+	return pidStartToken(pid) == tok
+}
+
+func clearStaleNameClaim(runDir, name string) {
+	_ = os.Remove(filepath.Join(runDir, ".names", name+".claim"))
 }
 
 // deriveSessionName picks a free session name from the cwd basename

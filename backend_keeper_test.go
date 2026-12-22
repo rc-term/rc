@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -343,5 +344,30 @@ func TestLocalClientStdoutBrokenDetaches(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("local client did not detach on broken stdout")
+	}
+}
+
+// Regression: an ack read failing after a successful write is
+// indeterminate delivery, never a definite backend-unavailable,
+// and maps to a 409 warning at the server layer.
+func TestSendInputFrameUncertainDelivery(t *testing.T) {
+	pipeA, pipeB := net.Pipe()
+	defer pipeB.Close()
+	sid := "aaaaaaaaaaaaaaaaaaaaaaaa"
+	b := &KeeperBackend{RunDir: t.TempDir()}
+	b.conns = map[string]*keeperCachedConn{sid: {conn: pipeA, sid: sid}}
+	sess := discoveredSession{Meta: sessionMeta{SID: sid, KeeperPID: 1}}
+	go func() {
+		// Read the input frame, then vanish without acking.
+		_, _, _ = readFrame(pipeB)
+		pipeB.Close()
+	}()
+	err := b.sendInputFrame(context.Background(), sess, frameInput, []byte("half"))
+	if !errors.Is(err, errDeliveryUncertain) {
+		t.Fatalf("sendInputFrame err = %v, want errDeliveryUncertain", err)
+	}
+	status, msg := (&WebServer{}).sessionErrorStatus(err)
+	if status != 409 || !strings.Contains(msg, "uncertain") {
+		t.Fatalf("status mapping = %d %q, want 409 uncertain", status, msg)
 	}
 }

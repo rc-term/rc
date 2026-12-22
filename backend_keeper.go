@@ -356,19 +356,21 @@ func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSessi
 	}
 	if err := writeFrame(c.conn, typ, data); err != nil {
 		b.dropConn(c)
-		return fmt.Errorf("%w: %v", errBackendUnavailable, err)
+		// A failed write may still have delivered (partial
+		// frame): the result is indeterminate.
+		return fmt.Errorf("%w: %v", errDeliveryUncertain, err)
 	}
 	for {
 		rtyp, p, rerr := readFrame(c.conn)
 		if rerr != nil {
 			b.dropConn(c)
-			return fmt.Errorf("%w: %v", errBackendUnavailable, rerr)
+			return fmt.Errorf("%w: %v", errDeliveryUncertain, rerr)
 		}
 		switch rtyp {
 		case frameInputAck:
 			if len(p) == 0 {
 				b.dropConn(c)
-				return errBackendUnavailable
+				return errDeliveryUncertain
 			}
 			switch p[0] {
 			case inputAckAccepted:

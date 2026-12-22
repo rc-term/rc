@@ -298,6 +298,12 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	b = append(b, '\n')
+	if len(b) > maxStateSize {
+		// Refuse to persist a state the loader would reject on
+		// restart (which would brick the daemon): callers roll
+		// back via commitMutation, so nothing is lost.
+		return fmt.Errorf("persist state: serialized state is %d bytes, over the %d-byte limit; remove stale devices/shares (rc revoke / rc unshare)", len(b), maxStateSize)
+	}
 	if err := writeFileAtomic(s.path, b, 0o600); err != nil {
 		if errors.Is(err, errSyncUncertain) {
 			// The rename already replaced state on disk, so the new

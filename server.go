@@ -931,6 +931,8 @@ func (s *WebServer) sessionErrorStatus(err error) (int, string) {
 		return http.StatusConflict, "local terminal attached; remote input refused"
 	case errors.Is(err, errKeeperIncompatible):
 		return http.StatusConflict, "incompatible keeper protocol; session left running"
+	case errors.Is(err, errDeliveryUncertain):
+		return http.StatusConflict, "delivery uncertain: input may already have reached the terminal; check the terminal before resending"
 	case errors.Is(err, errForbidden), errors.Is(err, errNotFound), errors.Is(err, errSessionNotFound):
 		return http.StatusNotFound, "session not found"
 	case errors.Is(err, errInvalidID):
@@ -1081,6 +1083,12 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 		return http.StatusForbidden, "read-only mode", false
 	}
 	if err := s.backend.PasteText(ctx, id, text); err != nil {
+		// Uncertain delivery: keep the dedupe reservation
+		// committed so a retry with the same request id is
+		// reported as a duplicate instead of delivering twice.
+		if errors.Is(err, errDeliveryUncertain) {
+			finish(true)
+		}
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
 	}
@@ -1153,6 +1161,9 @@ func (s *WebServer) keysExec(ctx context.Context, deviceID string, reauth func()
 		return http.StatusForbidden, "read-only mode", false
 	}
 	if err := s.backend.SendKey(ctx, id, key); err != nil {
+		if errors.Is(err, errDeliveryUncertain) {
+			finish(true)
+		}
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
 	}

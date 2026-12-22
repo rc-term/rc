@@ -167,3 +167,8 @@ func resolvePIDSelector(sessions []backendSession, pid int) (backendSession, err
 }
 
 var errBackendUnavailable = errors.New("session backend unavailable")
+
+// errDeliveryUncertain means input bytes may already have reached
+// the keeper/child when the failure was observed, so the caller
+// must not blindly resend (risk of doubled input).
+var errDeliveryUncertain = errors.New("input delivery uncertain")

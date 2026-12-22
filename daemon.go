@@ -709,7 +709,7 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly boo
 				if cur != gen {
 					return
 				}
-				if time.Now().After(until) {
+				if time.Now().UnixNano() >= until.UnixNano() {
 					d.disableIfGen(gen)
 					return
 				}

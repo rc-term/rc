@@ -1446,9 +1446,10 @@
     }
     if (!res.ok) {
       const msg = data && typeof data.error === 'string' ? data.error : ('HTTP ' + res.status);
+      const uncertain = msg.includes('uncertain');
       setError(msg);
-      setFeedback('Rejected.', 'err');
-      return { ok: false, uncertain: false };
+      setFeedback(uncertain ? 'Uncertain — check the terminal before resending.' : 'Rejected.', 'err');
+      return { ok: false, uncertain };
     }
     setError('');
     setFeedback(data && data.duplicate ? successMsg + ' (duplicate ignored).' : successMsg, 'ok');

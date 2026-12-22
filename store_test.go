@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -778,5 +779,35 @@ func TestOffClearsPendingEnrollmentsAtomically(t *testing.T) {
 	}
 	if got := s.ListDevices(); len(got) != 0 {
 		t.Fatalf("devices remain after Off: %v", got)
+	}
+}
+
+// Regression: saving refuses state over the loader ceiling instead
+// of persisting a file the next start would reject (daemon brick).
+func TestStoreSaveRefusesOversizeState(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state.json")
+	s, err := NewStore(path, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	for i := 0; i < 9000; i++ {
+		s.state.Devices = append(s.state.Devices, Device{
+			ID:   fmt.Sprintf("dev-%06d-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", i),
+			Name: strings.Repeat("n", 64), PublicKey: strings.Repeat("A", 88), TokenHash: strings.Repeat("B", 64),
+		})
+	}
+	s.dirty = true
+	err = s.saveLocked()
+	s.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "over the") {
+		t.Fatalf("oversize save err = %v, want ceiling refusal", err)
+	}
+	if _, serr := os.Stat(path); !os.IsNotExist(serr) {
+		t.Fatalf("oversize state was persisted (stat err=%v)", serr)
 	}
 }
