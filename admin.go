@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -409,13 +411,69 @@ func (d *Daemon) adminHandler() http.Handler {
 			if macPub != "" {
 				fragment += "." + macPub
 			}
+			pairURL := base + "/pair/" + capability + "#" + fragment
+			if d.cfg.E2EEListen != "" {
+				// E2EE enrollment: the QR opens the independent
+				// verifier; capability+secret travel only in the
+				// fragment and are redeemed inside the encrypted
+				// channel (flight 3), never over the network.
+				_, minVersion := d.store.BundleVersions()
+				relay := base
+				frag := "v=2&role=enroll" +
+					"&cap=" + capability +
+					"&secret=" + secret +
+					"&mac=" + macPub +
+					"&relay=" + url.QueryEscape(relay) +
+					"&min=" + strconv.Itoa(int(minVersion))
+				pairURL = strings.TrimSuffix(d.cfg.VerifierURL, "/") + "#" + frag
+			}
 			writeJSON(w, http.StatusOK, AdminPairResponse{
-				URL:            base + "/pair/" + capability + "#" + fragment,
+				URL:            pairURL,
 				ExpiresAt:      exp,
 				MacPubkey:      macPub,
 				Fingerprint:    macFingerprint(macPub),
 				ReplacedDevice: replaced,
 			})
+		case "/admin/bundle":
+			if d.publisher == nil {
+				writeAdminError(w, &adminError{http.StatusConflict, "e2ee not configured (set e2ee_listen via rc setup e2ee)"})
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				current, minimum := d.publisher.versions()
+				writeJSON(w, http.StatusOK, map[string]any{
+					"version": current, "minimum": minimum, "sha256": d.publisher.appSHA256Hex(),
+				})
+			case http.MethodPost:
+				var req struct {
+					Action  string `json:"action"`
+					Version uint32 `json:"version"`
+				}
+				if err := decodeAdminBody(r, &req); err != nil {
+					writeAdminError(w, err.(*adminError))
+					return
+				}
+				switch req.Action {
+				case "publish":
+					v, err := d.publisher.publish()
+					if err != nil {
+						writeAdminError(w, &adminError{http.StatusInternalServerError, "publish failed"})
+						return
+					}
+					writeJSON(w, http.StatusOK, map[string]any{"version": v})
+				case "require-min":
+					if err := d.store.SetMinBundleVersion(req.Version); err != nil {
+						writeAdminError(w, &adminError{http.StatusBadRequest, err.Error()})
+						return
+					}
+					writeJSON(w, http.StatusOK, map[string]any{"minimum": req.Version})
+				default:
+					writeAdminError(w, &adminError{http.StatusBadRequest, "unknown bundle action"})
+				}
+			default:
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+			}
 		case "/admin/devices":
 			if r.Method != http.MethodGet {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})

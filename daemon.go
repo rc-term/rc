@@ -36,19 +36,24 @@ type Daemon struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu           sync.Mutex
-	startedAt    time.Time
-	adminSrv     *http.Server
-	httpSrv      *http.Server
-	tlsSrv       *http.Server
-	tlsSrvV4     *http.Server
-	adminLn      net.Listener
-	httpLn       net.Listener
-	tlsLn        net.Listener
-	tlsLnV4      net.Listener
-	exposeGate   *gatedListener // primary direct listener; disabled at start
-	pcp          *pcpManager    // non-nil only with pcp_enabled; mappings follow the gate
-	exposeGateV4 *gatedListener // optional IPv4 companion, shares the primary gate state
+	mu             sync.Mutex
+	startedAt      time.Time
+	adminSrv       *http.Server
+	httpSrv        *http.Server
+	tlsSrv         *http.Server
+	tlsSrvV4       *http.Server
+	adminLn        net.Listener
+	httpLn         net.Listener
+	tlsLn          net.Listener
+	tlsLnV4        net.Listener
+	exposeGate     *gatedListener // primary direct listener; disabled at start
+	pcp            *pcpManager    // non-nil only with pcp_enabled; mappings follow the gate
+	exposeGateV4   *gatedListener // optional IPv4 companion, shares the primary gate state
+	e2eeSrv        *http.Server
+	e2eeLn         net.Listener
+	exposeGateE2EE *gatedListener // loopback ciphertext listener (E2EE mode), shares the gate state
+	publisher      *bundlePublisher
+	e2ee           *E2EEServer
 	// Exposure TTL state (guarded by mu): a generation counter makes
 	// manual on/off supersede any pending expiry timer.
 	exposeTimer *time.Timer
@@ -102,7 +107,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		return nil, err
 	}
 	store.SetMaxDevices(cfg.MaxDevices)
-	if cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
+	if cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" || cfg.E2EEListen != "" {
 		changed, err := store.ReconcileSingleOwner(cfg.MaxDevices, 30*24*time.Hour)
 		if err != nil {
 			return nil, fmt.Errorf("reconcile device state: %w", err)
@@ -147,6 +152,19 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 		fatalCh: make(chan error, 4),
+	}
+	if cfg.E2EEListen != "" {
+		d.publisher = newBundlePublisher(macIdentity, store)
+		if _, err := d.publisher.ensurePublished(); err != nil {
+			web.Close()
+			return nil, fmt.Errorf("publish E2EE bundle: %w", err)
+		}
+		e2eeSrv, err := NewE2EEServer(web, d.publisher, macIdentity, cfg)
+		if err != nil {
+			web.Close()
+			return nil, err
+		}
+		d.e2ee = e2eeSrv
 	}
 	d.web.readOnlyHook = func() bool {
 		// Deny whenever a gate exists and the window is read-only,
@@ -628,7 +646,7 @@ const (
 // immediately (trackedConn termination in SetEnabled).
 func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) error {
 	if d.exposeGate == nil {
-		return errors.New("no remote listener is configured (tls_listen/direct_listen/direct_listen_v4)")
+		return errors.New("no remote listener is configured (tls_listen/direct_listen/direct_listen_v4/e2ee_listen)")
 	}
 	if ttl < 0 {
 		return fmt.Errorf("expose ttl %s must not be negative", ttl)
@@ -826,11 +844,17 @@ func (d *Daemon) Start() error {
 			_ = d.tlsLnV4.Close()
 			d.tlsLnV4 = nil
 		}
+		if d.e2eeLn != nil {
+			_ = d.e2eeLn.Close()
+			d.e2eeLn = nil
+		}
 		d.adminSrv = nil
 		d.httpSrv = nil
 		d.tlsSrv = nil
 		d.tlsSrvV4 = nil
+		d.e2eeSrv = nil
 		d.exposeGate = nil
+		d.exposeGateE2EE = nil
 		d.exposeGateV4 = nil
 	}
 
@@ -861,7 +885,7 @@ func (d *Daemon) Start() error {
 	// at all: no ungated parallel web server, no non-Secure cookie
 	// path, and `rc expose off` leaves zero web endpoints reachable.
 	// Local administration remains available on the Unix socket.
-	remoteTLS := d.cfg.TLSListen != "" || d.cfg.DirectListen != "" || d.cfg.DirectListenV4 != ""
+	remoteTLS := d.cfg.TLSListen != "" || d.cfg.DirectListen != "" || d.cfg.DirectListenV4 != "" || d.cfg.E2EEListen != ""
 	var httpSrv *http.Server
 	loopbackSem := make(chan struct{}, d.cfg.MaxConnections)
 	publicSem := make(chan struct{}, d.cfg.MaxConnections)
@@ -1012,6 +1036,54 @@ func (d *Daemon) Start() error {
 		tlsEntries = append(tlsEntries, tlsEntry{srv: srv, ln: gated, sem: publicSem})
 	}
 
+	var plainEntries []tlsEntry
+	if d.cfg.E2EEListen != "" {
+		raw, err := net.Listen("tcp", d.cfg.E2EEListen)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("listen e2ee %s: %w", d.cfg.E2EEListen, err)
+		}
+		if err := verifyLoopbackListener(raw); err != nil {
+			raw.Close()
+			cleanup()
+			return err
+		}
+		var gate *gateState
+		if d.exposeGate != nil {
+			gate = d.exposeGate.state()
+		} else {
+			gate = &gateState{onWallDisable: func(gen uint64) { d.disableIfGen(gen) }}
+		}
+		bindE2EE := func() (net.Listener, error) {
+			ln, lerr := net.Listen("tcp", d.cfg.E2EEListen)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if verr := verifyLoopbackListener(ln); verr != nil {
+				ln.Close()
+				return nil, verr
+			}
+			return ln, nil
+		}
+		gated := newGatedListener(bindE2EE, gate, d.ctx.Done())
+		gated.addr = raw.Addr()
+		_ = raw.Close()
+		d.exposeGateE2EE = gated
+		d.e2eeLn = gated
+		if d.exposeGate == nil {
+			d.exposeGate = gated
+		}
+		d.e2eeSrv = &http.Server{
+			Handler:           d.e2ee.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+			ErrorLog:          d.logger,
+			BaseContext:       func(net.Listener) context.Context { return d.ctx },
+		}
+		plainEntries = append(plainEntries, tlsEntry{srv: d.e2eeSrv, ln: gated, sem: publicSem})
+	}
+
 	d.startedAt = time.Now()
 	d.started = true
 
@@ -1046,6 +1118,17 @@ func (d *Daemon) Start() error {
 				d.reportFatal(fmt.Errorf("https server: %w", err))
 			}
 		}(e.srv, tlsListener)
+	}
+
+	for _, e := range plainEntries {
+		limited := newLimitListener(e.ln, e.sem)
+		d.wg.Add(1)
+		go func(srv *http.Server, ln net.Listener) {
+			defer d.wg.Done()
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				d.reportFatal(fmt.Errorf("e2ee server: %w", err))
+			}
+		}(e.srv, limited)
 	}
 
 	return nil
@@ -1109,6 +1192,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		}
 		if d.tlsSrvV4 != nil {
 			servers = append(servers, d.tlsSrvV4)
+		}
+		if d.e2eeSrv != nil {
+			servers = append(servers, d.e2eeSrv)
 		}
 		socket := d.paths.Socket
 		d.mu.Unlock()

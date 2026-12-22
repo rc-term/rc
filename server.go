@@ -878,22 +878,18 @@ func (s *WebServer) pruneActivity(alive map[string]bool) {
 	}
 }
 
-func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
-	defer cancel()
-	// Re-authenticate under the gate (as paste/keys/SSE do) so a device
-	// revoked mid-request does not receive this list response.
+// listExec is the shared session-list core (HTTP handler and E2EE
+// channel). reauth runs under authGate and reports device liveness.
+func (s *WebServer) listExec(ctx context.Context, reauth func() (Device, bool)) ([]apiSession, int, string) {
 	s.authGate.RLock()
 	defer s.authGate.RUnlock()
-	if _, ok := s.reauthUnderGate(r); !ok {
-		writeError(w, http.StatusUnauthorized, "authentication required")
-		return
+	if _, ok := reauth(); !ok {
+		return nil, http.StatusUnauthorized, "authentication required"
 	}
 	raw, err := s.tmux.ListSessions(ctx)
 	if err != nil {
 		s.logger.Printf("list sessions failed: %v", err)
-		writeError(w, http.StatusBadGateway, "tmux unavailable")
-		return
+		return nil, http.StatusBadGateway, "tmux unavailable"
 	}
 	shares := s.store.ListShares()
 	byID := make(map[string]Share, len(shares))
@@ -933,23 +929,43 @@ func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		return out[i].Name < out[j].Name
 	})
+	return out, http.StatusOK, ""
+}
+
+func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), s.tmux.Timeout)
+	defer cancel()
+	// Re-authenticate under the gate (as paste/keys/SSE do) so a device
+	// revoked mid-request does not receive this list response.
+	out, status, msg := s.listExec(ctx, func() (Device, bool) { ai, ok := s.reauthUnderGate(r); return ai.device, ok })
+	if status != http.StatusOK {
+		writeError(w, status, msg)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
-func (s *WebServer) writeSessionError(w http.ResponseWriter, err error) {
+// sessionErrorStatus maps tmux/session errors to (status, message)
+// shared by the HTTP handlers and the E2EE channel dispatch.
+func (s *WebServer) sessionErrorStatus(err error) (int, string) {
 	switch {
 	case errors.Is(err, errCopyModeSelection):
-		writeError(w, http.StatusConflict, "pane is in tmux copy mode with an active selection")
+		return http.StatusConflict, "pane is in tmux copy mode with an active selection"
 	case errors.Is(err, errForbidden), errors.Is(err, errNotFound):
-		writeError(w, http.StatusNotFound, "session not found")
+		return http.StatusNotFound, "session not found"
 	case errors.Is(err, errInvalidID):
-		writeError(w, http.StatusBadRequest, "invalid session id")
+		return http.StatusBadRequest, "invalid session id"
 	case errors.Is(err, context.DeadlineExceeded):
-		writeError(w, http.StatusGatewayTimeout, "tmux timeout")
+		return http.StatusGatewayTimeout, "tmux timeout"
 	default:
 		s.logger.Printf("session request failed: %v", err)
-		writeError(w, http.StatusBadGateway, "tmux unavailable")
+		return http.StatusBadGateway, "tmux unavailable"
 	}
+}
+
+func (s *WebServer) writeSessionError(w http.ResponseWriter, err error) {
+	status, msg := s.sessionErrorStatus(err)
+	writeError(w, status, msg)
 }
 
 func (s *WebServer) handleSnapshot(w http.ResponseWriter, r *http.Request, id string) {
@@ -1004,6 +1020,17 @@ func validatePasteText(text string) (int, string) {
 	return 0, ""
 }
 
+func (s *WebServer) dedupeErrorStatus(err error) (int, string) {
+	switch {
+	case errors.Is(err, errDedupeConflict):
+		return http.StatusConflict, "request id reused with different input"
+	case errors.Is(err, errDedupeBusy):
+		return http.StatusServiceUnavailable, "too many pending input requests"
+	default:
+		return http.StatusServiceUnavailable, "input request cancelled"
+	}
+}
+
 func (s *WebServer) writeDedupeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errDedupeConflict):
@@ -1021,6 +1048,59 @@ func (s *WebServer) writeDedupeError(w http.ResponseWriter, err error) {
 // (revocation, expiry, or read-only transitions) before executing.
 func (s *WebServer) readOnly() bool {
 	return s.readOnlyHook != nil && s.readOnlyHook()
+}
+
+// pasteExec is the shared paste core (HTTP handler and E2EE channel).
+// Lock order: deduper reservation -> per-session input lock ->
+// authGate. Revocation (authGate.Lock) must never wait behind queued
+// inputs: a queued request holds nothing the revoke path needs, and
+// once revocation lands its re-auth under the gate fails before
+// anything executes. Returns (status, message, duplicate).
+func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func() (Device, bool), id, text, reqID string) (int, string, bool) {
+	finish := func(bool) {}
+	if reqID != "" {
+		fingerprint := inputFingerprint("paste", id, []byte(text))
+		var duplicate bool
+		var err error
+		finish, duplicate, err = s.deduper.WaitOrReserve(ctx, deviceID+"\x00"+reqID, fingerprint)
+		if err != nil {
+			status, msg := s.dedupeErrorStatus(err)
+			return status, msg, false
+		}
+		if duplicate {
+			return http.StatusOK, "", true
+		}
+		defer finish(false)
+	}
+	unlock := s.inputLocks.lock(id)
+	defer unlock()
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	if _, ok := reauth(); !ok {
+		return http.StatusUnauthorized, "authentication required", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*s.tmux.Timeout)
+	defer cancel()
+	meta, err := s.authorizeMeta(ctx, id)
+	if err != nil {
+		status, msg := s.sessionErrorStatus(err)
+		return status, msg, false
+	}
+	if s.readOnly() {
+		return http.StatusForbidden, "read-only mode", false
+	}
+	if strings.ContainsRune(text, '\n') && !meta.BracketedPaste {
+		return http.StatusConflict, "target has not enabled bracketed paste; multiline paste refused", false
+	}
+	if s.readOnly() {
+		return http.StatusForbidden, "read-only mode", false
+	}
+	if err := s.tmux.Paste(ctx, meta.PaneID, text); err != nil {
+		status, msg := s.sessionErrorStatus(err)
+		return status, msg, false
+	}
+	finish(true)
+	return http.StatusOK, "", false
 }
 
 func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id string) {
@@ -1041,25 +1121,33 @@ func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusBadRequest, "invalid request id")
 		return
 	}
-	// Lock order: deduper reservation -> per-session input lock ->
-	// authGate. Revocation (authGate.Lock) must never wait behind
-	// queued inputs: a queued request holds nothing the revoke path
-	// needs, and once revocation lands its re-auth under the gate
-	// fails before anything executes.
 	ai0, _ := r.Context().Value(authCtxKey{}).(authInfo)
+	status, msg, duplicate := s.pasteExec(r.Context(), ai0.device.ID, func() (Device, bool) { ai, ok := s.reauthUnderGate(r); return ai.device, ok }, id, text, reqID)
+	if duplicate {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
+		return
+	}
+	if status != http.StatusOK {
+		writeError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// keysExec is the shared key-submission core; lock order as pasteExec.
+func (s *WebServer) keysExec(ctx context.Context, deviceID string, reauth func() (Device, bool), id, key, reqID string) (int, string, bool) {
 	finish := func(bool) {}
 	if reqID != "" {
-		fingerprint := inputFingerprint("paste", id, []byte(text))
+		fingerprint := inputFingerprint("keys", id, []byte(key))
 		var duplicate bool
 		var err error
-		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai0.device.ID+"\x00"+reqID, fingerprint)
+		finish, duplicate, err = s.deduper.WaitOrReserve(ctx, deviceID+"\x00"+reqID, fingerprint)
 		if err != nil {
-			s.writeDedupeError(w, err)
-			return
+			status, msg := s.dedupeErrorStatus(err)
+			return status, msg, false
 		}
 		if duplicate {
-			writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
-			return
+			return http.StatusOK, "", true
 		}
 		defer finish(false)
 	}
@@ -1067,40 +1155,25 @@ func (s *WebServer) handlePaste(w http.ResponseWriter, r *http.Request, id strin
 	defer unlock()
 	s.authGate.RLock()
 	defer s.authGate.RUnlock()
-	ai, ok := s.reauthUnderGate(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "authentication required")
-		return
+	if _, ok := reauth(); !ok {
+		return http.StatusUnauthorized, "authentication required", false
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*s.tmux.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, 2*s.tmux.Timeout)
 	defer cancel()
 	meta, err := s.authorizeMeta(ctx, id)
 	if err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	if _, err := s.store.Authenticate(ai.token); err != nil {
-		writeError(w, http.StatusUnauthorized, "authentication required")
-		return
+		status, msg := s.sessionErrorStatus(err)
+		return status, msg, false
 	}
 	if s.readOnly() {
-		writeError(w, http.StatusForbidden, "read-only mode")
-		return
+		return http.StatusForbidden, "read-only mode", false
 	}
-	if strings.ContainsRune(text, '\n') && !meta.BracketedPaste {
-		writeError(w, http.StatusConflict, "target has not enabled bracketed paste; multiline paste refused")
-		return
-	}
-	if s.readOnly() {
-		writeError(w, http.StatusForbidden, "read-only mode")
-		return
-	}
-	if err := s.tmux.Paste(ctx, meta.PaneID, text); err != nil {
-		s.writeSessionError(w, err)
-		return
+	if err := s.tmux.SendKey(ctx, meta.PaneID, key); err != nil {
+		status, msg := s.sessionErrorStatus(err)
+		return status, msg, false
 	}
 	finish(true)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	return http.StatusOK, "", false
 }
 
 func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string) {
@@ -1120,54 +1193,16 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 		writeError(w, http.StatusBadRequest, "invalid request id")
 		return
 	}
-	// Lock order as in handlePaste: deduper -> input lock -> authGate,
-	// so revocation never waits behind queued key submissions.
 	ai0, _ := r.Context().Value(authCtxKey{}).(authInfo)
-	finish := func(bool) {}
-	if reqID != "" {
-		fingerprint := inputFingerprint("keys", id, []byte(req.Key))
-		var duplicate bool
-		var err error
-		finish, duplicate, err = s.deduper.WaitOrReserve(r.Context(), ai0.device.ID+"\x00"+reqID, fingerprint)
-		if err != nil {
-			s.writeDedupeError(w, err)
-			return
-		}
-		if duplicate {
-			writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
-			return
-		}
-		defer finish(false)
-	}
-	unlock := s.inputLocks.lock(id)
-	defer unlock()
-	s.authGate.RLock()
-	defer s.authGate.RUnlock()
-	ai, ok := s.reauthUnderGate(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "authentication required")
+	status, msg, duplicate := s.keysExec(r.Context(), ai0.device.ID, func() (Device, bool) { ai, ok := s.reauthUnderGate(r); return ai.device, ok }, id, req.Key, reqID)
+	if duplicate {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "duplicate": true})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*s.tmux.Timeout)
-	defer cancel()
-	meta, err := s.authorizeMeta(ctx, id)
-	if err != nil {
-		s.writeSessionError(w, err)
+	if status != http.StatusOK {
+		writeError(w, status, msg)
 		return
 	}
-	if _, err := s.store.Authenticate(ai.token); err != nil {
-		writeError(w, http.StatusUnauthorized, "authentication required")
-		return
-	}
-	if s.readOnly() {
-		writeError(w, http.StatusForbidden, "read-only mode")
-		return
-	}
-	if err := s.tmux.SendKey(ctx, meta.PaneID, req.Key); err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	finish(true)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -1,0 +1,514 @@
+package main
+
+// E2EE ciphertext listener: WebSocket + signed-bundle endpoints behind
+// the shared exposure gate on a loopback bind. The tunnel in front
+// (Cloudflare Tunnel / ngrok TCP / opaque relay) sees only ciphertext
+// and public signed bundle bytes; all authorization (device identity,
+// revocation, exposure TTL, read-only, session sharing) is enforced
+// server-side inside the authenticated channel, reusing the exact
+// cores the HTTP paths use.
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/flynn/noise"
+)
+
+const (
+	e2eeHandshakeTimeout = 15 * time.Second
+	e2eePendingCap       = 8
+	e2eeMaxSubsPerConn   = 16
+	e2eeMaxOpJSON        = 256 << 10
+)
+
+type E2EEServer struct {
+	web            *WebServer
+	pub            *bundlePublisher
+	macPriv        ed25519.PrivateKey
+	verifierOrigin string
+	publicHost     string
+	pending        chan struct{}
+}
+
+func NewE2EEServer(web *WebServer, pub *bundlePublisher, macPriv ed25519.PrivateKey, cfg Config) (*E2EEServer, error) {
+	origin, err := verifierOrigin(cfg)
+	if err != nil {
+		return nil, err
+	}
+	e := &E2EEServer{
+		web:            web,
+		pub:            pub,
+		macPriv:        macPriv,
+		verifierOrigin: origin,
+		pending:        make(chan struct{}, e2eePendingCap),
+	}
+	if u, perr := parsePublicURL(cfg.PublicURL); perr == nil {
+		e.publicHost = hostFromURL(u)
+	}
+	return e, nil
+}
+
+func (e *E2EEServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", e.handleWS)
+	mux.HandleFunc("/bundle/manifest.json", e.handleManifest)
+	mux.HandleFunc("/bundle/app.js", e.handleBundleApp)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeGenericNotFound(w)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// The relay listener must only ever face the configured
+		// public hostname (the tunnel preserves Host). Local
+		// processes probing the loopback bind get the same generic
+		// 404 as any other unauthorized request.
+		if e.publicHost != "" && r.Host != e.publicHost {
+			writeGenericNotFound(w)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (e *E2EEServer) handleManifest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeGenericNotFound(w)
+		return
+	}
+	b, err := e.pub.manifestJSON()
+	if err != nil {
+		writeGenericNotFound(w)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	_, _ = w.Write(b)
+}
+
+func (e *E2EEServer) handleBundleApp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeGenericNotFound(w)
+		return
+	}
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	_, _ = w.Write(e.pub.appBytes())
+}
+
+// --- connection ---
+
+type e2eeConn struct {
+	e        *E2EEServer
+	ws       *websocket.Conn
+	sendCS   *noise.CipherState
+	recvCS   *noise.CipherState
+	writeMu  sync.Mutex
+	deviceID string
+
+	subMu sync.Mutex
+	subs  map[string]*e2eeSub
+}
+
+type e2eeSub struct {
+	cancel func()
+}
+
+func (c *e2eeConn) writeFrame(ctx context.Context, plain []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	ct, err := c.sendCS.Encrypt(nil, nil, plain)
+	if err != nil {
+		return err
+	}
+	return c.ws.Write(ctx, websocket.MessageBinary, ct)
+}
+
+func (c *e2eeConn) writeJSON(ctx context.Context, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return c.writeFrame(ctx, b)
+}
+
+func (c *e2eeConn) readFrame(ctx context.Context) ([]byte, error) {
+	_, data, err := c.ws.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > e2eeMaxFrameByte {
+		return nil, errE2EEHandshake
+	}
+	pt, err := c.recvCS.Decrypt(nil, nil, data)
+	if err != nil {
+		return nil, errE2EEHandshake
+	}
+	return pt, nil
+}
+
+func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Bound concurrent unauthenticated handshakes; failures before a
+	// completed handshake are indistinguishable generic 404s.
+	select {
+	case e.pending <- struct{}{}:
+		defer func() { <-e.pending }()
+	default:
+		writeGenericNotFound(w)
+		return
+	}
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		OriginPatterns:      []string{e.verifierOrigin},
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		return // coder/websocket already replied (403 for bad Origin)
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(e2eeMaxFrameByte)
+
+	ctx := r.Context()
+	defer func() {
+		// Any peer-visible close reason stays generic.
+		_ = ws.Close(websocket.StatusPolicyViolation, "unauthorized")
+	}()
+
+	hsCtx, hsCancel := context.WithTimeout(ctx, e2eeHandshakeTimeout)
+	defer hsCancel()
+
+	resp, err := newE2EEResponder(e.macPriv)
+	if err != nil {
+		return
+	}
+	// Flight 1: exactly the 32-byte ephemeral public key, binary.
+	_, flight1, err := ws.Read(hsCtx)
+	if err != nil || len(flight1) != 32 {
+		return
+	}
+	if err := resp.readFlight1(flight1); err != nil {
+		return
+	}
+	flight2, err := resp.flight2()
+	if err != nil {
+		return
+	}
+	if err := ws.Write(hsCtx, websocket.MessageBinary, flight2); err != nil {
+		return
+	}
+	sendCS, recvCS := resp.transport()
+	conn := &e2eeConn{e: e, ws: ws, sendCS: sendCS, recvCS: recvCS, subs: make(map[string]*e2eeSub)}
+
+	// Flight 3: first transport frame authenticates (or enrolls).
+	_, f3raw, err := ws.Read(hsCtx)
+	if err != nil {
+		return
+	}
+	f3plain, err := recvCS.Decrypt(nil, nil, f3raw)
+	if err != nil || len(f3plain) > e2eeMaxOpJSON {
+		return
+	}
+	device, ok := e.authenticateFlight3(f3plain, resp.hFinalDigestInput())
+	if !ok {
+		return
+	}
+	conn.deviceID = device.ID
+	e.web.store.TouchDevice(device.ID)
+
+	// Revocation/exposure watcher: same hub the SSE streams use.
+	regID, revoked := e.web.revocations.register(device.ID)
+	defer e.web.revocations.unregister(regID)
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-revoked:
+			_ = ws.CloseNow()
+		case <-e.web.done:
+			_ = ws.CloseNow()
+		case <-watchDone:
+		}
+	}()
+
+	if err := conn.writeJSON(ctx, map[string]any{"type": "ready", "deviceId": device.ID}); err != nil {
+		return
+	}
+	conn.serveOps(ctx, revoked)
+}
+
+func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, bool) {
+	_, minVersion := e.web.store.BundleVersions()
+	var probe struct {
+		Enroll bool `json:"enroll"`
+	}
+	if err := json.Unmarshal(plain, &probe); err != nil {
+		return Device{}, false
+	}
+	if probe.Enroll {
+		var f flight3Enroll
+		if err := json.Unmarshal(plain, &f); err != nil {
+			return Device{}, false
+		}
+		if err := verifyFlight3EnrollSig(f, hFinal, minVersion); err != nil {
+			return Device{}, false
+		}
+		if !e.web.limiter.Allow("enroll", enrollRateLimit, enrollRateWindow) {
+			return Device{}, false
+		}
+		dev, _, err := e.web.store.ConsumeEnrollmentWithPubkey(f.Capability, f.Secret, f.DeviceName, f.SPKI)
+		if err != nil {
+			if !errors.Is(err, errInvalidEnrollment) && !errors.Is(err, errDeviceLimit) {
+				e.web.logger.Printf("e2ee enrollment failed: %v", err)
+			}
+			return Device{}, false
+		}
+		return dev, true
+	}
+	var f flight3Auth
+	if err := json.Unmarshal(plain, &f); err != nil {
+		return Device{}, false
+	}
+	e.web.authGate.RLock()
+	defer e.web.authGate.RUnlock()
+	dev, ok := e.web.store.DeviceByID(f.DeviceID)
+	if !ok {
+		return Device{}, false
+	}
+	if err := verifyFlight3Auth(dev, f, hFinal, minVersion); err != nil {
+		return Device{}, false
+	}
+	return dev, true
+}
+
+type e2eeOp struct {
+	Op            string `json:"op"`
+	RID           string `json:"rid"`
+	SessionID     string `json:"sessionId"`
+	Text          string `json:"text"`
+	Key           string `json:"key"`
+	RequestID     string `json:"requestId"`
+	BundleVersion uint32 `json:"bundleVersion"`
+}
+
+func (c *e2eeConn) reauth() (Device, bool) {
+	return c.e.web.store.DeviceByID(c.deviceID)
+}
+
+func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
+	defer c.closeSubs()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-revoked:
+			return
+		default:
+		}
+		plain, err := c.readFrame(ctx)
+		if err != nil {
+			return
+		}
+		if len(plain) > e2eeMaxOpJSON {
+			return
+		}
+		var op e2eeOp
+		if err := json.Unmarshal(plain, &op); err != nil {
+			c.writeOpError(ctx, "", http.StatusBadRequest, "invalid op")
+			continue
+		}
+		switch op.Op {
+		case "ping":
+			_ = c.writeJSON(ctx, map[string]any{"type": "pong"})
+		case "list":
+			c.opList(ctx, op.RID)
+		case "snapshot":
+			c.opSnapshot(ctx, op)
+		case "subscribe":
+			c.opSubscribe(ctx, op, revoked)
+		case "unsubscribe":
+			c.opUnsubscribe(op.SessionID)
+		case "paste":
+			go c.opPaste(ctx, op)
+		case "keys":
+			go c.opKeys(ctx, op)
+		default:
+			c.writeOpError(ctx, op.RID, http.StatusBadRequest, "unknown op")
+		}
+	}
+}
+
+func (c *e2eeConn) writeOpError(ctx context.Context, rid string, status int, msg string) {
+	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": rid, "ok": false, "status": status, "error": msg})
+}
+
+func (c *e2eeConn) opList(ctx context.Context, rid string) {
+	opCtx, cancel := context.WithTimeout(ctx, c.e.web.tmux.Timeout)
+	defer cancel()
+	out, status, msg := c.e.web.listExec(opCtx, c.reauth)
+	if status != http.StatusOK {
+		c.writeOpError(ctx, rid, status, msg)
+		return
+	}
+	c.e.web.store.TouchDevice(c.deviceID)
+	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": rid, "ok": true, "sessions": out})
+}
+
+func (c *e2eeConn) opSnapshot(ctx context.Context, op e2eeOp) {
+	c.e.web.authGate.RLock()
+	_, ok := c.reauth()
+	c.e.web.authGate.RUnlock()
+	if !ok {
+		c.writeOpError(ctx, op.RID, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	snapCtx, cancel := context.WithTimeout(ctx, c.e.web.tmux.Timeout)
+	defer cancel()
+	snap, err := c.e.web.captureShared(snapCtx, op.SessionID)
+	if err != nil {
+		status, msg := c.e.web.sessionErrorStatus(err)
+		c.writeOpError(ctx, op.RID, status, msg)
+		return
+	}
+	snap.UpdatedAt = time.Now().UnixMilli()
+	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true, "snapshot": snap})
+}
+
+func (c *e2eeConn) opPaste(ctx context.Context, op e2eeOp) {
+	if status, msg := validatePasteText(op.Text); status != 0 {
+		c.writeOpError(ctx, op.RID, status, msg)
+		return
+	}
+	if op.RequestID != "" && !requestIDRe.MatchString(op.RequestID) {
+		c.writeOpError(ctx, op.RID, http.StatusBadRequest, "invalid request id")
+		return
+	}
+	status, msg, dup := c.e.web.pasteExec(ctx, c.deviceID, c.reauth, op.SessionID, op.Text, op.RequestID)
+	if dup {
+		_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true, "duplicate": true})
+		return
+	}
+	if status != http.StatusOK {
+		c.writeOpError(ctx, op.RID, status, msg)
+		return
+	}
+	c.e.web.store.TouchDevice(c.deviceID)
+	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
+}
+
+func (c *e2eeConn) opKeys(ctx context.Context, op e2eeOp) {
+	if !ValidKey(op.Key) {
+		c.writeOpError(ctx, op.RID, http.StatusBadRequest, "invalid key")
+		return
+	}
+	if op.RequestID != "" && !requestIDRe.MatchString(op.RequestID) {
+		c.writeOpError(ctx, op.RID, http.StatusBadRequest, "invalid request id")
+		return
+	}
+	status, msg, dup := c.e.web.keysExec(ctx, c.deviceID, c.reauth, op.SessionID, op.Key, op.RequestID)
+	if dup {
+		_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true, "duplicate": true})
+		return
+	}
+	if status != http.StatusOK {
+		c.writeOpError(ctx, op.RID, status, msg)
+		return
+	}
+	c.e.web.store.TouchDevice(c.deviceID)
+	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
+}
+
+func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan struct{}) {
+	c.subMu.Lock()
+	if _, exists := c.subs[op.SessionID]; exists {
+		c.subMu.Unlock()
+		_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
+		return
+	}
+	if len(c.subs) >= e2eeMaxSubsPerConn {
+		c.subMu.Unlock()
+		c.writeOpError(ctx, op.RID, http.StatusServiceUnavailable, "too many subscribers")
+		return
+	}
+	c.subMu.Unlock()
+
+	authCtx, cancel := context.WithTimeout(ctx, c.e.web.tmux.Timeout)
+	_, err := c.e.web.authorizeMeta(authCtx, op.SessionID)
+	cancel()
+	if err != nil {
+		status, msg := c.e.web.sessionErrorStatus(err)
+		c.writeOpError(ctx, op.RID, status, msg)
+		return
+	}
+	ch, unsubscribe := c.e.web.hub.subscribe(op.SessionID)
+	subCtx, subCancel := context.WithCancel(ctx)
+	sub := &e2eeSub{cancel: subCancel}
+	c.subMu.Lock()
+	c.subs[op.SessionID] = sub
+	c.subMu.Unlock()
+	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
+	go func() {
+		defer unsubscribe()
+		for {
+			select {
+			case <-subCtx.Done():
+				return
+			case <-revoked:
+				return
+			case <-c.e.web.done:
+				return
+			case ev := <-ch:
+				if !c.sessionLive() {
+					return
+				}
+				if ev.Unavailable {
+					_ = c.writeJSON(subCtx, map[string]any{"type": "unavailable", "sessionId": op.SessionID})
+					return
+				}
+				_ = c.writeJSON(subCtx, map[string]any{"type": "snapshot", "sessionId": op.SessionID, "snapshot": ev.Snapshot})
+			}
+		}
+	}()
+}
+
+func (c *e2eeConn) sessionLive() bool {
+	select {
+	case <-c.e.web.done:
+		return false
+	default:
+	}
+	if c.e.web.exposureHook != nil && !c.e.web.exposureHook() {
+		return false
+	}
+	_, ok := c.reauth()
+	return ok
+}
+
+func (c *e2eeConn) opUnsubscribe(sessionID string) {
+	c.subMu.Lock()
+	sub, ok := c.subs[sessionID]
+	if ok {
+		delete(c.subs, sessionID)
+	}
+	c.subMu.Unlock()
+	if ok {
+		sub.cancel()
+	}
+}
+
+func (c *e2eeConn) closeSubs() {
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	for id, sub := range c.subs {
+		sub.cancel()
+		delete(c.subs, id)
+	}
+}

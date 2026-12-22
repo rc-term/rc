@@ -194,6 +194,8 @@ type Config struct {
 	MaxDevices     int         `json:"max_devices,omitempty"`
 	DirectListen   string      `json:"direct_listen,omitempty"`
 	DirectListenV4 string      `json:"direct_listen_v4,omitempty"` // optional IPv4 companion listener (same port, same expose gate)
+	E2EEListen     string      `json:"e2ee_listen,omitempty"`      // loopback ciphertext listener behind an opaque tunnel (Cloudflare Tunnel/ngrok TCP)
+	VerifierURL    string      `json:"verifier_url,omitempty"`     // independent static verifier origin URL (https, no fragment/query)
 	PCPEnabled     bool        `json:"pcp_enabled,omitempty"`      // request temporary PCP mappings while exposure is on
 	DDNS           *DDNSConfig `json:"ddns,omitempty"`
 	PollInterval   string      `json:"poll_interval,omitempty"`
@@ -378,7 +380,7 @@ func strictDecodeConfig(data []byte) (Config, error) {
 // to the supported range. Reports whether anything changed.
 func repairConfigInvariants(cfg *Config) bool {
 	changed := false
-	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
+	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" || cfg.E2EEListen != ""
 	if remote && !cfg.RequirePoP {
 		cfg.RequirePoP = true
 		changed = true
@@ -451,7 +453,7 @@ func decodeConfigWithMigration(data []byte) (Config, bool, error) {
 	// default. The original host remains in the backup file and is
 	// recovered by `rc setup`.
 	if u, perr := parsePublicURL(cfg.PublicURL); perr == nil && u.Scheme == "https" &&
-		cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "" {
+		cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "" && cfg.E2EEListen == "" {
 		cfg.PublicURL = defaultPubURL
 	}
 	return cfg, changed, nil
@@ -711,6 +713,34 @@ func configureSetup(paths Paths, cfg Config, lan bool) (Config, string, bool, bo
 	return cfg, host, created, true, nil
 }
 
+// configureSetupE2EE prepares the Cloudflare-E2EE deployment: a
+// loopback-only ciphertext listener (the tunnel terminates nothing;
+// it forwards encrypted bytes to loopback HTTP), the independent
+// verifier origin, and the public tunnel URL used for QR relay
+// pinning. No certificates, DNS records, router or CA changes; the
+// owner runs their own tunnel pointed at e2ee_listen. Any direct/TLS
+// remote listeners are cleared so exactly one remote mode is active.
+func configureSetupE2EE(cfg Config, verifierURL, publicURL, listen string) (Config, bool, error) {
+	if listen == "" {
+		listen = "127.0.0.1:8787"
+	}
+	out := cfg
+	out.E2EEListen = listen
+	out.VerifierURL = verifierURL
+	out.PublicURL = publicURL
+	out.TLSListen = ""
+	out.DirectListen = ""
+	out.DirectListenV4 = ""
+	if u, err := parsePublicURL(publicURL); err == nil {
+		out.PublicHosts = []string{hostFromURL(u)}
+	}
+	changed := repairConfigInvariants(&out)
+	if err := ValidateConfig(out); err != nil {
+		return out, changed, err
+	}
+	return out, true, nil
+}
+
 func saveConfig(path string, cfg Config) error {
 	if err := ValidateConfig(cfg); err != nil {
 		return err
@@ -857,6 +887,31 @@ func normalizeHostname(host string) (string, error) {
 	return host, nil
 }
 
+// parseVerifierURL validates the independent verifier URL: a plain
+// https origin with an optional path, no credentials, query or
+// fragment. The QR fragment (Mac pin, relay, floor, enrollment
+// capability) is appended by `rc pair` at enrollment time only.
+func parseVerifierURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid verifier_url %q: %w", raw, err)
+	}
+	if u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("invalid verifier_url %q: must be a plain https URL without credentials, query or fragment", raw)
+	}
+	return u, nil
+}
+
+// verifierOrigin returns scheme://host[:port] of the configured
+// verifier URL (the only Origin the E2EE listener accepts).
+func verifierOrigin(cfg Config) (string, error) {
+	u, err := parseVerifierURL(cfg.VerifierURL)
+	if err != nil {
+		return "", err
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
 func hostFromURL(u *url.URL) string {
 	h := u.Hostname()
 	return strings.ToLower(h)
@@ -939,11 +994,24 @@ func ValidateConfig(cfg Config) error {
 	} else if cfg.TLSCert != "" || cfg.TLSKey != "" {
 		return errors.New("tls_cert/tls_key set without tls_listen, direct_listen or direct_listen_v4")
 	}
+	if cfg.E2EEListen != "" {
+		if err := validateLoopbackListen(cfg.E2EEListen, "e2ee_listen"); err != nil {
+			return err
+		}
+		if cfg.VerifierURL == "" {
+			return errors.New("e2ee_listen requires verifier_url (the independent static verifier origin)")
+		}
+		if _, err := parseVerifierURL(cfg.VerifierURL); err != nil {
+			return err
+		}
+	} else if cfg.VerifierURL != "" {
+		return errors.New("verifier_url requires e2ee_listen")
+	}
 	// Single-owner remote invariants: every remote listener (direct or
 	// behind an opaque relay) must require device-bound proof of
 	// possession and must allow exactly one authorized device. No
 	// configuration combination may silently weaken these factors.
-	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != ""
+	remote := cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "" || cfg.E2EEListen != ""
 	if remote && !cfg.RequirePoP {
 		return errors.New("remote listeners (tls_listen/direct_listen/direct_listen_v4) require require_pop=true (device-bound proof of possession on every sensitive operation)")
 	}
@@ -955,8 +1023,9 @@ func ValidateConfig(cfg Config) error {
 		return err
 	}
 	if u.Scheme == "https" {
-		if (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "") || cfg.TLSCert == "" || cfg.TLSKey == "" {
-			return errors.New("https public_url requires tls_listen/direct_listen, tls_cert and tls_key")
+		localTLS := (cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "") && cfg.TLSCert != "" && cfg.TLSKey != ""
+		if !localTLS && cfg.E2EEListen == "" {
+			return errors.New("https public_url requires tls_listen/direct_listen, tls_cert and tls_key (or e2ee_listen)")
 		}
 	}
 	if u.Scheme == "http" && !isLoopbackHostname(hostFromURL(u)) {
@@ -971,7 +1040,7 @@ func ValidateConfig(cfg Config) error {
 		if strings.ContainsAny(norm, ":") && net.ParseIP(norm) == nil {
 			return fmt.Errorf("invalid public_hosts entry %q", h)
 		}
-		if !isLoopbackHostname(norm) && (u.Scheme != "https" || (cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "")) {
+		if !isLoopbackHostname(norm) && (u.Scheme != "https" || ((cfg.TLSListen == "" && cfg.DirectListen == "" && cfg.DirectListenV4 == "") && cfg.E2EEListen == "")) {
 			return errors.New("non-loopback public_hosts require an https public_url with local TLS")
 		}
 		hosts[norm] = struct{}{}

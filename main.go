@@ -35,7 +35,8 @@ DAILY USE
   rc unshare <session>
   rc list
   rc pair [--qr] [--replace]
-  rc setup [lan]
+  rc setup [lan|e2ee --verifier URL --public-url URL]
+  rc bundle info|publish|require-min <version>
   rc expose on|off
   rc net [--egress]
   rc ddns
@@ -128,6 +129,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdExpose(paths, args[1:], stdout, stderr)
 	case "pair":
 		return cmdPair(paths, args[1:], stdout, stderr)
+	case "bundle":
+		return cmdBundle(paths, args[1:], stdout, stderr)
 	case "devices":
 		return cmdDevices(paths, args[1:], stdout, stderr)
 	case "revoke":
@@ -333,11 +336,14 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 }
 
 func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "e2ee" {
+		return cmdSetupE2EE(paths, args[1:], stdout, stderr)
+	}
 	lan := false
 	if len(args) == 1 && args[0] == "lan" {
 		lan = true
 	} else if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: usage: rc setup [lan]\n")
+		fmt.Fprintf(stderr, "rc: usage: rc setup [lan|e2ee --verifier URL --public-url URL [--listen ADDR]]\n")
 		return 2
 	}
 	cfg, err := loadOrCreateConfig(paths.Config)
@@ -369,6 +375,127 @@ func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Next:\n  rc expose on --ttl 8h\n  rc pair --qr\n(Exposure stays off until you run rc expose on; no tunnel, DNS or router changes are made.)\n")
 	return 0
+}
+
+func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
+	usage := func() int {
+		fmt.Fprintf(stderr, "rc: usage: rc setup e2ee --verifier URL --public-url URL [--listen ADDR]\n")
+		fmt.Fprintf(stderr, "  --verifier   independent static verifier origin (https), e.g. https://you.github.io/rc-verifier\n")
+		fmt.Fprintf(stderr, "  --public-url public tunnel URL of this Mac, e.g. https://rc.example.com\n")
+		return 2
+	}
+	var verifierURL, publicURL, listen string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--verifier":
+			if i+1 >= len(args) {
+				return usage()
+			}
+			i++
+			verifierURL = args[i]
+		case "--public-url":
+			if i+1 >= len(args) {
+				return usage()
+			}
+			i++
+			publicURL = args[i]
+		case "--listen":
+			if i+1 >= len(args) {
+				return usage()
+			}
+			i++
+			listen = args[i]
+		default:
+			return usage()
+		}
+	}
+	if verifierURL == "" || publicURL == "" {
+		return usage()
+	}
+	cfg, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	out, _, err := configureSetupE2EE(cfg, verifierURL, publicURL, listen)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", err)
+		return 1
+	}
+	if err := saveConfig(paths.Config, out); err != nil {
+		fmt.Fprintf(stderr, "rc: setup e2ee: save config: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "rc E2EE setup ready \u2014 remote exposure is OFF\n")
+	fmt.Fprintf(stdout, "  tunnel target: %s (ciphertext only; point your tunnel ingress here)\n", out.E2EEListen)
+	fmt.Fprintf(stdout, "  verifier:      %s (universal static bootstrap, independent of the tunnel)\n", out.VerifierURL)
+	fmt.Fprintf(stdout, "  public URL:    %s\n", out.PublicURL)
+	fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. rc restart && rc expose on --ttl 8h && rc pair --qr\n", out.E2EEListen)
+	return 0
+}
+
+func cmdBundle(paths Paths, args []string, stdout, stderr io.Writer) int {
+	usage := func() int {
+		fmt.Fprintf(stderr, "rc: usage: rc bundle info | rc bundle publish | rc bundle require-min <version>\n")
+		return 2
+	}
+	if len(args) == 0 {
+		return usage()
+	}
+	client, err := newAdminClient(paths)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	switch args[0] {
+	case "info":
+		if len(args) != 1 {
+			return usage()
+		}
+		var resp struct {
+			Version uint32 `json:"version"`
+			Minimum uint32 `json:"minimum"`
+			SHA256  string `json:"sha256"`
+		}
+		if err := client.do(http.MethodGet, "/admin/bundle", nil, &resp); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "bundle version=%d minimum=%d sha256=%s\n", resp.Version, resp.Minimum, resp.SHA256)
+		return 0
+	case "publish":
+		if len(args) != 1 {
+			return usage()
+		}
+		var resp struct {
+			Version uint32 `json:"version"`
+		}
+		if err := client.do(http.MethodPost, "/admin/bundle", map[string]any{"action": "publish"}, &resp); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "published bundle version %d (clients adopt it on next load after verification)\n", resp.Version)
+		return 0
+	case "require-min":
+		if len(args) != 2 {
+			return usage()
+		}
+		v, err := strconv.ParseUint(args[1], 10, 32)
+		if err != nil {
+			return usage()
+		}
+		var resp struct {
+			Minimum uint32 `json:"minimum"`
+		}
+		if err := client.do(http.MethodPost, "/admin/bundle", map[string]any{"action": "require-min", "version": uint32(v)}, &resp); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "minimum bundle version set to %d (older bundles are refused at handshake)\n", resp.Minimum)
+		return 0
+	default:
+		return usage()
+	}
 }
 
 func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
