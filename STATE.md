@@ -22,8 +22,10 @@
   this build is a release candidate until then.
 - Migration on a live machine: `make install && rc restart` — running
   keepers and their agents are untouched; old configs carrying removed
-  keys fail closed at load (strict decoding) and `rc doctor` names the
-  fix; re-run `rc setup` to adopt the tunnel+E2EE transport. Live
+  transport keys are migrated transactionally at load (keys dropped,
+  backup preserved, https public_url without e2ee_listen reset to the
+  loopback default) while truly unknown fields still fail closed;
+  re-run `rc setup` to adopt the tunnel+E2EE transport. Live
   production sessions were never disturbed during development.
 - Historical branch notes below are preserved as the record of the
   pre-native (tmux backend) era, including the removed experiments.

@@ -236,6 +236,47 @@ func TestLegacyConfigMigratesTransactionally(t *testing.T) {
 	}
 }
 
+func TestRemovedTransportConfigKeysMigrate(t *testing.T) {
+	// A config written by the pre-removal build carries direct/TLS
+	// listener fields, pcp_enabled and ddns. Loading must migrate it
+	// transactionally (keys dropped, https public_url reset to the
+	// loopback default, backup preserved) instead of failing, so
+	// `make install` keeps working after upgrade.
+	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","tls_listen":"127.0.0.1:8788","tls_cert":"/tmp/rc-tls.pem","tls_key":"/tmp/rc-tls.key","direct_listen":"[::]:9999","direct_listen_v4":"192.168.1.50:9999","pcp_enabled":true,"ddns":{"provider":"cloudflare","hostname":"rc.example.com","token":"x","zone_id":"z"},"require_pop":true,"max_devices":1}`)
+	dir := shortTempDir(t)
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("removed-transport config load: %v", err)
+	}
+	if cfg.PublicURL != defaultPubURL {
+		t.Fatalf("public_url=%q, want loopback default (no e2ee_listen)", cfg.PublicURL)
+	}
+	if cfg.E2EEListen != "" {
+		t.Fatalf("e2ee_listen=%q, want empty (migration must not invent remote access)", cfg.E2EEListen)
+	}
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"tls_cert", "tls_key", "tls_listen", "direct_listen", "pcp_enabled", "ddns"} {
+		if strings.Contains(string(onDisk), `"`+k+`"`) {
+			t.Fatalf("migrated config still carries %q", k)
+		}
+	}
+	// Truly unknown fields still fail closed.
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"listen":"127.0.0.1:8787","bogus_field":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateConfig(badPath); err == nil {
+		t.Fatal("config with unknown field loaded, want fail-closed error")
+	}
+}
+
 func TestMigratedConfigWriteFailureRestoresOriginal(t *testing.T) {
 	// persistMigratedConfig with a cfg saveConfig refuses must leave
 	// the original bytes in place (rollback) and keep the backup.

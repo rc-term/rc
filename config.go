@@ -243,7 +243,16 @@ func loadOrCreateConfig(path string) (Config, error) {
 // legacyConfigKeys are fields from older rc versions that current
 // builds deliberately no longer accept. Their presence triggers the
 // transactional migration below instead of a hard load failure.
-var legacyConfigKeys = map[string]bool{"reverse_proxy": true}
+var legacyConfigKeys = map[string]bool{
+	"reverse_proxy":    true,
+	"tls_listen":       true,
+	"tls_cert":         true,
+	"tls_key":          true,
+	"direct_listen":    true,
+	"direct_listen_v4": true,
+	"pcp_enabled":      true,
+	"ddns":             true,
+}
 
 func configJSONKeys() map[string]bool {
 	keys := make(map[string]bool)
@@ -301,11 +310,11 @@ func repairConfigInvariants(cfg *Config) bool {
 
 // decodeConfigWithMigration decodes config data, transparently
 // migrating supported legacy shapes instead of failing:
-//   - the removed reverse_proxy key (insecure TLS-terminating proxy
-//     mode) is dropped and never reactivated; a legacy https
-//     public_url without any local TLS listener falls back to the
-//     loopback default (the original hostname stays recoverable from
-//     the automatic backup for `rc setup`),
+//   - removed legacy keys (reverse_proxy, the deleted direct/TLS
+//     listener fields, pcp_enabled, ddns) are dropped and never
+//     reactivated; a legacy https public_url without e2ee_listen
+//     falls back to the loopback default (the original hostname
+//     stays recoverable from the automatic backup for `rc setup`),
 //   - single-owner invariants are repaired (see above).
 //
 // Unknown fields other than known legacy keys still fail closed.
@@ -334,7 +343,9 @@ func decodeConfigWithMigration(data []byte) (Config, bool, error) {
 	if !legacyFound {
 		return Config{}, false, err
 	}
-	delete(raw, "reverse_proxy")
+	for k := range legacyConfigKeys {
+		delete(raw, k)
+	}
 	reencoded, jerr := json.Marshal(raw)
 	if jerr != nil {
 		return Config{}, false, err
