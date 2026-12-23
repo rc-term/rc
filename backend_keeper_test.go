@@ -73,7 +73,7 @@ func TestKeeperBackendBracketedPasteWrap(t *testing.T) {
 	}, "bracketed markers in echoed paste")
 }
 
-func TestKeeperBackendOwnershipRefusal(t *testing.T) {
+func TestKeeperBackendSharedInputWhileLocalAttached(t *testing.T) {
 	paths := testDaemonPaths(t)
 	b, sess := keeperBackendForTest(t, paths, "own", "/bin/cat")
 	ctx := context.Background()
@@ -87,11 +87,17 @@ func TestKeeperBackendOwnershipRefusal(t *testing.T) {
 		m, err := b.Meta(ctx, sess.Meta.SID)
 		return err == nil && m.Attached == 1
 	}, "local attached")
-	if err := b.PasteText(ctx, sess.Meta.SID, "nope\n"); err != errInputOwned {
-		t.Fatalf("PasteText while local attached = %v, want errInputOwned", err)
+	// Shared input: remote paste/keys are accepted while the local
+	// terminal stays attached (no detach required first).
+	if err := b.PasteText(ctx, sess.Meta.SID, "remote-while-local\n"); err != nil {
+		t.Fatalf("PasteText while local attached: %v", err)
 	}
-	if err := b.SendKey(ctx, sess.Meta.SID, "enter"); err != errInputOwned {
-		t.Fatalf("SendKey while local attached = %v, want errInputOwned", err)
+	waitFor(t, 3*time.Second, func() bool {
+		snap, err := b.Snapshot(ctx, sess.Meta.SID, 100, 16<<10)
+		return err == nil && strings.Contains(snap.Text, "remote-while-local")
+	}, "remote paste visible while local attached")
+	if err := b.SendKey(ctx, sess.Meta.SID, "enter"); err != nil {
+		t.Fatalf("SendKey while local attached: %v", err)
 	}
 	stdinW.Close()
 	select {

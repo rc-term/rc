@@ -32,7 +32,7 @@ type keeper struct {
 
 	mu         sync.Mutex
 	conns      map[*kconn]struct{}
-	controller *kconn // local attach owning input, or nil
+	controller *kconn // local attach owning resize and local input, or nil; remote input is shared alongside it
 
 	vtMu    sync.Mutex // serializes VT access (drain + snapshot/resize)
 	inputMu sync.Mutex // serializes PTY master writes
@@ -1238,13 +1238,13 @@ func (k *keeper) handleInput(c *kconn, payload []byte) {
 		c.close()
 		return
 	}
-	// Check-and-enqueue is atomic under inputMu: a local steal
-	// landing concurrently cannot let one remote frame slip through
-	// after the steal. Every input gets exactly one InputAck.
+	// Check-and-enqueue is atomic under inputMu, so frames from
+	// the local controller and remote clients serialize on the PTY
+	// queue and cannot interleave mid-write. Every input gets
+	// exactly one InputAck.
 	k.inputMu.Lock()
 	k.mu.Lock()
 	isController := k.controller == c
-	hasController := k.controller != nil
 	k.mu.Unlock()
 	status := byte(inputAckRefusedRole)
 	switch c.role {
@@ -1257,14 +1257,13 @@ func (k *keeper) handleInput(c *kconn, payload []byte) {
 			}
 		}
 	case "remote":
-		if !hasController {
-			if k.enqueueInputLocked(payload) {
-				status = inputAckAccepted
-			} else {
-				status = inputAckRefusedFull
-			}
+		// Shared input: accepted alongside a local controller.
+		// Concurrent typing from both sides can still interleave
+		// at frame granularity; that is the caller's choice.
+		if k.enqueueInputLocked(payload) {
+			status = inputAckAccepted
 		} else {
-			status = inputAckRefusedOwned
+			status = inputAckRefusedFull
 		}
 	}
 	k.inputMu.Unlock()
@@ -1286,7 +1285,6 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 	k.inputMu.Lock()
 	k.mu.Lock()
 	isController := k.controller == c
-	hasController := k.controller != nil
 	k.mu.Unlock()
 	status := byte(inputAckRefusedRole)
 	var data []byte
@@ -1297,12 +1295,10 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 			status = inputAckAccepted
 		}
 	case "remote":
-		if !hasController {
-			data = payload
-			status = inputAckAccepted
-		} else {
-			status = inputAckRefusedOwned
-		}
+		// Shared input: accepted alongside a local controller
+		// (see handleInput).
+		data = payload
+		status = inputAckAccepted
 	}
 	if status == inputAckAccepted {
 		// Defense in depth, keeper is the last line: the wrap
@@ -1354,7 +1350,6 @@ func (k *keeper) handleKey(c *kconn, payload []byte) {
 	k.inputMu.Lock()
 	k.mu.Lock()
 	isController := k.controller == c
-	hasController := k.controller != nil
 	k.mu.Unlock()
 	status := byte(inputAckRefusedRole)
 	switch c.role {
@@ -1363,11 +1358,9 @@ func (k *keeper) handleKey(c *kconn, payload []byte) {
 			status = inputAckAccepted
 		}
 	case "remote":
-		if !hasController {
-			status = inputAckAccepted
-		} else {
-			status = inputAckRefusedOwned
-		}
+		// Shared input: accepted alongside a local controller
+		// (see handleInput).
+		status = inputAckAccepted
 	}
 	if status == inputAckAccepted {
 		data, ok := keyBytes(key, appCursor)

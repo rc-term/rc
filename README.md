@@ -121,9 +121,10 @@ macOS (Apple Silicon) is the tested platform, including the
 launchd installer. Linux builds and runs (keeper/PTY path
 shared; install is manual). Windows is not supported.
 
-Known terminal limits: one input controller at a time (local
-terminal wins), no split panes (by design), remote rendering is
-a VT subset (no rewrap on resize, no graphics), offline local
+Known terminal limits: local and remote input are shared
+(typing on both at once can interleave), no split panes (by
+design), remote rendering is a VT subset (no rewrap on resize,
+no graphics), offline local
 use is unaffected by any of the remote limits.
 
 ## License

@@ -104,7 +104,7 @@ func TestKeeperLifecycleAndOwnership(t *testing.T) {
 		return len(s) == 1 && s[0].Meta.Attached == 1
 	}, "local attach registered")
 
-	// Remote input refused while local owns input.
+	// Remote input accepted while local is attached (shared input).
 	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -116,18 +116,18 @@ func TestKeeperLifecycleAndOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	// Ownership refusal is reported as a refused InputAck (every
-	// input gets exactly one ack); skip any interleaved frames.
+	// Every input gets exactly one InputAck; skip any interleaved
+	// frames.
 	for {
 		typ, payload, err := readFrame(conn)
 		if err != nil {
 			conn.Close()
-			t.Fatalf("expected ownership refusal ack, got err=%v", err)
+			t.Fatalf("expected input ack, got err=%v", err)
 		}
 		if typ == frameInputAck {
 			conn.Close()
-			if len(payload) != 1 || payload[0] != inputAckRefusedOwned {
-				t.Fatalf("ownership ack = %v, want refusedOwned", payload)
+			if len(payload) != 1 || payload[0] != inputAckAccepted {
+				t.Fatalf("shared-input ack = %v, want accepted", payload)
 			}
 			break
 		}

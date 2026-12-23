@@ -155,20 +155,23 @@ Chosen composition (spec option A+C hybrid):
   selection (name, PID, command, cwd, state) on a TTY, listing + usage
   error off-TTY.
 
-## 6. Input and resize ownership (single-owner model)
+## 6. Input and resize ownership (shared input model)
 
-- At most one **input controller**: a local attach always owns input
-  (stealing it from any previous local client, which is closed).
-  Remote input is accepted only with no local controller; otherwise
-  the keeper refuses it atomically (server maps this to 409). The
-  phone therefore never fights iTerm2, and local behavior is
-  predictable when the iPhone connects.
-- Only the controller resizes the PTY. Remote resize frames are
-  ignored by the keeper (the server never issues them), so no
+- At most one **local controller**: a local attach owns local input
+  and resize (stealing both from any previous local client, which
+  is closed). Remote input is accepted alongside a local
+  controller — phone and desktop share the same PTY queue, so
+  frames serialize but concurrent typing on both sides can
+  interleave at frame granularity. (A keeper started before this
+  change still refuses remote input while local attached; the
+  server maps that to 409 until the session is restarted.)
+- Only the local controller resizes the PTY. Remote resize frames
+  are ignored by the keeper (the server never issues them), so no
   phone/desktop oscillation is possible.
 - Every input unit (local chunk, paste, key) is one IPC frame written
-  to the PTY master as one serialized write: pastes cannot interleave
-  with typing. Detach (local `Ctrl+\`, abduco/dtach precedent,
+  to the PTY master as one serialized write: a paste never tears
+  across frames, though a local chunk and a remote paste may land
+  in either order. Detach (local `Ctrl+\`, abduco/dtach precedent,
   bracketed-paste-aware in the client) is distinct from `Ctrl+C`,
   child exit and shell exit; no tmux-prefix keys exist.
 - Remote read-only, revocation and exposure TTL remain enforced

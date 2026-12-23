@@ -530,3 +530,23 @@ sampled separately):
   structural dead-code removal beyond the confirmed defects (see audit
   reports); physical iPhone acceptance with the new bundle remains the
   release gate.
+
+## Shared remote input (2026-12-23)
+
+- Decision (phone acceptance): remote paste/keys/input are now
+  accepted while a local terminal is attached, instead of the
+  previous 409 `local terminal attached; remote input refused`
+  that forced a detach (`Ctrl+\`) on the Mac before Send from the
+  iPhone worked. The keeper still allows at most one local
+  controller (local-local steal and resize ownership unchanged);
+  local and remote frames serialize on the PTY queue, so
+  concurrent typing can interleave at frame granularity.
+- Wire compatibility: proto range unchanged (1..1);
+  `inputAckRefusedOwned`/`errInputOwned` mapping retained so a
+  pre-change keeper still running under proto 1 fails closed with
+  409 until its session is restarted.
+- Regression coverage: `TestKeeperBackendSharedInputWhileLocalAttached`
+  (paste visible in snapshot + key accepted while attached, paste
+  still accepted after detach) and the shared-input ack assertion
+  in `TestKeeperLifecycleAndOwnership`; both failed against the
+  old keeper with the exact reported refusal.

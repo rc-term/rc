@@ -335,8 +335,9 @@ func (b *KeeperBackend) PasteText(ctx context.Context, id, text string) error {
 }
 
 // sendInputFrame writes one input/paste frame and waits for its
-// InputAck. Outcomes are exact: accepted, refused-owned, refused-
-// role, session-gone, or transport failure (conn dropped).
+// InputAck. Outcomes are exact: accepted, refused-owned (only a
+// pre-change keeper still emits it), refused-role, session-gone,
+// or transport failure (conn dropped).
 func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSession, typ byte, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err

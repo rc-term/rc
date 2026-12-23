@@ -52,7 +52,11 @@ const (
 
 // InputAck status bytes.
 const (
-	inputAckAccepted     = 0
+	inputAckAccepted = 0
+	// RefusedOwned is no longer emitted by current keepers (remote
+	// input is shared with a local controller); kept on the wire
+	// because a pre-change keeper still running under proto 1 can
+	// send it, and the backend maps it to errInputOwned.
 	inputAckRefusedOwned = 1
 	inputAckRefusedRole  = 2
 	inputAckRefusedFull  = 3 // bounded input queue full; nothing dropped silently
