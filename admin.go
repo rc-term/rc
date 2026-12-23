@@ -21,17 +21,13 @@ type AdminStatus struct {
 	PID            int       `json:"pid"`
 	StartedAt      time.Time `json:"started_at"`
 	Listen         string    `json:"listen"`
-	TLSListen      string    `json:"tls_listen,omitempty"`
 	RequirePoP     bool      `json:"require_pop,omitempty"`
-	DirectListen   string    `json:"direct_listen,omitempty"`
-	DirectListenV4 string    `json:"direct_listen_v4,omitempty"`
 	E2EEListen     string    `json:"e2ee_listen,omitempty"`
 	VerifierURL    string    `json:"verifier_url,omitempty"`
 	BundleVersion  uint32    `json:"bundle_version,omitempty"`
 	Exposed        bool      `json:"exposed"`
 	ExposedUntil   string    `json:"exposed_until,omitempty"`
 	ReadOnly       bool      `json:"read_only,omitempty"`
-	PCPStatus      string    `json:"pcp_status,omitempty"`
 	TunnelMode     string    `json:"tunnel_mode,omitempty"`
 	TunnelRunning  bool      `json:"tunnel_running,omitempty"`
 	PublicURL      string    `json:"public_url"`
@@ -86,27 +82,19 @@ func (d *Daemon) status() AdminStatus {
 	if u := d.exposedUntil(); !u.IsZero() {
 		until = u.Format(time.RFC3339)
 	}
-	pcpStatus := ""
-	if d.pcp != nil {
-		pcpStatus = d.pcp.Status()
-	}
 	bundleVersion, _ := d.store.BundleVersions()
 	return AdminStatus{
 		Version:        Version,
 		PID:            os.Getpid(),
 		StartedAt:      started,
 		Listen:         d.cfg.Listen,
-		TLSListen:      d.cfg.TLSListen,
 		RequirePoP:     d.cfg.RequirePoP,
-		DirectListen:   d.cfg.DirectListen,
-		DirectListenV4: d.cfg.DirectListenV4,
 		E2EEListen:     d.cfg.E2EEListen,
 		VerifierURL:    d.cfg.VerifierURL,
 		BundleVersion:  bundleVersion,
 		Exposed:        exposed,
 		ExposedUntil:   until,
 		ReadOnly:       exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
-		PCPStatus:      pcpStatus,
 		TunnelMode:     d.cfg.TunnelMode,
 		TunnelRunning:  d.tunnelRunning(),
 		PublicURL:      d.cfg.PublicURL,
@@ -344,8 +332,8 @@ func (d *Daemon) adminHandler() http.Handler {
 			}
 			// The emergency stop must close the public side even
 			// when persisting revocations fails: dropping the
-			// exposure gate (live direct connections and PCP
-			// mappings included) needs no disk write, so do it
+			// exposure gate (live connections and the managed
+			// tunnel included) needs no disk write, so do it
 			// first and unconditionally, then report any
 			// persistence error. emergencyOff holds d.mu across
 			// both steps so a concurrent expose cannot slip in.
@@ -509,7 +497,7 @@ func (d *Daemon) adminHandler() http.Handler {
 				return
 			}
 			if d.exposeGate == nil {
-				writeAdminError(w, &adminError{http.StatusConflict, "no remote listener is configured (tls_listen/direct_listen/direct_listen_v4)"})
+				writeAdminError(w, &adminError{http.StatusConflict, "no remote listener is configured (e2ee_listen)"})
 				return
 			}
 			if req.TTLSeconds < 0 || req.TTLSeconds > int64(maxExposeTTL/time.Second) {

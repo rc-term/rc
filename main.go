@@ -39,12 +39,9 @@ DAILY USE (native sessions, no daemon required)
   rc on [--ttl DUR] [--read-only]   enable remote access (alias: expose on)
   rc off                      disable remote access and revoke devices
   rc pair [--qr] [--replace]
-  rc setup [lan|e2ee --verifier URL --public-url URL]
+  rc setup [--public-url URL] [--create-tunnel]
   rc bundle info|publish|require-min <version>
   rc expose on|off
-  rc net [--egress]
-  rc ddns
-  rc relay serve|connect [flags]
   rc devices
   rc revoke <device-id-or-prefix>
 
@@ -125,14 +122,6 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 			return cmdDaemonStop(paths, stdout, stderr)
 		}
 		return cmdStop(paths, args[1:], stdout, stderr)
-	case "ddns":
-		return cmdDDNS(paths, args[1:], stdout, stderr)
-	case "relay":
-		return cmdRelay(paths, args[1:], stdout, stderr)
-	case "net":
-		return cmdNet(paths, args[1:], stdout, stderr)
-	case "ca":
-		return cmdCA(paths, args[1:], stdout, stderr)
 	case "setup":
 		return cmdSetup(paths, args[1:], stdout, stderr)
 	case "expose":
@@ -201,9 +190,6 @@ func cmdDaemon(paths Paths, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stderr, "rc: daemon %s pid=%d http=%s", Version, os.Getpid(), d.HTTPAddr())
-	if d.TLSAddr() != "" {
-		fmt.Fprintf(stderr, " https=%s", d.TLSAddr())
-	}
 	fmt.Fprintf(stderr, " socket=%s\n", d.Socket())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -354,24 +340,12 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stdout, "http:     http://%s\n", st.Listen)
 	}
-	if st.TLSListen != "" {
-		fmt.Fprintf(stdout, "https:    https://%s (origin target)\n", st.TLSListen)
-	}
 	fmt.Fprintf(stdout, "pop:      require_pop=%v (device proof of possession)\n", st.RequirePoP)
 	if st.Exposed && st.E2EEListen == "" {
 		fmt.Fprintf(stdout, "read_only: %v\n", st.ReadOnly)
 	}
-	if st.DirectListen != "" {
-		fmt.Fprintf(stdout, "direct:   %s exposed=%v (toggle: rc expose on|off)\n", st.DirectListen, st.Exposed)
-	}
-	if st.DirectListenV4 != "" {
-		fmt.Fprintf(stdout, "direct4:  %s exposed=%v (same gate as direct)\n", st.DirectListenV4, st.Exposed)
-	}
 	if st.ExposedUntil != "" {
 		fmt.Fprintf(stdout, "exposed until: %s (auto-off)\n", st.ExposedUntil)
-	}
-	if st.PCPStatus != "" {
-		fmt.Fprintf(stdout, "pcp:      %s\n", st.PCPStatus)
 	}
 	if st.TunnelMode != "" {
 		fmt.Fprintf(stdout, "tunnel:   mode=%s running=%v (public URL %s)\n", st.TunnelMode, st.TunnelRunning, st.PublicURL)
@@ -387,42 +361,11 @@ func cmdSetup(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "e2ee" {
 		return cmdSetupE2EE(paths, args[1:], stdout, stderr)
 	}
-	lan := false
-	if len(args) == 1 && args[0] == "lan" {
-		lan = true
-	} else if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: usage: rc setup [lan|e2ee --verifier URL --public-url URL [--listen ADDR]]\n")
+	if len(args) > 0 && args[0] != "--public-url" && args[0] != "--create-tunnel" && args[0] != "--tunnel-name" && args[0] != "--cloudflared" && args[0] != "--tunnel" && args[0] != "--verifier" {
+		fmt.Fprintf(stderr, "rc: usage: rc setup [--public-url URL] [--create-tunnel] [--tunnel-name NAME]\n")
 		return 2
 	}
-	cfg, err := loadOrCreateConfig(paths.Config)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
-	}
-	out, _, caCreated, changed, err := configureSetup(paths, cfg, lan)
-	if err != nil {
-		fmt.Fprintf(stderr, "rc: setup: %v\n", err)
-		return 1
-	}
-	if changed {
-		if err := saveConfig(paths.Config, out); err != nil {
-			fmt.Fprintf(stderr, "rc: setup: save config: %v\n", err)
-			return 1
-		}
-	}
-	if lan {
-		fmt.Fprintf(stdout, "rc LAN-only setup ready \u2014 remote exposure is OFF\n")
-		fmt.Fprintf(stdout, "  https:   %s (mDNS name, no public DNS involved)\n", out.PublicURL)
-		fmt.Fprintf(stdout, "  bind:    %s (this Mac's private LAN address only \u2014 unreachable from the Internet)\n", out.DirectListenV4)
-	} else {
-		fmt.Fprintf(stdout, "rc LAN setup ready \u2014 remote exposure is OFF\n")
-		fmt.Fprintf(stdout, "  https:   %s\n", out.PublicURL)
-	}
-	if caCreated {
-		fmt.Fprintf(stdout, "  CA:      new rc CA created; install its profile on your iPhone once so it trusts rc:\n           %s\n", filepath.Join(paths.DataDir, "rc-ca.mobileconfig"))
-	}
-	fmt.Fprintf(stdout, "Next:\n  rc expose on --ttl 8h\n  rc pair --qr\n(Exposure stays off until you run rc expose on; no tunnel, DNS or router changes are made.)\n")
-	return 0
+	return cmdSetupE2EE(paths, args, stdout, stderr)
 }
 
 func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
@@ -492,6 +435,23 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		default:
 			return usage()
 		}
+	}
+	if verifierURL == "" || publicURL == "" {
+		// Re-running setup with no flags reuses the stored
+		// verifier/public URL from the existing config.
+		if _, serr := os.Stat(paths.Config); serr == nil {
+			if loaded, lerr := loadOrCreateConfig(paths.Config); lerr == nil {
+				if verifierURL == "" {
+					verifierURL = loaded.VerifierURL
+				}
+				if publicURL == "" {
+					publicURL = loaded.PublicURL
+				}
+			}
+		}
+	}
+	if verifierURL == "" {
+		verifierURL = "https://rc-term.github.io/rc"
 	}
 	if verifierURL == "" || publicURL == "" {
 		return usage()

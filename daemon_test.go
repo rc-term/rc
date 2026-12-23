@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +30,17 @@ func testDaemonPaths(t *testing.T) Paths {
 		MacIdentity: filepath.Join(dir, "mac-identity.key"),
 		Log:         filepath.Join(dir, "daemon.log"),
 	}
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
 }
 
 func testDaemonConfig(port int) Config {
@@ -891,11 +901,9 @@ func TestExposureDoesNotSurviveRestart(t *testing.T) {
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
 	cfg.RequirePoP = true
-	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.VerifierURL = "https://verifier.example.com"
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	d := startTestDaemon(t, e, paths, cfg)
@@ -915,7 +923,7 @@ func TestExposureDoesNotSurviveRestart(t *testing.T) {
 	}
 	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 		conn.Close()
-		t.Fatal("tls_listen reachable after restart with exposure never re-enabled")
+		t.Fatal("e2ee listener reachable after restart with exposure never re-enabled")
 	}
 }
 
@@ -930,11 +938,9 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
 	cfg.RequirePoP = true
-	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.VerifierURL = "https://verifier.example.com"
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	d := startTestDaemon(t, e, paths, cfg)
@@ -1177,40 +1183,6 @@ func TestGatedListenerServeSurvivesToggleStorm(t *testing.T) {
 	}
 }
 
-func TestTLSListenGatedByExposure(t *testing.T) {
-	e := newFakeTestEnv(t)
-	paths := testDaemonPaths(t)
-	port := freeTCPPort(t)
-	tlsPort := freeTCPPort(t)
-	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg.RequirePoP = true
-	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
-	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
-	cfg.PublicHosts = []string{"rc.test"}
-	d := startTestDaemon(t, e, paths, cfg)
-	addr := fmt.Sprintf("127.0.0.1:%d", tlsPort)
-	// Exposure off (daemon start default): socket closed, dial refused.
-	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-		conn.Close()
-		t.Fatal("tls_listen accepted a connection while exposure is off")
-	}
-	if err := d.setExposure(true, time.Hour, false); err != nil {
-		t.Fatal(err)
-	}
-	c := dialRetry(t, addr)
-	c.Close()
-	if err := d.setExposure(false, 0, false); err != nil {
-		t.Fatal(err)
-	}
-	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-		conn.Close()
-		t.Fatal("tls_listen accepted a connection after exposure off")
-	}
-}
-
 func TestSetExposureDefaultAndMaxTTL(t *testing.T) {
 	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}}
 	if err := d.setExposure(true, 25*time.Hour, false); err == nil {
@@ -1320,10 +1292,8 @@ func TestDaemonExposeTTL(t *testing.T) {
 	port := freeTCPPort(t)
 	directPort := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", directPort)
+	cfg.VerifierURL = "https://verifier.example.com"
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	cfg.RequirePoP = true
@@ -1528,117 +1498,6 @@ func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, htt
 	return resp.StatusCode, resp.Header, body
 }
 
-func TestDaemonDirectListenExposeGate(t *testing.T) {
-	e := newFakeTestEnv(t)
-	paths := testDaemonPaths(t)
-	port := freeTCPPort(t)
-	directPort := freeTCPPort(t)
-	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
-	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
-	cfg.PublicHosts = []string{"rc.test"}
-	cfg.RequirePoP = true
-	_ = startTestDaemon(t, e, paths, cfg)
-
-	// Client dials the IPv6 loopback while addressing the public name.
-	directURL := fmt.Sprintf("https://rc.test:%d", directPort)
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DisableKeepAlives: true,                                  // fresh connection per request so the gate is observable
-			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // test CA, not a product shortcut
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", fmt.Sprintf("[::1]:%d", directPort))
-			},
-		},
-	}
-	getSessions := func() (int, error) {
-		resp, err := client.Get(directURL + "/api/sessions")
-		if err != nil {
-			return 0, err
-		}
-		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode, nil
-	}
-
-	// Expose starts disabled: connections are refused/closed.
-	if st, err := getSessions(); err == nil {
-		t.Fatalf("disabled expose: status=%d err=nil, want connection failure", st)
-	}
-	// Status reports configured direct listen, not exposed.
-	admin, err := newAdminClient(paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var st AdminStatus
-	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
-		t.Fatal(err)
-	}
-	if st.DirectListen != cfg.DirectListen || st.Exposed {
-		t.Fatalf("status direct=%q exposed=%v", st.DirectListen, st.Exposed)
-	}
-	// Enable via admin socket, then the listener serves (401 without auth).
-	if err := admin.do(http.MethodPost, "/admin/expose", map[string]bool{"enabled": true}, nil); err != nil {
-		t.Fatal(err)
-	}
-	// The gated listener rebinds from its Accept goroutine after
-	// the enable broadcast; poll briefly instead of racing it.
-	waitFor(t, 5*time.Second, func() bool {
-		st, err := getSessions()
-		return err == nil && st == 401
-	}, "direct listener serving after enable")
-	// [::] bind must be IPv6-only (V6ONLY): a raw IPv4 TCP dial to the
-	// same port must be refused at connect time. (An HTTP GET would be
-	// a false positive here: even a dual-stack bind drops the plaintext
-	// bytes at the TLS listener and returns an error.)
-	if c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", directPort), 2*time.Second); err == nil {
-		c.Close()
-		t.Fatal("IPv4 tcp4 dial to [::] direct listener succeeded; want IPv6-only bind")
-	}
-	// Keep-alive connections must also die the moment exposure turns
-	// off (tracked connections), not survive until idle timeout.
-	kaClient := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", fmt.Sprintf("[::1]:%d", directPort))
-			},
-		},
-	}
-	kaGet := func() error {
-		resp, err := kaClient.Get(directURL + "/api/sessions")
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	if err := kaGet(); err != nil {
-		t.Fatalf("keep-alive pre-off request: %v", err)
-	}
-	// CLI toggle off closes it again.
-	var outBuf, errBuf bytes.Buffer
-	if code := cmdExpose(paths, []string{"off"}, &outBuf, &errBuf); code != 0 {
-		t.Fatalf("cmdExpose off code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
-	}
-	if st, err := getSessions(); err == nil {
-		t.Fatalf("re-disabled expose: status=%d err=nil, want connection failure", st)
-	}
-	if err := kaGet(); err == nil {
-		t.Fatal("keep-alive connection survived rc expose off")
-	}
-}
-
-// disableIfGen must be a no-op for a stale generation and must
-// disable exposure atomically for the current one.
 func TestDisableIfGenGenerationGuard(t *testing.T) {
 	d := &Daemon{
 		exposeGate: &gatedListener{gate: &gateState{}},
@@ -1671,16 +1530,14 @@ func TestSetExposureNegativeTTL(t *testing.T) {
 
 // rc off is the emergency stop: it must close direct exposure (and
 // with it live direct connections), not only devices and shares.
-func TestAdminOffDisablesDirectExposure(t *testing.T) {
+func TestAdminOffDisablesExposure(t *testing.T) {
 	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	directPort := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", directPort)
+	cfg.VerifierURL = "https://verifier.example.com"
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	cfg.RequirePoP = true
@@ -1692,18 +1549,18 @@ func TestAdminOffDisablesDirectExposure(t *testing.T) {
 	if err := admin.do(http.MethodPost, "/admin/expose", map[string]any{"enabled": true, "ttl_seconds": 3600}, nil); err != nil {
 		t.Fatal(err)
 	}
-	// A live raw connection on the direct listener. The gated
+	// A live raw connection on the e2ee listener. The gated
 	// listener rebinds its socket lazily after exposure is enabled,
 	// so poll the dial until the bind lands instead of racing it.
 	var conn net.Conn
 	waitFor(t, 3*time.Second, func() bool {
-		c, derr := net.DialTimeout("tcp", fmt.Sprintf("[::1]:%d", directPort), 500*time.Millisecond)
+		c, derr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", directPort), 500*time.Millisecond)
 		if derr != nil {
 			return false
 		}
 		conn = c
 		return true
-	}, "direct listener accepting after expose on")
+	}, "e2ee listener accepting after expose on")
 	defer conn.Close()
 	if err := admin.do(http.MethodPost, "/admin/off", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
@@ -1717,27 +1574,25 @@ func TestAdminOffDisablesDirectExposure(t *testing.T) {
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
-		t.Fatal("live direct connection survived rc off")
+		t.Fatal("live e2ee connection survived rc off")
 	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		t.Fatal("live direct connection still open after rc off (read timed out)")
+		t.Fatal("live e2ee connection still open after rc off (read timed out)")
 	}
 }
 
-// With a remote TLS listener configured, the plain HTTP loopback
+// With the E2EE listener configured, the plain HTTP loopback
 // listener is not bound at all: no ungated parallel web server and
 // no non-Secure cookie path. Local administration stays on the
 // Unix socket (covered by the admin lifecycle tests).
-func TestPlainHTTPNotBoundWhenRemoteTLSConfigured(t *testing.T) {
+func TestPlainHTTPNotBoundWhenE2EEConfigured(t *testing.T) {
 	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
 	port := freeTCPPort(t)
 	tlsPort := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
 	cfg.RequirePoP = true
-	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.VerifierURL = "https://verifier.example.com"
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	d := startTestDaemon(t, e, paths, cfg)
@@ -1747,47 +1602,10 @@ func TestPlainHTTPNotBoundWhenRemoteTLSConfigured(t *testing.T) {
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
 	if err == nil {
 		conn.Close()
-		t.Fatal("plain HTTP port accepted a connection while remote TLS is configured")
+		t.Fatal("plain HTTP port accepted a connection while E2EE is configured")
 	}
 }
 
-// The public connection budget still bounds a tls_listen flood.
-func TestTLSListenFloodBounded(t *testing.T) {
-	e := newFakeTestEnv(t)
-	paths := testDaemonPaths(t)
-	port := freeTCPPort(t)
-	tlsPort := freeTCPPort(t)
-	cfg := testDaemonConfig(port)
-	cfg.MaxConnections = 4
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg.RequirePoP = true
-	cfg.TLSListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
-	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
-	cfg.PublicHosts = []string{"rc.test"}
-	d := startTestDaemon(t, e, paths, cfg)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 6; i++ {
-		defer dialRetry(t, fmt.Sprintf("127.0.0.1:%d", tlsPort)).Close()
-	}
-	time.Sleep(300 * time.Millisecond)
-	// Admin socket is a separate listener with its own small budget and
-	// must stay responsive under a public flood.
-	admin, err := newAdminClient(paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var st AdminStatus
-	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
-		t.Fatalf("admin status under tls flood: %v", err)
-	}
-}
-
-// pair --replace must invalidate earlier pending enrollments so
-// they cannot seize the freed single-owner slot.
 func TestPairReplaceClearsPriorPendingEnrollments(t *testing.T) {
 	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
@@ -1876,10 +1694,8 @@ func TestAdminOffDisablesExposureOnPersistFailure(t *testing.T) {
 	port := freeTCPPort(t)
 	cfg := testDaemonConfig(port)
 	directPort := freeTCPPort(t)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg.DirectListen = fmt.Sprintf("[::]:%d", directPort)
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", directPort)
+	cfg.VerifierURL = "https://verifier.example.com"
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", directPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	cfg.RequirePoP = true

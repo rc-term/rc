@@ -145,33 +145,6 @@ func runtimeIsDarwin() bool {
 	return runtime.GOOS == "darwin"
 }
 
-func TestDoctorTLSValidation(t *testing.T) {
-	paths := doctorPaths(t)
-	cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
-	cfg := DefaultConfig()
-	cfg.TLSListen = "127.0.0.1:8788"
-	cfg.TLSCert = cert.certPath
-	cfg.TLSKey = cert.keyPath
-	cfg.PublicURL = "https://rc.test"
-	cfg.PublicHosts = []string{"rc.test"}
-	cfg.RequirePoP = true
-	if err := saveConfig(paths.Config, cfg); err != nil {
-		t.Fatal(err)
-	}
-	code, out, _ := runDoctorBuffers(paths)
-	if code != 0 || !strings.Contains(out, "OK   tls") {
-		t.Fatalf("valid TLS doctor code=%d out=%s", code, out)
-	}
-	if err := os.Chmod(cert.keyPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	code, out, _ = runDoctorBuffers(paths)
-	if code == 0 || !strings.Contains(out, "FAIL tls") {
-		t.Fatalf("overly open TLS key doctor code=%d out=%s", code, out)
-	}
-	_ = os.Chmod(cert.keyPath, 0o600)
-}
-
 func doctorWithDevices(t *testing.T, mutate func(*Config), legacy, withKey bool) Paths {
 	t.Helper()
 	paths := doctorPaths(t)
@@ -233,15 +206,13 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		t.Fatalf("doctor missing require_pop OK line:\n%s", out)
 	}
 
-	// Remote TLS without require_pop is auto-repaired at load
-	// (migration): doctor passes with PoP on.
+	// E2EE remote listener without require_pop is auto-repaired at
+	// load (migration): doctor passes with PoP on.
 	{
 		paths := doctorPaths(t)
-		cert := makeTestCert(t, []string{"rc.test"}, nil, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
 		cfg := DefaultConfig()
-		cfg.TLSListen = "127.0.0.1:8788"
-		cfg.TLSCert = cert.certPath
-		cfg.TLSKey = cert.keyPath
+		cfg.E2EEListen = "127.0.0.1:8787"
+		cfg.VerifierURL = "https://verifier.example.com"
 		cfg.PublicURL = "https://rc.test"
 		cfg.PublicHosts = []string{"rc.test"}
 		// Write the config directly: saveConfig validates, and the
@@ -255,7 +226,7 @@ func TestDoctorPoPMatrix(t *testing.T) {
 		}
 		code, out, _ := runDoctorBuffers(paths)
 		if code != 0 || strings.Contains(out, "FAIL config") {
-			t.Fatalf("remote TLS no-pop doctor code=%d out=%s, want repaired config to pass", code, out)
+			t.Fatalf("e2ee no-pop doctor code=%d out=%s, want repaired config to pass", code, out)
 		}
 		repaired, err := loadOrCreateConfig(paths.Config)
 		if err != nil || !repaired.RequirePoP {

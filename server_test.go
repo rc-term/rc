@@ -1156,9 +1156,8 @@ func TestPublicHostNotAcceptedOnPlainHTTP(t *testing.T) {
 	f := newWebFixture(t, e, []string{"shared"}, func(c *Config) {
 		c.PublicURL = "https://rc.example.com"
 		c.PublicHosts = []string{"rc.example.com"}
-		c.TLSListen = "127.0.0.1:8788"
-		c.TLSCert = "/tmp/review-cert.pem"
-		c.TLSKey = "/tmp/review-key.pem"
+		c.E2EEListen = "127.0.0.1:8787"
+		c.VerifierURL = "https://verifier.example.com"
 		c.RequirePoP = true
 	})
 	// Loopback Host passes the host policy; the PoP gate then answers 401

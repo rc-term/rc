@@ -606,7 +606,23 @@ func (d *Daemon) tunnelRunning() bool {
 func pidExecutablePath(pid int) (string, error) {
 	switch runtime.GOOS {
 	case "linux":
-		return os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+		exe, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+		if err != nil {
+			return "", err
+		}
+		// For a script the kernel execs the interpreter, so exe
+		// names the interpreter, not the script; the script path
+		// is argv[1] in cmdline (NUL-separated, space-safe).
+		switch filepath.Base(exe) {
+		case "sh", "bash", "dash", "zsh", "ksh":
+			if raw, rerr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); rerr == nil {
+				args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+				if len(args) > 1 && args[1] != "" {
+					return args[1], nil
+				}
+			}
+		}
+		return exe, nil
 	case "darwin":
 		// comm is truncated/interpreter-based for scripts; the
 		// command column carries the real argv. For a script the

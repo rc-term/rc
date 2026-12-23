@@ -2,32 +2,31 @@
 
 ## Current status — native runtime (tmux removed)
 
-- **Branch `feat/native-runtime`** (from `feat/cf-e2ee` @ checkpoint
-  `1c6a8eb`): RC no longer uses tmux anywhere. Each session is a
-  detached per-session **keeper** process owning PTY + child CLI +
-  keeper-side VT emulator + private IPC socket; the local client is a
-  disposable raw-passthrough; the remote server is disposable and
-  rediscovers keepers (`rc run/ls/attach/share/stop`, detach `Ctrl+\`).
-  See NATIVE.md for the design and close-out record.
-- Commits (local only, nothing pushed/installed/published): checkpoint
-  `1c6a8eb`, design `a426de2`, PTY `117da10`, VT `12eebd8`,
-  keeper/IPC/client `f5e5a03`, CLI `4c86ec7`, keeper backend `20ce615`,
-  acceptance `efc3210`, reviews hardening `cd5e73c`, delta-review fixes
-  `c3ef66e`, fixture migration `ce1f76b`, tmux deletion `1824561`,
-  `__keep` dispatch fix `abc63d9`, browser harness ports `6996ef9`.
-- Gates: `go test ./...` green; `-race` keeper/VT/acceptance green;
-  Linux cross-build green; `tools/ansi_browser_test.py` PASS on native
-  keepers. `tools/e2ee_browser_test.py` passes fully (Noise enrollment,
-  encrypted snapshot/Send, tamper rejection, revocation) after fixing
-  three bundle-JS interop bugs (AES-GCM AD handling, X25519 deriveBits
-  params name, ready-frame phase race). Physical iPhone acceptance
-  remains the release gate.
+- **Branch `main`** (tracks the public `rc-term/rc` remote; the private
+  `feat/native-runtime` history is preserved locally): RC no longer uses
+  tmux anywhere. Each session is a detached per-session **keeper**
+  process owning PTY + child CLI + keeper-side VT emulator + private
+  IPC socket; the local client is a disposable raw-passthrough; the
+  remote server is disposable and rediscovers keepers
+  (`rc run/ls/attach/share/stop`, detach `Ctrl+\`).
+- **Legacy transports removed**: the direct IPv6/IPv4 + TLS listeners,
+  `rc relay`, `rc ddns`, the PCP client, `rc ca` and `rc net` are gone,
+  together with their config fields, setup modes (`rc setup lan`,
+  direct-IPv6 setup) and tests. Remote access is exactly one design:
+  a Cloudflare Tunnel (rc-managed or owner-run external) carrying E2EE
+  ciphertext to the loopback `e2ee_listen` listener, paired 1:1 with
+  one enrolled phone. `rc setup` now runs only the E2EE+tunnel path.
+- Gates at HEAD: `make check` (fmt/vet/deps/tests/race) green;
+  `tools/ansi_browser_test.py` and `tools/e2ee_browser_test.py` PASS.
+  Physical iPhone acceptance remains the maintainer's release gate;
+  this build is a release candidate until then.
 - Migration on a live machine: `make install && rc restart` — running
-  keepers and their agents are untouched; legacy tmux-pinned shares
-  fail closed and are cleared by `rc off` (re-share with `rc share`).
-  Live production sessions were never disturbed during development.
+  keepers and their agents are untouched; old configs carrying removed
+  keys fail closed at load (strict decoding) and `rc doctor` names the
+  fix; re-run `rc setup` to adopt the tunnel+E2EE transport. Live
+  production sessions were never disturbed during development.
 - Historical branch notes below are preserved as the record of the
-  pre-native (tmux backend) era.
+  pre-native (tmux backend) era, including the removed experiments.
 
 
 ## Status

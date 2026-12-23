@@ -686,7 +686,6 @@ func TestSetupE2EEValidatesBeforeCreateTunnel(t *testing.T) {
 // Regression (delta-2 D2-N8): switching away from E2EE mode via
 // rc setup clears tunnel fields instead of failing validation.
 func TestConfigureSetupSwitchAwayFromTunnelMode(t *testing.T) {
-	paths := testDaemonPaths(t)
 	for _, mode := range []string{"managed", "external"} {
 		cfg := DefaultConfig()
 		cfg.RequirePoP = true
@@ -696,10 +695,11 @@ func TestConfigureSetupSwitchAwayFromTunnelMode(t *testing.T) {
 		cfg.TunnelMode = mode
 		if mode == "managed" {
 			cfg.TunnelConfig = "/tmp/rc-test/cloudflared.yml"
+			cfg.CloudflaredPath = "/usr/local/bin/cloudflared"
 		}
-		out, _, _, _, err := configureSetup(paths, cfg, false)
+		out, _, err := configureSetupE2EEFull(cfg, "https://verify.example", "https://rc.example.com", "", setupE2EEOpts{})
 		if err != nil {
-			t.Fatalf("configureSetup from %s: %v", mode, err)
+			t.Fatalf("configureSetupE2EEFull from %s: %v", mode, err)
 		}
 		if out.TunnelMode != "" || out.CloudflaredPath != "" || out.TunnelConfig != "" {
 			t.Fatalf("tunnel fields not cleared (%s): %+v", mode, out)
@@ -707,9 +707,6 @@ func TestConfigureSetupSwitchAwayFromTunnelMode(t *testing.T) {
 	}
 }
 
-// Regression (delta-2 M4): a grandchild holding stdout must not
-// stall stopTunnel (WaitDelay bounds cmd.Wait), and a tunnel
-// ignoring SIGTERM escalates to SIGKILL.
 func TestStopTunnelGrandchildAndEscalation(t *testing.T) {
 	spawn := func(t *testing.T, script string) (*Daemon, *managedTunnel, string) {
 		t.Helper()

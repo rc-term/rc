@@ -2,16 +2,15 @@
 
 ## Status
 
-This is a feature-frozen release candidate. It implements device
-authentication, explicit pairing/revocation, loopback-only daemon listeners and
-optional remote paths (rc-managed or owner-run Cloudflare Tunnel with
-end-to-end encryption, OpenSSH reverse-forwarded TLS 1.3, direct, or a
-self-hosted relay). Three independent whole-system audits, two delta
-reviews, and two closure delta reviews have been run against it;
-physical iPhone acceptance is performed by the maintainer on their own
-device before any stable release. Publication remains pending the
-maintainer's explicit approval (the repository is not yet tagged or
-published).
+This is a pre-release candidate published at
+https://github.com/rc-term/rc. It implements device authentication,
+explicit pairing/revocation, loopback-only daemon listeners and one
+remote path: an rc-managed or owner-run Cloudflare Tunnel carrying
+end-to-end encrypted traffic to the loopback E2EE listener. Earlier
+direct/TLS, SSH-relay, self-hosted relay, DDNS and PCP mechanisms were
+removed. Multiple independent whole-system audits and delta reviews
+have been run against it; physical iPhone acceptance is performed by
+the maintainer on their own device before any stable release.
 Security checks fail closed; no telemetry, analytics, external assets or automatic
 updates exist.
 
@@ -49,17 +48,19 @@ is given in release notes with the reporter's permission.
   session tokens and state, integrity of the served UI/JS.
 - **Trusted**: local OS user account (same-user processes can already access the
   keeper sockets, `~/.rc`, keychain and this daemon's files); installed Go toolchain
-  and OpenSSH binaries; local browser on the Mac; the
-  phone's OS/browser and passcode/biometric lock; user-provided relay host for
-  **availability** (not plaintext, since TLS terminates on the Mac); user-provided
-  TLS private key and trusted certificate chain.
+  and cloudflared binary; local browser on the Mac; the
+  phone's OS/browser and passcode/biometric lock; the user's tunnel host
+  and the GitHub Pages verifier origin **for availability** (the tunnel
+  carries E2EE ciphertext only; the verifier origin is additionally
+  trusted to deliver an honest bootstrap — see the trust assumption in
+  the E2EE section).
 - **Untrusted**: terminal output/pane content/session names (rendered as text only);
   HTTP request input, cookies/headers from unauthenticated clients; foreign browser
   origins; LAN/Internet clients; relay network observers; enrolled devices with
   expired/revoked credentials; third-party websites attempting DNS rebinding/CSRF.
 - **Out of scope / not defended**: compromised Mac or iPhone, malicious browser
   extensions, root/kernel attackers, same-user malware already able to read memory/
-  files/keeper sockets, OpenSSH/Go/browser vulnerabilities (patched system
+  files/keeper sockets, cloudflared/Go/browser vulnerabilities (patched system
   packages/toolchain assumed), physical device access without OS lock.
 
 ## Threat model and controls
@@ -78,12 +79,12 @@ is given in release notes with the reporter's permission.
 | Stored/reflected XSS in UI | Terminal output, session/device names, API errors | JSON encoding; all untrusted DOM writes via `textContent`/text nodes; ANSI SGR styling rendered only as validated `element.style` values on created spans (OSC/hyperlinks/clipboard ops dropped, malformed sequences ignored, segment-count fallback to plain text); no `innerHTML`/`eval`/`Function`/`document.write`; strict CSP `default-src 'self'`, `script-src 'self'`, no inline; `nosniff`; pair page/PWA static checks; tests untrusted `<script>`/img output and hostile ANSI fixtures | Browser/CSP engine trusted; no third-party scripts; no service worker cache |
 | Device revocation lag / stale streams | Revoked/expired device | Store mutations are transactional (copy + save + commit, rollback on persistence failure; single-save `Off`); inputs queue outside `authGate` (deduper → input lock → gate order) so revoke never waits behind queued input — queued requests re-authenticate under the gate and are rejected before executing, while an input already executing in the keeper may complete (≤ its bounded write); revoke then removes the device and closes streams; SSE loop prioritizes revoked/expiry/done checks and re-authenticates before consuming/writing an event; expiry timer closes SSE at ExpiresAt; failed persistence returns an error with no partial state change (operator retries; device/stream remain consistent); tests rollback, revoke during SSE/input, expiry, post-revoke/off stream behavior | Already-executed input before revoke call cannot be un-sent; persistence failure means revocation did **not** happen and CLI reports failure; in-flight SSE write may complete concurrently; operator must retry |
 | Input replay / duplicate execution | Reconnect, retry, browser/network ambiguity | No persisted queues or automatic replay; UI never auto-retries; composer preserved; explicit feedback distinguishes rejected vs uncertain; optional `X-RC-Request-Id` bounded TTL deduper waits on concurrent duplicate and records only success; per-session input mutex; tests duplicate concurrent same-id executes once | If client loses response after execution and manually retries with a new id, text can duplicate; UI warns to check terminal; local input is not atomic with remote input |
-| Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon owns no PTYs or children; it only proxies IPC to keepers; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; managed-mode cloudflared is supervised only when tunnel_mode=managed (external transports remain unsupervised); tests shutdown/restart/repeated TLS/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve sessions; killing a keeper kills its child (documented, accepted failure domain) |
-| Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | Daemon binds loopback only (plus configured direct listeners behind the exposure gate); the plain HTTP listener is bound only in local-only mode and accepts loopback Host names only; public Host names require a Mac-terminated HTTPS TLS 1.3 listener (`tls_listen` behind an opaque relay, or gated `direct_listen`) with validated cert/key covering hosts, key regular/owned/0600, no `InsecureSkipVerify`. TLS listener Host allowlists exclude loopback names. There is no reverse-proxy mode: no configuration derives scheme/`Secure` from forwarded headers, and `X-Forwarded-*`/`Cf-*` headers are never trusted. Remote listeners require `require_pop=true` and `max_devices=1`. **Cloudflare Tunnel (optional, external):** ingress must target `https://127.0.0.1:8788`; `cloudflared` validates origin cert (`caPool` for Origin CA, never `noTLSVerify`); Cloudflare edge terminates browser TLS and is trusted there; Access optional; rc device auth still required; user owns account/domain/tunnel/credentials outside repo. **External OpenSSH (not supervised):** user runs `ssh -R ... 127.0.0.1:8788`; relay forwards only TLS ciphertext; README documents strict host key/BatchMode. Both reject untrusted CA/hostname mismatch/TLS1.2; tests cover TLS verification and plain-HTTP public Host rejection. With `require_pop`, every API request (reads and streaming included) additionally requires a signature from the device's WebCrypto key, so a stolen cookie alone grants nothing; PoP does not encrypt payloads, so confidentiality against a terminating relay still requires the opaque-TLS (SSH/WireGuard) transports | Cloudflare/relay/SSH server controls availability/traffic volume and edge metadata; Cloudflare can see HTTP at its edge in that mode; external `ssh`/cloudflared lifecycle is user-managed; DNS/cert/tunnel/Cloudflare credentials are deployment responsibility and stay outside repo; local HTTP loopback not TLS and must never be forwarded; stack vulnerabilities out of scope |
+| Daemon crash/restart/shutdown harms sessions | Daemon lifecycle | Daemon owns no PTYs or children; it only proxies IPC to keepers; bounded Stop cancels HTTP/hub, force-closes listeners/connections after a short grace, removes socket and releases flock; managed-mode cloudflared is supervised only when tunnel_mode=managed (external transports remain unsupervised); tests shutdown/restart/stalled poll preserve sessions and complete within context | Mac reboot does NOT preserve sessions; killing a keeper kills its child (documented, accepted failure domain) |
+| Remote transport plaintext/tampering | Network attacker / malicious relay / Cloudflare edge | The daemon binds loopback only: a plain HTTP listener (local-only mode) and the E2EE ciphertext listener (`e2ee_listen`) behind the owner's tunnel. There is no TLS/direct/relay listener in the current design; remote access exists only through the E2EE channel (Noise NN handshake + AES-GCM, device-bound PoP, pinned Mac identity), so a terminating tunnel edge sees ciphertext only and cannot deliver the client (the signed bundle is verified before execution). `rc off` closes the gated listener; the managed cloudflared child is stopped by rc, an external tunnel is owner-managed and reaches a closed socket while off. Remote listeners require `require_pop=true` and `max_devices=1`; there is no reverse-proxy trust in `X-Forwarded-*`/`Cf-*` headers. | Tunnel/edge controls availability and traffic metadata only; tunnel credentials and DNS are deployment responsibility outside the repo; local HTTP loopback must never be forwarded directly (it is not bound when E2EE is configured) |
 | Resource exhaustion / DoS | Many clients, huge bodies/pane output, slow clients, brute force | Loopback bind; shared TCP connection semaphore (`max_connections`, rejects excess close); SSE max clients 503; body max 64 KiB (paste text 48 KiB); capture max lines 2000 + tail 256 KiB; keeper snapshot clamp 256 KiB; HTTP header/read/idle timeouts; SSE write deadline 10s; bounded hub channels (latest-wins); rate limits (enroll 10/min, auth failures 30/min, API 600/min global); bounded state/rate maps/dedupe; tests caps/limits/truncation/concurrency/rate limiters | Global rate limits can affect legitimate clients under abuse; attacker with valid device can consume bounded resources; no per-device quotas beyond global connection/SSE caps |
 | Credential/session/log leakage | Files, logs, browser storage, crash artifacts | State/config/socket/env files 0600 in 0700 dir; fail closed on looser permissions; raw tokens never logged/stored; `rc pair` code not logged by daemon; log secret scan test; debug logging redacts env/user args; no telemetry/external assets; no service worker | `rc pair` displays link on terminal by design; daemon.log available to same user; crash dump/core memory out of scope |
 | Lifecycle/install abuse | Local user / installer | Install no sudo/root; only `~/.local/bin/rc`, `~/Library/LaunchAgents/dev.rc.daemon.plist`, `~/.rc`; atomic binary copy; launchd runs user label with Umask 077; uninstall default preserves state; `--purge` preflights canonical path and refuses `/`, system roots, home/cwd ancestors, symlinks, unapproved names, and partial removal before validation; fake launchctl tests | User launching `rc install` trusts repo/binary and current PATH/Go toolchain; relay/DNS/cert setup external |
-| Supply chain/dependencies | Third-party code | Two direct vendored Go modules (`github.com/coder/websocket`, `github.com/flynn/noise`) plus indirect `golang.org/x/crypto`/`golang.org/x/sys`, exact versions pinned by `make deps-check`; zero npm/frontend packages; assets embedded; no CDN | Go stdlib/toolchain, OpenSSH, macOS are system trust; no `govulncheck` installed in environment |
+| Supply chain/dependencies | Third-party code | Two direct vendored Go modules (`github.com/coder/websocket`, `github.com/flynn/noise`) plus indirect `golang.org/x/crypto`/`golang.org/x/sys`, exact versions pinned by `make deps-check` and scanned by `govulncheck` in CI; zero npm/frontend packages; assets embedded; no CDN | Go stdlib/toolchain, cloudflared, macOS are system trust |
 
 ## Authentication, authorization and credential lifecycle
 
@@ -219,49 +220,36 @@ is given in release notes with the reporter's permission.
    `rc pair --qr` only renders the existing enrollment link via the optional
    external `qrencode` tool; the QR fragment additionally carries the Mac
    identity public key (point 1) so pairing-time endpoint substitution is
-   detectable. PoP proves key possession; it does not encrypt payloads —
-   confidentiality against a TLS-terminating relay still requires the
-   opaque-TLS transports in the next section.
+   detectable. PoP proves key possession; payload confidentiality
+   against the tunnel edge is provided by the E2EE channel below.
 
 ## Remote transport security model
 
 `rc` is fully functional without any tunnel. Remote exposure is off by
 default and enabled explicitly (`rc on`, finite TTL). Two tunnel
 ownership modes exist: **managed** (rc owns one `cloudflared` child
-process) and **external** (owner-run tunnel); other transports below
-remain owner-managed. Documentation uses generic placeholders (`rc.example.com`,
-`YOUR_DOMAIN`, `YOUR_TUNNEL_NAME`, `YOUR_TUNNEL_UUID`, `YOUR_SSH_USER`); no
+process) and **external** (owner-run tunnel pointing at
+`e2ee_listen`). Documentation uses generic placeholders (`rc.example.com`,
+`YOUR_DOMAIN`, `YOUR_TUNNEL_NAME`, `YOUR_TUNNEL_UUID`); no
 personal domains, emails, tunnel UUIDs, credentials, absolute home paths or
 machine-specific infrastructure belong in source, tests, docs, examples or Git
 history. Machine-specific configuration and credentials live outside the repo.
 
-- **Cloudflare Tunnel Free (optional, external)**: user creates and
-  owns account/domain/tunnel/credentials/DNS/ingress/service; in external
-  mode `rc` never creates tunnels, edits DNS, or starts `cloudflared`
-  (managed mode below is the exception: it orchestrates the owner's own
-  account via the official CLI and owns the resulting process). README
-  covers install/login/create/DNS/ingress/validation/Access; the recommended
-  lifecycle is a foreground `cloudflared tunnel run` (Ctrl+C stops it), with a
-  persistent LaunchAgent documented only as an optional advanced alternative.
-  Ingress must target the Mac loopback HTTPS listener (`https://127.0.0.1:8788`)
-  with a certificate covering the public host; `cloudflared` validates it (public
-  roots or Cloudflare Origin CA via `originRequest.caPool`; `noTLSVerify` is not
-  permitted). Browser requests arrive over TLS (`r.TLS != nil`), so cookies are
-  `Secure`, HSTS and HTTPS Origin/Host checks apply. **Trust boundary:** Cloudflare
-  terminates browser TLS at its edge and can observe HTTP/metadata; Cloudflare is
-  trusted for the edge in this mode. Cloudflare Access is optional
-  defense-in-depth and never replaces rc device auth. `rc` ignores `Cf-*` and
-  forwarded headers; no header-trust path exists. **Relay confidentiality
-  (P0):** because the edge terminates TLS and delivers the JS client, this
-  mode trusts the relay with plaintext *and* with client integrity.
-  Device-bound proof of possession (`require_pop`, point 10) is implemented
-  and stops a stolen cookie from being replayed elsewhere, but it does not
-  encrypt payloads and cannot protect against a relay that tampers with
-  delivered JS, so this mode remains **not approved for confidential
-  sessions**; use the opaque-TLS transports below (PLAN.md "P0 — Relay
-  confidentiality"). Application-layer encryption inside relay-delivered
-  JS would not fix an actively malicious relay and must not be described
-  as end-to-end encryption against one.
+- **External Cloudflare Tunnel (owner-run)**: the user creates and
+  owns account/domain/tunnel/credentials/DNS/ingress. Ingress must
+  target the loopback E2EE listener (`http://127.0.0.1:<e2ee_listen
+  port>`); rc validates the managed-mode ingress file to exactly that
+  target plus a 404 catch-all and refuses broader configs. Only E2EE
+  ciphertext and the public signed bundle cross the tunnel.
+  **Trust boundary:** Cloudflare is trusted for availability and
+  connection metadata only — it cannot read terminal traffic, inject
+  frames, or deliver the client (see the managed bullet below; the
+  same E2EE channel protects external mode). Cloudflare Access is
+  optional defense-in-depth and never replaces rc device auth. `rc`
+  ignores `Cf-*` and forwarded headers; no header-trust path exists.
+  The earlier plain-TLS tunnel mode (edge-terminated plaintext) was
+  removed: it trusted the edge with terminal contents and client
+  integrity, which the E2EE design eliminates.
 - **Managed Cloudflare Tunnel + E2EE (recommended).** With
   `tunnel_mode=managed`, rc spawns the owner's cloudflared binary
   (`cloudflared tunnel --config <tunnel_config> run`) whose ingress
@@ -319,20 +307,19 @@ history. Machine-specific configuration and credentials live outside the repo.
   the pinned Mac key and the bundle hash is verified before
   execution. No analytics, fonts, trackers, or CDN dependencies
   are loaded by the verifier or the bundle.
-- **No reverse-proxy mode; HTTPS origin only.** Earlier versions offered an
-  opt-in `reverse_proxy` mode (plain loopback listener behind a same-machine
-  TLS-terminating proxy). It was removed in the security consolidation: any
-  terminating proxy sees plaintext and delivers the JS client, and the mode
-  silently weakened the mandatory factor stack. Configs still carrying
-  `"reverse_proxy": true` now fail closed at load (strict unknown-field
-  decoding; `rc doctor` names the fix). The plain HTTP listener is bound
-  only in local-only mode and is not bound at all when a remote TLS listener
-  is configured. Same-machine tunnels must target the verified HTTPS
-  loopback origin; since a terminating edge already sees plaintext at its
-  edge, the loopback TLS hop is defense-in-depth rather than protection
-  against that edge — confidential sessions require the opaque transports.
-- **Finite, unified exposure (consolidation).** One gate governs direct
-  IPv4/IPv6 and `tls_listen` alike: default-off at every daemon start,
+- **Transport model: loopback + E2EE only.** The daemon binds only
+  loopback listeners: plain HTTP in local-only mode (never bound when
+  E2EE is configured) and the `e2ee_listen` ciphertext listener that the
+  owner's tunnel (managed cloudflared or an external tunnel) forwards
+  to. There is no TLS-terminating, direct, or relay listener, and no
+  reverse-proxy mode: configs still carrying `"reverse_proxy": true`
+  fail closed at load (strict unknown-field decoding; `rc doctor` names
+  the fix). Confidentiality against the terminating tunnel edge rests
+  on the application's E2EE channel, not on transport TLS; the edge
+  cannot deliver the client because the independently hosted verifier
+  executes only the Mac-signed, hash-verified bundle.
+- **Finite, unified exposure (consolidation).** One gate governs the
+  E2EE listener: default-off at every daemon start,
   finite TTL by construction (default 4h, max 24h, no indefinite path),
   generation-guarded expiry plus a wall-clock watchdog for sleep. While
   off, the underlying listening sockets are closed (not merely refusing
@@ -341,10 +328,10 @@ history. Machine-specific configuration and credentials live outside the repo.
   revocation/expiry/read-only transitions before executing.
   `--read-only` windows refuse paste/keys server-side (reads/streams
   unaffected; streams also stop at the wall deadline within one keepalive
-  interval). Independently launched helpers (`rc relay connect`, `rc ddns`,
-  `ssh -R`, `cloudflared`) are not managed by the daemon and are not
-  claimed to stop on `rc off`; while exposure is off their traffic reaches
-  a closed socket and authenticates nothing.
+  interval). The managed cloudflared child is stopped by `rc off` and on
+  TTL expiry; an external owner-run tunnel is not supervised, but while
+  exposure is off its traffic reaches a closed gated socket and
+  authenticates nothing.
 - **Single-owner state reconciliation.** With a remote listener configured,
   daemon startup clamps legacy device expiries to 30 days and revokes all
   but the newest active device when more than `max_devices` are active, so
@@ -354,57 +341,16 @@ history. Machine-specific configuration and credentials live outside the repo.
   per-device `proto_version`/`key_alg`; mismatch requires re-pairing; no
   negotiation, no config knob). Device activity is recorded only after
   successful PoP verification, never via the cookie-only challenge
-  bootstrap. The opaque relay requires tokens with 32 bytes of material
-  (refused at CLI startup otherwise), rate-limits control-port auth
-  failures per source IP (5/min → 60s block, capped table), and refuses
-  non-loopback targets with no override flag.
-- **External OpenSSH reverse forwarding + TLS on Mac (documented, not supervised;
-  the recommended confidential deployment)**:
-  user runs `ssh -N -T ... StrictHostKeyChecking=yes ... -R <relay>:127.0.0.1:8788`
-  (or their own LaunchAgent). rc provides only the loopback TLS 1.3 listener;
-  relay forwards opaque TLS bytes and cannot substitute the frontend/read
-  prompts. Combined with `require_pop` (point 10) this gives genuine
-  end-to-end TLS confidentiality and integrity to the Mac plus device-bound
-  proof of possession; the pair-time Mac identity pinning additionally
-  detects endpoint substitution during enrollment. The integrated SSH
-  supervisor/config/status/doctor code and tests were
-  removed after external review to reduce lifecycle/shutdown/argument surface;
-  `rc` does not supervise or kill external `ssh`/`cloudflared`.
-- **Direct listener (`direct_listen`, opt-in; zero infrastructure)**:
-  a non-loopback TLS 1.3 listener (IPv6 wildcard/global literal, or a LAN
-  IPv4 literal behind a manual router forward such as MAP-E inbound) that
-  **starts gated off at every daemon start** and accepts connections only
-  after `rc expose on` via the local admin socket; `rc expose off`
-  immediately refuses new connections (already-established streams end
-  naturally or via `rc revoke`/`rc off`). Config validation requires TLS
-  cert/key, matching public hosts, and `require_pop`; Host/Origin/PoP
-  checks are identical to other listeners. Router firewall/forwarding
-  remains the owner's boundary (rc creates no PCP/UPnP mappings); the
-  gate protects against accidental auto-exposure after reboot. Optional
-  foreground `rc ddns` publishes the stable (non-temporary) IPv6 (and
-  optionally egress IPv4) via a least-privilege provider token stored in
-  the 0600 config; token theft permits DNS hijack of the owner's name
-  (phishing/DoS) but not rc access (TLS + PoP + pair-time pinning).
-- **Self-hosted opaque relay (`rc relay`, opt-in)**: the Mac dials out to
-  a user-hosted relay over a fingerprint-pinned TLS control channel with
-  HMAC challenge-response (token from the environment only); the relay
-  signals per-connection openings and splices raw TCP bytes to fresh
-  dial-back streams that the connector splices to the Mac loopback TLS
-  listener. The relay terminates no phone TLS and logs no payloads; it is
-  trusted for availability and connection metadata only. Bounded
-  pending/streams, idle deadlines, half-close propagation.
-- **Rejected/other options**: custom transparent TLS relay (more code/relay trust
-  and TLS-termination risk), WireGuard (mature but system app/endpoint and
-  NAT/relay requirements; optional deployment, not built in), Web Crypto
-  application-layer *encryption* over TLS (custom protocol risk; the
-  implemented PoP signing uses only standard challenges/signatures and
-  encrypts nothing).
-- **Local transport**: loopback HTTP listener accepts loopback Host names only and
-  is for local browser use; cookie is not `Secure` over plain HTTP and must never
-  be exposed through tunnels/LAN; rc refuses non-loopback binds. HTTPS listener
-  requires TLS 1.3, validated cert/key (key regular, owner match, no group/world
-  bits), host coverage; HSTS is sent over TLS; non-loopback `public_url`/public
-  hosts require HTTPS.
+  bootstrap.
+- **Local transport**: the loopback HTTP listener accepts loopback Host names
+  only and is bound only in local-only mode; its cookie is not `Secure` over
+  plain HTTP and it must never be forwarded through a tunnel directly (it is
+  not bound at all when `e2ee_listen` is configured). rc refuses non-loopback
+  binds for every listener (verified after bind); non-loopback
+  `public_url`/public hosts require `e2ee_listen`. The earlier direct/TLS,
+  self-hosted relay, DDNS and PCP/UPnP mechanisms were removed: they added
+  reachability paths (router state, DNS credentials, extra listeners)
+  without improving on tunnel + E2EE for the single-owner use case.
 
 ## Security invariants
 
@@ -412,13 +358,11 @@ history. Machine-specific configuration and credentials live outside the repo.
    content-type, invalid IDs/keys/config/state, loose file/key permissions,
    trailing config/state data, or unknown session/share identity; missing and
    forbidden sessions both return 404.
-2. Default network listeners bind literal loopback (`127.0.0.1`/`::1`), verified
-   after bind; the only exceptions are explicit opt-ins: `direct_listen`
-   (one gated public TLS listener that starts **disabled** on every daemon
-   start and serves nothing until `rc expose on`; `rc expose off` also closes
-   live keep-alive/SSE connections) and `rc relay serve` (opaque TCP splicer
-   that never terminates TLS). Plain HTTP accepts loopback Host names only;
-   public Host names require the TLS listener; local admin only on
+2. Every network listener binds literal loopback (`127.0.0.1`/`::1`), verified
+   after bind. The E2EE ciphertext listener starts **disabled** on every daemon
+   start and serves nothing until `rc on`; `rc off`/TTL expiry also closes live
+   connections and stops the managed tunnel. Plain HTTP (local-only mode)
+   accepts loopback Host names only; local admin only on
    filesystem-protected Unix socket with a daemon flock.
 3. Session identity is pinned (keeper PID + start token + session ID + creation
    time + name) and authorization is rechecked live before capture/paste/keys
@@ -453,125 +397,102 @@ history. Machine-specific configuration and credentials live outside the repo.
 10. Bounded resources everywhere: connections, SSE clients, body/capture size,
     lines, keeper bounds (queue/ring/snapshot), write deadlines, rate limits, channel size 1 latest-wins,
     state/config/env/cover limits.
-11. TLS only via stdlib with MinVersion TLS 1.3, validated key/cert/host coverage,
-    private key regular/current-owner/no group/world bits, no `InsecureSkipVerify`
-    (single exception: the opaque-relay connector pins the relay certificate by
-    SHA-256 fingerprint via `VerifyPeerCertificate`, still enforcing the
-    CertificateVerify proof of key possession);
-    external OpenSSH instructions require strict host checking/BatchMode. No custom
-    cryptographic protocol: TLS from stdlib, Ed25519 (pair-time Mac identity) and
+11. No custom cryptographic protocol: Ed25519 (pair-time Mac identity) and
     ECDSA P-256 (device proof of possession) from stdlib/WebCrypto with
-    server-issued single-use challenges; the TLS/PoP transports add no
-    application-layer encryption. The optional E2EE mode (`e2ee_listen`,
-    independently hosted verifier) additionally encrypts payloads
-    end-to-end (Noise NN + AES-GCM) so the relay only carries ciphertext;
-    the plain HTTP/PoP modes above do not.
+    server-issued single-use challenges. Remote sessions additionally encrypt
+    payloads end-to-end (Noise NN handshake + AES-GCM over the
+    `e2ee_listen` loopback listener, independently hosted verifier) so the
+    tunnel/edge carries ciphertext only; the local plain-HTTP mode is
+    loopback-only by construction.
 12. Bounded shutdown/restart (short graceful drain + forced close; hub context)
     does not touch keeper sessions; machine reboot limits documented honestly.
-13. Automatic router mappings are opt-in (`pcp_enabled`) and exist only
-    while exposure is on: RFC 6887 MAP requests to the default gateway with
-    capped lifetimes (<=30m), persisted nonces (0600), epoch-divergence
-    recreation, best-effort delete on expose end, and full sanity checks on
-    unauthenticated LAN replies (exact gateway source, nonce/protocol/port
-    binding, globally routable assigned address, IPv6 assigned==internal).
-    Assigned addresses are never auto-trusted into DNS. UPnP is not
-    supported; NAT-PMP is deferred pending home-router probe evidence.
+13. rc creates no router mappings (no PCP/UPnP/NAT-PMP) and publishes no
+    DNS records: reachability is delegated entirely to the owner's
+    Cloudflare Tunnel, and the earlier direct-listener/DDNS/relay
+    experiments were removed rather than kept as parallel options.
 14. Exposure TTL is server-enforced with a generation-guarded monotonic
     timer plus a wall-clock watchdog (macOS sleep freezes monotonic
     timers); expiry runs the full teardown atomically (gate, live
-    connections, PCP mappings) and PCP renewals re-check liveness before
-    sending. The gate starts disabled at every daemon start and after
-    reboot, with or without a TTL. Public and loopback connection
-    budgets are separate semaphores so public floods cannot starve local
-    access. `rc off` disables exposure immediately along with devices
-    and shares. The relay connector refuses non-loopback targets by
-    default and pins the resolved target IPs at startup in a single
-    lookup (no DNS rebinding); the relay caps pending entries per
-    source IP (4) and promoted streams per source IP (16 of 64), and
-    releases pre-auth handshake slots the moment a connection
-    authenticates. A sustained unauthenticated flood on the control
-    port can still delay a fresh connector registration (slots churn
-    on the 15s pre-auth deadline; the connector retries), but cannot
-    starve authenticated streams or pivot beyond the single pinned
-    target.
+    connections, managed tunnel). The gate starts disabled at every
+    daemon start and after reboot, with or without a TTL. Public and
+    loopback connection budgets are separate semaphores so public floods
+    cannot starve local access. `rc off` disables exposure immediately
+    along with devices and shares. The managed tunnel ingress is
+    validated to target only the loopback E2EE listener (plus a 404
+    catch-all), so a misconfigured tunnel cannot expose other local
+    services through rc.
 
 ## Security test matrix (automated)
 
 | Area / threat | Tests |
 | --- | --- |
-| Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestBogusEnrollmentsDoNotConsumeRateBucket`, `TestPairQRCode`, `TestLifecycleCommandsRejectExtraArgs`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional`, `TestConsumeEnrollmentRollbackOnPersistenceFailure`, `TestAuthenticateLastSeenRollbackOnPersistenceFailure` |
-| Authenticated-only surface, capability gating, disclosure indistinguishability, concurrent consumption | `TestUnauthenticatedDisclosureMatrix`, `TestEnrollmentConcurrentConsumption`, `TestStaticAssetsAndHeaders`, `TestReverseProxyMode`, `TestCaptureIncludesANSIStyling`, `TestUntrustedTerminalOutput` |
+| Auth bypass, cookies, enrollment replay/expiry/rates, device expiry/revocation, logs | `TestAuthEnrollmentAndSessions`, `TestAuthFailureRateLimit`, `TestEnrollmentRateLimit`, `TestBogusEnrollmentsDoNotConsumeRateBucket`, `TestPairQRCode`, `TestLifecycleCommandsRejectExtraArgs`, `TestLogsContainNoSecrets`, `TestStoreEnrollmentDeviceLifecycle`, `TestStoreEnrollmentLimitsAndNames`, `TestRevokePersistenceFailureIsTransactional`, `TestConsumeEnrollmentRollbackOnPersistenceFailure`, `TestLastSeenRecordedOnlyAfterPoP`, `TestTouchDeviceLastSeenOnlyAfterExplicitTouch` |
+| Authenticated-only surface, capability gating, disclosure indistinguishability, concurrent consumption | `TestUnauthenticatedDisclosureMatrix`, `TestEnrollmentConcurrentConsumption`, `TestStaticAssetsAndHeaders`, `TestCaptureIncludesANSIStyling`, `TestUntrustedTerminalOutput` |
 | CSRF/Origin/Host/CORS/API validation | `TestHostOriginCSRFAndValidation`, `TestStaticAssetsAndHeaders`, `TestHostOriginHelpers` |
 | Session auth/isolation/identity pin/rename/reuse | `TestSessionsIsolationRenameAndReuse`, `TestStoreShareIdentityPin`, `TestMaliciousSessionNameIsData` |
-| CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestDaemonTLSRepeatedShutdown`, `TestDaemonStartReleasesLockOnUnixListenFailure`, `TestWaitForDaemonGoneStaleSocket` |
-| Terminal safety, injection, paste/control/bracket/keys, dedupe/concurrency, transactional state | `TestTmuxPasteKeysAndInjection`, `TestPasteAndKeysAPI`, `TestInputDedupeAndSerialization`, `TestConcurrentRequestsAndBuffers`, `TestTmuxCaptureBounds`, `TestTailBuffer`, `TestTrimTailLines`, `TestRedactDebugArgs`, `TestStoreMutationsRollbackOnPersistenceFailure`, `TestOffPersistenceFailureKeepsConsistentState`, `TestWriteFileAtomicDirSyncFailure`, `TestStoreDirSyncFailureCommitsVisibleState` |
+| CLI/admin/local socket perms, attach PID, restart persistence, off, exact identity, bounded shutdown | `TestDaemonAdminLifecycle`, `TestAdminAttachPIDAndErrors`, `TestAdminExactShareIdentity`, `TestAdminSocketClientSafetyAndStale`, `TestDaemonRestartPreservesDevicesSharesAndSessions`, `TestDaemonAttachAndUnshareCommands`, `TestCLICommandsWithoutDaemon`, `TestDaemonStopBoundedWithStalledPoll`, `TestShutdownPreservesSessions`, `TestDaemonStartReleasesLockOnUnixListenFailure`, `TestWaitForDaemonGoneStaleSocket` |
+| Terminal safety, injection, paste/control/bracket/keys, dedupe/concurrency, transactional state | `TestKeeperBackendPasteMarkerRefused`, `TestKeeperPasteMarkerRefused`, `TestKeeperBackendBracketedPasteWrap`, `TestPasteAndKeysAPI`, `TestInputDedupeAndSerialization`, `TestConcurrentRequestsAndBuffers`, `TestKeeperRingCircular`, `TestCaptureIncludesANSIStyling`, `TestLogsContainNoSecrets`, `TestStoreMutationsRollbackOnPersistenceFailure`, `TestOffPersistenceFailureKeepsConsistentState`, `TestWriteFileAtomicDirSyncFailure`, `TestStoreDirSyncFailureCommitsVisibleState` |
 | XSS/untrusted output/static CSP/PWA assets | `TestUntrustedTerminalOutput`, `TestStaticAssetsAndHeaders`; optional dev-only `make browser-test` CDP harness (`tools/ansi_browser_test.py`, not in `make check`) exercising the production parser and an isolated daemon+keepers end to end |
 | SSE updates/dedupe/unavailable/client limit/revocation/expiry | `TestSSEUpdatesDedupeAndUnavailable`, `TestSSERevocationTerminatesStreamAndInput`, `TestSSENoSensitiveSnapshotAfterRevoke`, `TestSSEDeviceExpiryClosesStream`, `TestSSEClientLimit`, `TestRevokeDoesNotWaitForQueuedInputs`, `TestOffClearsPendingEnrollmentsAtomically`, `TestPairReplaceClearsPriorPendingEnrollments`, browser harness revocation copy/list/draft clearing checks, hub tests |
 | Limits, slow/connection caps, rate/dedupe/revocation primitives | `TestResourceLimitsAndTruncation`, `TestLimitListener`, `TestRateLimiter`, `TestRequestDeduper`, `TestRevocationHub`, `TestKeyedMutexSerializesAndCleans` |
-| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPChallengeExemptFromGlobalAPILimiter`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, `TestOpaqueRelaySeesOnlyCiphertext` (recording/tampering TCP relay), browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
+| Device proof of possession, challenge replay/expiry/boot binding, stolen-cookie rejection, require_pop fail-closed enrollment, Mac identity pinning | `TestPoPEnrollmentBindsKeyAndSignsResponse`, `TestPoPRequiredWhenDeviceKeyBound` (replay, wrong key), `TestPoPTamperRejected` (body/method/path/query tamper), `TestPoPChallengeRateLimitIsPerDevice`, `TestPoPChallengeExemptFromGlobalAPILimiter`, `TestPoPRequireModeRejectsPubkeylessDevices`, `TestPoPChallengeStoreSemantics`, `TestDoctorPoPMatrix`, browser harness `run_pop_e2e` in `tools/ansi_browser_test.py` |
 | Single-owner cap (`max_devices`), Mac-authorized replacement pairing | `TestStoreMaxDevices`, `TestValidateConfigMaxDevices`, `TestDaemonPairMaxDevicesReplace` |
-| Exposure TTL (expiry, stale-timer generation guard, wall-clock sleep backstop), shared dual-stack gate, separate public/loopback budgets, `rc off` disables exposure | `TestDaemonExposeTTL`, `TestCmdExposeTTLParsing`, `TestGatedListenerWallDeadline`, `TestGatedListenersSharedGate`, `TestDaemonDirectListenExposeGate`, `TestValidateConfigDirectListen`, `TestAdminOffDisablesDirectExposure`, `TestTLSListenFloodDoesNotStarveLoopbackHTTP` |
-| PCP client (fake-gateway exchange, assigned-address sanity, epoch divergence, nonce persistence, manager lifecycle/delete, unsupported-version handling, wire encoding, rapid-restart/delete ordering, zero-lifetime renewal, wrong-nonce error binding, renewal stops on disable) | `TestPCPExchangeFakeServer`, `TestPCPValidateAssigned`, `TestPCPEpochInvalid`, `TestPCPNoncesPersist`, `TestPCPManagerLifecycle`, `TestPCPManagerUnsupportedVersion`, `TestPCPSpecsFromConfig`, `TestPCPBuildMapRequestSuggestedIP`, `TestPCPManagerRapidRestartKeepsMapping`, `TestPCPManagerRenewalLifetimeZeroRecreates`, `TestPCPExchangeRejectsWrongNonceError`, `TestPCPManagerRenewalStopsWhenDisabled`, `FuzzParsePCPResponse` |
-| TLS hot reload (renewal pickup, corrupt replacement keeps previous, expired fails closed, loosened key perms detected), local CA (chain verify, name constraints, key perms, hostname required by default) | `TestCertReloaderReloadsAndFailsClosed`, `TestCertReloaderDetectsLoosenedKeyPermissions`, `TestLoadTLSValidation`, `TestLocalCAInitIssueVerify`, `TestLocalCANameConstraints`, `TestLocalCAKeyAndInitGuards`, `TestCmdCARequiresHostnameConstraintByDefault` |
-| Relay target restriction (single-lookup IP pinning, strict boolean override), per-IP pending+active caps, bounded relay lines | `TestValidateRelayTarget`, `TestPinRelayTargetSingleLookupEnforcesLoopback`, `TestRelayConnectAllowFlagStrictBoolean`, `TestRelayPendingPerIPCap`, `TestRelayPromotionPerIPCap`, `TestReadRelayLineBounded`, `FuzzReadRelayLine` |
-| DNS evidence classes (match/mismatch/absent/error, no reachability claims) | `TestDNSReachability` |
-| Direct listener validation + exposure gate (default off, admin toggle) | `TestValidateConfigDirectListen`, `TestDaemonDirectListenExposeGate` |
-| DDNS provider updates (auth headers, proxied=false, preserve-A, webhook) + change-only loop | `TestCloudflareProviderUpdate`, `TestDesecProviderUpdate`, `TestDuckDNSProviderPreservesA`, `TestWebhookProviderUpdate`, `TestDDNSLoopUpdatesOnlyOnChange`, `TestValidateConfigDDNS` |
-| Opaque relay signal-and-dial (e2e TLS through relay, fingerprint pin, wrong-token rejection) | `TestOpaqueRelaySignalDial` |
-| TLS cert/key/host coverage/key perms, TLS1.3 minimum, verification failures, Secure cookie/HSTS, plain-HTTP public Host rejection | `TestLoadTLSValidation`, `TestDaemonTLSEnrollmentAndVerification`, `TestDaemonTLSRepeatedShutdown`, `TestPublicHostNotAcceptedOnPlainHTTP` |
-| Install/lifecycle/plist/doctor/perms/purge-safety | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdPrintErrorFailsClosed`, `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestUninstallPurgePreflightPreservesInstall`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestWaitForDaemonGoneStaleSocket`, `TestWaitHelpersBoundedWithHangingSocket`, `TestDocsDoNotClaimRemovedSSHIntegration`, `TestDoctorBaselineAndProblems`, `TestDoctorTLSValidation`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
-| Run env/cwd/args/helper/reuse/PID ancestry/nested attach | `TestStartOrReuseSessionPreservesEnvCwdArgs`, `TestExecHelper`, `TestEncodeDecodeEnv`, `TestResolveSessionNameAndPID`, `TestTmuxRunHelpersAndCleanup`, `TestAttachArgsNestedTmux`, `TestAttachSessionExecutesSwitchClientInTmux`, `TestCreateSessionWithEnvCleansCreatedSessionOnMetadataFailure` |
-| Fuzz targets | `FuzzValidatePasteText`, `FuzzSessionID`, `FuzzValidKey`, `FuzzParsePublicURL`, `FuzzDecodeEnv` (bounded runs documented in STATE) |
+| Exposure TTL (expiry, stale-timer generation guard, wall-clock sleep backstop), unified gate, separate public/loopback budgets, `rc off` disables exposure | `TestDaemonExposeTTL`, `TestCmdExposeTTLParsing`, `TestGatedListenerWallDeadline`, `TestGatedListenersSharedGate`, `TestAdminOffDisablesExposure`, `TestAdminOffDisablesExposureOnPersistFailure`, `TestPlainHTTPNotBoundWhenE2EEConfigured`, `TestWriteGateDeniesWhenDisabledOrReadOnly`, `TestExposureDoesNotSurviveRestart`, `TestSetExposureDefaultAndMaxTTL`, `TestSetExposureNegativeTTL`, `TestDisableIfGenGenerationGuard` |
+| Plain-HTTP public Host rejection, loopback host policy | `TestPublicHostNotAcceptedOnPlainHTTP`, `TestPlainListenerHostPolicy`, `TestLoopbackHostnameNonCanonicalForms`, `TestHostOriginHelpers` |
+| E2EE protocol (handshake auth, enrollment signature binding, bundle handlers, host pinning, JS/Go algorithm parity) | `TestE2EEHandshakeAuthFlow`, `TestE2EEAuthRejects`, `TestE2EEEnrollSigBinding`, `TestE2EEBundleHandlers`, `TestE2EEHostMatches`, `TestE2EEWSHandshakePendingReleaseAndReadOnly`, `TestPairJSAlgMatchesGo`, `TestPairURLPreservesSubpathSlash` |
+| Managed tunnel lifecycle (on/off, TTL stop, unexpected exit, startup rollback, orphan cleanup, ingress validation, no unrelated-process signals) | `TestManagedTunnelLifecycleOnOff`, `TestManagedTunnelTTLStopsTunnel`, `TestManagedTunnelUnexpectedExitDisablesExposure`, `TestManagedTunnelUnexpectedExitAfterSecondOn`, `TestManagedTunnelStartupFailureRollsBack`, `TestTunnelOrphanCleanupOnDaemonStart`, `TestTunnelOrphanTokenMismatchNeverSignalled`, `TestTunnelStateClearRace`, `TestValidateTunnelIngressBypassesRejected`, `TestValidateTunnelConfigFile`, `TestSecondStartDoesNotKillLiveTunnel`, `TestConcurrentOffOnSerializesTunnel`, `TestStopTunnelGrandchildAndEscalation` |
+| Native keeper acceptance: three keepers + daemon SIGKILL heartbeat continuity, client-kill survival, one-keeper isolation, slow-reader flood bound, resize ownership, upgrade rediscovery | `TestAcceptanceThreeKeepersServerKillAndRediscovery`, `TestAcceptanceClientKillAndTerminalClose`, `TestAcceptanceKillOneKeeperIsolatesOthers`, `TestAcceptanceSlowReaderFloodBounded`, `TestAcceptanceResizeOwnershipAndTerminalRestore`, `TestAcceptanceUpgradeBinaryRediscovery`, `TestDiscoverAndListDistinguishShared`, `TestDiscoveryRejectsStaleAndReused` |
+| Keeper/VT terminal state (alt screen, queries answered once keeper-side, scrollback bounds, replay to late attach) | `TestVTPlainTextAndSGR`, `TestVTAltScreen`, `TestVTQueries`, `TestVTScrollbackAndTruncation`, `TestVTStaysBoundedOnFlood`, `TestVTSnapshotCostBounded`, `TestStripTerminalQueries`, `TestKeeperReplayToLateLocalAttach`, `TestKeeperSnapshotFrameFitsLimit` |
+| Install/lifecycle/plist/doctor/perms/purge-safety | `TestRenderPlistAndPathEnv`, `TestLaunchdInstallLifecycleFake`, `TestLaunchdConfigPermissions`, `TestLaunchdBootoutFailureFailsClosed`, `TestLaunchdPrintErrorFailsClosed`, `TestSafeRemoveDataDirRefusesUnsafePaths`, `TestUninstallPurgePreflightPreservesInstall`, `TestUninstallPurgePreservesFilesWhileDaemonLockHeld`, `TestUninstallPurgeRefusedWithLiveKeeper`, `TestWaitForDaemonGoneStaleSocket`, `TestWaitHelpersBoundedWithHangingSocket`, `TestDocsDescribeManagedTunnel`, `TestDoctorBaselineAndProblems`, `TestPrivateDirAndAtomicFile`, `TestStoreStateValidationAndPermissions` |
+| Keeper run/attach/resolve/identity (env filtering, PID selectors, session-name claims, discovery) | `TestKeeperLifecycleAndOwnership`, `TestOpenPTYChildControllingTerminal`, `TestResolveSelector`, `TestResolvePIDSelectorKinds`, `TestSessionNameClaim`, `TestSessionNameClaimConcurrentReclaim`, `TestKeeperBackendResolveAndShareIdentity`, `TestAttachInteractiveSelection`, `TestFilterKeeperEnvStripsRC`, `TestPidStartTokenBasics`, `TestPidStartTokenSelf` |
+| Setup/config migration (legacy upgrade, E2EE mode switching clears stale tunnel fields, tunnel-mode validation) | `TestUpgradeLegacyInstallEndToEnd`, `TestLegacyConfigMigratesTransactionally`, `TestMigratedConfigWriteFailureRestoresOriginal`, `TestSetupModeSwitchClearsOtherMode`, `TestConfigureSetupE2EETunnelModeValidation`, `TestConfigureSetupSwitchAwayFromTunnelMode`, `TestSetupE2EEInvalidFlagsCreateNothing`, `TestValidateConfigRemoteInvariants` |
+| Fuzz targets | `FuzzValidatePasteText`, `FuzzSessionID`, `FuzzValidKey`, `FuzzParsePublicURL`, `FuzzDecodeEnv`, `FuzzParseDevicePublicKey`, `FuzzVTWrite`, `FuzzReadFrame` (bounded runs documented in STATE) |
 | Repository/history hygiene | Pre-commit scan for personal emails/domains/tunnel UUIDs/credentials/absolute home paths; Git history rewritten locally to generic author identity before any push; docs use `rc.example.com`/`YOUR_*` placeholders only |
 
 ## Known limitations, remaining risks and unresolved questions
 
-- An IPv4-only client network cannot reach an IPv6-only Mac directly
-  (NAT64/DNS64/464XLAT translate only outbound from the IPv6 side); that
-  combination requires the forwarded-IPv4, SSH-relay, or `rc relay`
-  deployments. `rc` creates no PCP/UPnP/NAT-PMP router mappings.
-- Direct IPv6 reachability usually requires relaxing the router's IPv6
-  firewall, which on some CPEs is a
-  single LAN-wide toggle rather than a per-host pinhole — understand and
-  scope that exposure before enabling it; the rc exposure gate default-off
-  protects the Mac side but cannot scope the router side.
+- Remote reachability requires the owner's Cloudflare Tunnel: rc opens
+  no router pinholes, creates no PCP/UPnP/NAT-PMP mappings and publishes
+  no DNS records. The phone needs ordinary Internet access to the tunnel
+  edge; the Mac needs outbound connectivity to Cloudflare. Local use
+  (`rc run`/`rc attach`) needs neither.
 - WebAuthn user-presence/verification lock (Face ID at unlock/foreground
   return) is designed in PLAN.md but **not implemented**; current
   protection is device PoP + short-lived challenges + revocation.
-- Independent adversarial reviews (multiple cycles, including a final dual
-  review at feature freeze with isolated canary/privacy probes) and manual
-  Mac + Cloudflare Tunnel + iPhone acceptance are complete; publication is
-  pending the maintainer's explicit approval and has not happened yet.
+- Independent adversarial reviews (multiple cycles, including delta
+  reviews at feature freeze with isolated canary/privacy probes) are
+  complete and their confirmed findings fixed. Manual Mac + Cloudflare
+  Tunnel + iPhone acceptance on a physical device is still performed by
+  the maintainer before any stable release; this build is a release
+  candidate until then.
 - Revocation/expiry linearization: queued SSE snapshots are dropped after
   revocation/expiry checks, but an SSE write already in progress can complete
   after the administrative revoke call returns (at most one pre-revocation
   snapshot; documented exception). Strict no-bytes-after-return would require
   canceling in-flight writes; not claimed.
-- Relay confidentiality is P0. Device-bound proof of possession and
-  pair-time Mac identity pinning are implemented on the
-  `impl/relay-confidentiality` branch (point 10), so a stolen cookie alone
-  no longer authorizes access. However, in Cloudflare
-  Tunnel mode the terminating edge still sees plaintext terminal traffic
-  and delivers the JS client, so that mode remains **not approved for
-  confidential sessions**; genuine end-to-end confidentiality requires the
-  opaque-TLS transports (OpenSSH reverse forwarding to the Mac TLS
-  listener, or WireGuard), where TLS terminates only on the Mac. The
-  browser cannot pin the Mac identity on later visits (no standard API),
-  so after enrollment ongoing server authentication rests on TLS server
-  authentication for the public hostname — still vastly stronger than a
-  terminating relay, and pair-time substitution is detectable. iOS
-  WebCrypto/IndexedDB persistence behavior (script-storage eviction in
-  Safari tabs vs Home Screen apps vs Brave) requires real-device
-  validation; a lost device key means revoke + re-pair by design.
+- Confidentiality rests on the E2EE channel (point 11): the tunnel edge
+  (including Cloudflare) and any network observer see ciphertext and
+  metadata only, and cannot deliver the client. The remaining hosting
+  trust assumption is the independent verifier origin (GitHub Pages):
+  it must deliver an honest bootstrap; rc does not claim protection
+  against a compromised verifier origin. Device-bound proof of
+  possession and pair-time Mac identity pinning bind the enrolled
+  device to the pinned Mac key, so a stolen cookie alone authorizes
+  nothing. iOS WebCrypto/IndexedDB persistence behavior (script-storage
+  eviction in Safari tabs vs Home Screen apps vs Brave) requires
+  real-device validation; a lost device key means revoke + re-pair by
+  design.
 - No WebAuthn/passkeys: cookie persistence depends on Safari/iPhone; users should
   rely on device passcode/biometric lock; passkey integration is future work.
-- No SSH tunnel supervisor: external OpenSSH services are user-managed and
-  rc status/doctor do not monitor them. The managed Cloudflare Tunnel
-  (tunnel_mode=managed) IS supervised and its state is reported by
-  rc status/doctor. External OpenSSH usage is documented with strict
-  host-key checks and TLS on loopback.
-- Local loopback HTTP cookie is not `Secure` (plain HTTP localhost); remote HTTPS
-  cookies are `Secure`. Never tunnel/forward the HTTP listener or bind non-loopback.
+- An external (owner-run) tunnel is not supervised: rc status/doctor do
+  not monitor it, and `rc off` does not stop it (its traffic reaches the
+  closed gated socket). The managed Cloudflare Tunnel
+  (tunnel_mode=managed) IS supervised by the daemon, started/stopped by
+  `rc on`/`rc off` and TTL expiry, and its state is reported by
+  rc status/doctor.
+- The local-only loopback HTTP cookie is not `Secure` (plain HTTP
+  localhost). Never forward the plain HTTP listener through a tunnel
+  (it is unbound when E2EE is configured) or bind non-loopback.
 - Global rate limits (enroll/auth-fail/API) can cause temporary denial for
   legitimate users under abuse; no per-IP due loopback tunnel source; could evolve
   to per-device/per-token limits.
@@ -580,18 +501,20 @@ history. Machine-specific configuration and credentials live outside the repo.
   In particular, a same-user process that unlinks `daemon.lock` while a daemon is
   alive can make lifecycle wait helpers treat it as gone; such a process can
   already kill the daemon or read its 0600 state, so this adds no boundary.
-- Relay/SSH host is trusted for availability; it can observe connection metadata
-  and block traffic, though not decrypt TLS. Certificate/DNS/relay operations are
-  external user responsibilities; expired certs fail closed (doctor helps).
-- Cloudflare Tunnel mode trusts Cloudflare at the edge (browser TLS terminates
-  there, so Cloudflare can observe HTTP/metadata and affects availability);
-  Cloudflare account/domain/tunnel/credentials/Access/service are external and
-  user-managed; `rc install`/`uninstall` do not manage `cloudflared`, DNS or
-  Cloudflare resources; `cloudflared` and Cloudflare terms are outside rc's trust
-  and supply-chain boundary. Use external OpenSSH+TLS where edge plaintext
-  visibility is unacceptable. Mac-terminated HTTPS (validated cert/key) is
-  the only supported origin for public hosts; the plain HTTP listener is
-  bound only in local-only mode, and there is no proxy mode.
+- The tunnel host is trusted for availability; it can observe connection
+  metadata and block traffic, though not decrypt the E2EE channel.
+  Tunnel, DNS and Cloudflare account operations are external user
+  responsibilities.
+- Cloudflare Tunnel mode trusts Cloudflare for availability only: the
+  browser TLS terminates at the edge, but the application payload is
+  E2EE ciphertext end-to-end, so the edge observes metadata, not
+  terminal contents, prompts or input. Cloudflare
+  account/domain/tunnel/credentials are external and user-managed;
+  `rc install`/`uninstall` do not manage DNS or Cloudflare resources;
+  `cloudflared` and Cloudflare terms are outside rc's trust and
+  supply-chain boundary. The only rc origin for public hosts is the
+  loopback E2EE listener; the plain HTTP listener is bound only in
+  local-only mode, and there is no proxy mode.
 - A keeper killed mid-paste loses that input (fail-safe direction); the
   one-shot launch file (0600, deleted at keeper startup) never persists
   environment beyond startup.

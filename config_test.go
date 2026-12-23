@@ -1,11 +1,7 @@
 package main
 
 import (
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
-	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -267,84 +263,6 @@ func TestMigratedConfigWriteFailureRestoresOriginal(t *testing.T) {
 	}
 }
 
-// Full upgrade path: legacy reverse_proxy config -> automatic
-// migration at load -> `rc setup` LAN configuration (hostname
-// recovered from the backup) -> daemon starts on the result with
-// exposure off. This is the scenario `make install` hit on a real
-// V1 installation (json: unknown field "reverse_proxy").
-func TestConfigureSetupLANMode(t *testing.T) {
-	dir := shortTempDir(t)
-	paths := Paths{DataDir: dir, Config: filepath.Join(dir, "config.json")}
-	// Pre-existing CA constrained to the public hostname only.
-	if _, _, err := initLocalCA(dir, "rc.example.com"); err != nil {
-		t.Fatal(err)
-	}
-	cfg := DefaultConfig()
-	cfg.PublicURL = "https://rc.example.com"
-	out, host, caChanged, changed, err := configureSetupLAN(paths, cfg)
-	if err != nil {
-		t.Fatalf("configureSetupLAN: %v", err)
-	}
-	if !changed || !caChanged {
-		t.Fatalf("changed=%v caChanged=%v, want both true (CA expanded for .local)", changed, caChanged)
-	}
-	if !strings.HasSuffix(host, ".local") || host != lanHostname() {
-		t.Fatalf("host=%q, want %q (mDNS)", host, lanHostname())
-	}
-	if out.DirectListen != "" {
-		t.Fatalf("DirectListen=%q, want empty in LAN mode (no wildcard bind)", out.DirectListen)
-	}
-	bindHost, _, _ := net.SplitHostPort(out.DirectListenV4)
-	bindIP := net.ParseIP(bindHost)
-	if bindIP == nil || !bindIP.IsPrivate() {
-		t.Fatalf("DirectListenV4=%q does not bind a private LAN address", out.DirectListenV4)
-	}
-	if bindIP.String() != lanIPv4Address() {
-		t.Fatalf("bind IP %q != detected LAN IP %q", bindIP, lanIPv4Address())
-	}
-	if out.PublicURL != fmt.Sprintf("https://%s:%s", host, strings.Split(out.DirectListenV4, ":")[1]) && !strings.HasPrefix(out.PublicURL, "https://"+host+":") {
-		t.Fatalf("PublicURL=%q", out.PublicURL)
-	}
-	if !out.RequirePoP || out.MaxDevices != 1 {
-		t.Fatalf("invariants not applied: %+v", out)
-	}
-	// Leaf covers the .local name and verifies against the CA.
-	leafPEM, err := os.ReadFile(out.TLSCert)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, _ := pem.Decode(leafPEM)
-	leaf, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, n := range leaf.DNSNames {
-		if n == host {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("leaf SANs=%v, want %q", leaf.DNSNames, host)
-	}
-	// CA now permits BOTH names (public mode remains usable later).
-	ca, err := loadLocalCA(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !caPermitsHost(ca.cert, host) || !caPermitsHost(ca.cert, "rc.example.com") {
-		t.Fatalf("CA permits .local=%v public=%v, want both", caPermitsHost(ca.cert, host), caPermitsHost(ca.cert, "rc.example.com"))
-	}
-	// Second run: stable effective config.
-	out2, host2, caChanged2, _, err := configureSetupLAN(paths, out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if host2 != host || caChanged2 || out2.DirectListenV4 != out.DirectListenV4 || out2.PublicURL != out.PublicURL {
-		t.Fatalf("second LAN setup not stable: host2=%q caChanged=%v v4=%q url=%q", host2, caChanged2, out2.DirectListenV4, out2.PublicURL)
-	}
-}
-
 func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 	e := newFakeTestEnv(t)
 	paths := testDaemonPaths(t)
@@ -356,42 +274,32 @@ func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrated load: %v", err)
 	}
-	out, host, _, changed, err := configureSetup(paths, cfg, false)
+	out, _, err := configureSetupE2EEFull(cfg, "https://verifier.example.com", "https://rc.example.com", "", setupE2EEOpts{TunnelMode: "external"})
 	if err != nil {
-		t.Fatalf("configureSetup: %v", err)
+		t.Fatalf("configureSetupE2EEFull: %v", err)
 	}
-	if !changed || host != "rc.example.com" {
-		t.Fatalf("setup host=%q changed=%v, want rc.example.com/true (hostname recovered from backup)", host, changed)
+	if !out.RequirePoP || out.MaxDevices != 1 || out.DeviceTTLDays != 30 {
+		t.Fatalf("repaired cfg=%+v", out)
 	}
-	if out.DirectListen == "" || !out.RequirePoP || out.MaxDevices != 1 || out.DeviceTTLDays != 30 {
-		t.Fatalf("setup cfg=%+v", out)
+	if out.E2EEListen == "" || out.VerifierURL == "" {
+		t.Fatalf("e2ee fields not set: %+v", out)
 	}
 	if err := saveConfig(paths.Config, out); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{out.TLSCert, out.TLSKey} {
-		if _, err := os.Stat(f); err != nil {
-			t.Fatalf("setup cert file %s: %v", f, err)
-		}
-	}
-	if info, _ := os.Stat(out.TLSKey); info.Mode().Perm() != 0o600 {
-		t.Fatalf("tls key perm=%o, want 0600", info.Mode().Perm())
-	}
 	// Idempotent second setup run.
-	out2, _, _, changed2, err := configureSetup(paths, out, false)
-	if err != nil || changed2 {
-		t.Fatalf("second setup changed=%v err=%v, want no-op", changed2, err)
+	out2, _, err := configureSetupE2EEFull(out, "https://verifier.example.com", "https://rc.example.com", "", setupE2EEOpts{TunnelMode: "external"})
+	if err != nil {
+		t.Fatalf("second setup: %v", err)
 	}
-	_ = out2
+	if out2.E2EEListen != out.E2EEListen {
+		t.Fatalf("second setup changed e2ee_listen %q -> %q", out.E2EEListen, out2.E2EEListen)
+	}
 	// Daemon starts on the migrated+setup config; exposure is off.
 	d := startTestDaemon(t, e, paths, out)
 	if d.exposeGate == nil || d.exposeGate.Enabled() {
-		t.Fatal("exposure enabled after setup+start (must stay off until rc expose on)")
+		t.Fatal("exposure enabled after setup+start (must stay off until rc on)")
 	}
-	if d.TLSAddr() == "" {
-		t.Fatal("no TLS listener address after setup")
-	}
-	// And the CLI version check passes against this daemon.
 	admin, err := newAdminClient(paths)
 	if err != nil {
 		t.Fatal(err)
@@ -399,6 +307,9 @@ func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 	var st AdminStatus
 	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
 		t.Fatalf("admin status with version header: %v", err)
+	}
+	if st.E2EEListen == "" {
+		t.Fatal("daemon status missing e2ee_listen")
 	}
 }
 
@@ -428,9 +339,8 @@ func TestLoopbackHostnameNonCanonicalForms(t *testing.T) {
 func TestValidateConfigRemoteInvariants(t *testing.T) {
 	base := func() Config {
 		c := DefaultConfig()
-		c.TLSListen = "127.0.0.1:8788"
-		c.TLSCert = "/tmp/rc-test-cert.pem"
-		c.TLSKey = "/tmp/rc-test-key.pem"
+		c.E2EEListen = "127.0.0.1:8787"
+		c.VerifierURL = "https://verifier.example.com"
 		c.PublicURL = "https://rc.example.com"
 		c.PublicHosts = []string{"rc.example.com"}
 		c.RequirePoP = true
@@ -458,87 +368,6 @@ func TestValidateConfigRemoteInvariants(t *testing.T) {
 	}
 }
 
-func TestValidateConfigDirectListen(t *testing.T) {
-	mk := func() Config {
-		c := DefaultConfig()
-		c.DirectListen = "[::]:8443"
-		c.TLSCert = "/tmp/rc-test-cert.pem"
-		c.TLSKey = "/tmp/rc-test-key.pem"
-		c.PublicURL = "https://rc.example.com:8443"
-		c.PublicHosts = []string{"rc.example.com"}
-		c.RequirePoP = true
-		return c
-	}
-	if err := ValidateConfig(mk()); err != nil {
-		t.Fatalf("valid direct config rejected: %v", err)
-	}
-	bad := []struct {
-		name string
-		mod  func(*Config)
-	}{
-		{"ipv4 wildcard", func(c *Config) { c.DirectListen = "0.0.0.0:8443" }},
-		{"ipv4 loopback", func(c *Config) { c.DirectListen = "127.0.0.1:8443" }},
-		{"ipv6 loopback", func(c *Config) { c.DirectListen = "[::1]:8443" }},
-		{"link-local", func(c *Config) { c.DirectListen = "[fe80::1]:8443" }},
-		{"ula", func(c *Config) { c.DirectListen = "[fd12::1]:8443" }},
-		{"hostname", func(c *Config) { c.DirectListen = "rc.example.com:8443" }},
-		{"empty host", func(c *Config) { c.DirectListen = ":8443" }},
-		{"no require_pop", func(c *Config) { c.RequirePoP = false }},
-		{"with tls_listen", func(c *Config) { c.TLSListen = "127.0.0.1:8788" }},
-		{"without cert", func(c *Config) { c.TLSCert = "" }},
-		{"http public_url", func(c *Config) { c.PublicURL = "http://rc.example.com:8443" }},
-		{"loopback public_url", func(c *Config) {
-			c.PublicURL = "https://127.0.0.1:8443"
-			c.PublicHosts = []string{"127.0.0.1"}
-		}},
-		{"dual differing ports", func(c *Config) { c.DirectListenV4 = "192.168.1.50:9999" }},
-		{"dual ipv4 primary", func(c *Config) {
-			c.DirectListen = "192.168.1.50:8443"
-			c.DirectListenV4 = "192.168.1.51:8443"
-		}},
-		{"v4 ipv6 literal", func(c *Config) { c.DirectListenV4 = "[2606:4700:4700::1111]:8443" }},
-		{"v4 loopback", func(c *Config) { c.DirectListenV4 = "127.0.0.1:8443" }},
-	}
-	for _, tc := range bad {
-		c := mk()
-		tc.mod(&c)
-		if err := ValidateConfig(c); err == nil {
-			t.Errorf("%s: accepted, want error", tc.name)
-		}
-	}
-	// Global literal is accepted.
-	c := mk()
-	c.DirectListen = "[2606:4700:4700::1111]:8443"
-	if err := ValidateConfig(c); err != nil {
-		t.Errorf("global literal rejected: %v", err)
-	}
-	// LAN IPv4 literal (MAP-E port-forward target) is accepted.
-	c = mk()
-	c.DirectListen = "192.168.1.50:8443"
-	if err := ValidateConfig(c); err != nil {
-		t.Errorf("LAN IPv4 literal rejected: %v", err)
-	}
-	// Link-local IPv4 is rejected.
-	c = mk()
-	c.DirectListen = "169.254.10.20:8443"
-	if err := ValidateConfig(c); err == nil {
-		t.Errorf("link-local IPv4 accepted, want error")
-	}
-	// Dual-stack: [::] primary + LAN IPv4 companion on the same port.
-	c = mk()
-	c.DirectListenV4 = "192.168.1.50:8443"
-	if err := ValidateConfig(c); err != nil {
-		t.Errorf("dual-stack valid rejected: %v", err)
-	}
-	// IPv4-only direct listener is accepted.
-	c = mk()
-	c.DirectListen = ""
-	c.DirectListenV4 = "192.168.1.50:8443"
-	if err := ValidateConfig(c); err != nil {
-		t.Errorf("v4-only direct rejected: %v", err)
-	}
-}
-
 func TestValidateConfigMaxDevices(t *testing.T) {
 	for _, n := range []int{0, 1, 2, 1000} {
 		cfg := DefaultConfig()
@@ -563,41 +392,27 @@ func TestDefaultDeviceTTL(t *testing.T) {
 }
 
 // Regression: switching modes must leave exactly one remote mode
-// active and a valid config (stale cert/key/PCP or E2EE fields used
+// active and a valid config (stale cert/key or E2EE fields used
 // to fail validation or linger as a hybrid).
 func TestSetupModeSwitchClearsOtherMode(t *testing.T) {
-	lan := DefaultConfig()
-	lan.DirectListen = "[::]:9999"
-	lan.TLSCert = "/tmp/rc-tls.pem"
-	lan.TLSKey = "/tmp/rc-tls.key"
-	lan.PCPEnabled = true
-	out, _, err := configureSetupE2EE(lan, "https://verify.example", "https://rc.example", "")
+	// Re-running E2EE setup with a different tunnel mode clears the
+	// previous mode's tunnel fields.
+	cfg := DefaultConfig()
+	cfg.RequirePoP = true
+	out, _, err := configureSetupE2EEFull(cfg, "https://verify.example", "https://rc.example", "", setupE2EEOpts{
+		TunnelMode: "managed", TunnelConfig: "/tmp/rc-test/cloudflared.yml", CloudflaredPath: "/usr/local/bin/cloudflared",
+	})
 	if err != nil {
-		t.Fatalf("setup e2ee over LAN config: %v", err)
+		t.Fatalf("managed setup: %v", err)
 	}
-	if out.TLSCert != "" || out.TLSKey != "" || out.PCPEnabled || out.DirectListen != "" {
-		t.Fatalf("stale LAN artifacts survived e2ee switch: %+v", out)
+	out2, _, err := configureSetupE2EEFull(out, "https://verify.example", "https://rc.example", "", setupE2EEOpts{TunnelMode: "external"})
+	if err != nil {
+		t.Fatalf("setup switch to external: %v", err)
 	}
-	if err := ValidateConfig(out); err != nil {
+	if out2.TunnelMode != "external" || out2.TunnelConfig != "" || out2.CloudflaredPath != "" {
+		t.Fatalf("stale managed tunnel fields survived switch: %+v", out2)
+	}
+	if err := ValidateConfig(out2); err != nil {
 		t.Fatalf("switched config invalid: %v", err)
-	}
-	// Reverse: remote (non-E2EE) setup over an E2EE config clears it.
-	paths := testDaemonPaths(t)
-	hybrid := DefaultConfig()
-	hybrid.E2EEListen = "127.0.0.1:8787"
-	hybrid.VerifierURL = "https://verify.example"
-	hybrid.DirectListen = "[::]:9999"
-	hybrid.TLSCert = "/tmp/rc-tls.pem"
-	hybrid.TLSKey = "/tmp/rc-tls.key"
-	hybrid.PublicURL = "https://rc.example:9999"
-	hybrid.PublicHosts = []string{"rc.example"}
-	hybrid.RequirePoP = true
-	hybrid.MaxDevices = 1
-	got, _, _, _, err := configureSetup(paths, hybrid, false)
-	if err != nil {
-		t.Fatalf("setup over E2EE config: %v", err)
-	}
-	if got.E2EEListen != "" || got.VerifierURL != "" {
-		t.Fatalf("E2EE fields survived switch away: %+v", got)
 	}
 }

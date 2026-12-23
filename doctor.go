@@ -2,17 +2,14 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"runtime"
-	"strings"
 	"time"
 )
 
@@ -106,32 +103,6 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if cfgValid && (cfg.TLSListen != "" || cfg.DirectListen != "" || cfg.DirectListenV4 != "") {
-		tlsListenAddr := cfg.TLSListen
-		if cfg.DirectListen != "" {
-			tlsListenAddr = cfg.DirectListen
-		} else if cfg.DirectListenV4 != "" {
-			tlsListenAddr = cfg.DirectListenV4
-		}
-		if _, err := LoadTLS(cfg); err != nil {
-			r.line("FAIL", "tls", err.Error())
-		} else {
-			r.line("OK", "tls", fmt.Sprintf("certificate valid and covers configured hosts (%s, %s)", cfg.TLSCert, tlsListenAddr))
-		}
-		if !cfg.RequirePoP {
-			r.line("WARN", "proof-of-possession", "remote TLS is configured but require_pop is off: paired devices authenticate with the bearer cookie only; enable require_pop and re-pair devices for device-bound proof of possession")
-		}
-		if cfg.DirectListen != "" {
-			r.line("WARN", "direct", fmt.Sprintf("direct_listen %s configured; exposure starts disabled at every daemon start — enable explicitly with rc expose on, disable with rc expose off", cfg.DirectListen))
-		}
-		if cfg.DirectListenV4 != "" {
-			r.line("WARN", "direct", fmt.Sprintf("direct_listen_v4 %s configured (shares the exposure gate); exposure starts disabled at every daemon start", cfg.DirectListenV4))
-		}
-		if cfg.PCPEnabled {
-			r.line("WARN", "direct", "pcp_enabled: while exposure is on the daemon requests temporary PCP mappings from the default gateway (UDP 5351, <=30m lifetimes, deleted on expose off; crash-orphaned mappings expire server-side)")
-		}
-	}
-
 	if cfgValid && cfg.RequirePoP {
 		r.line("OK", "proof-of-possession", "require_pop is on: paired devices must prove possession with their device key on every API request")
 	}
@@ -200,12 +171,6 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 			if cfgValid && st.RequirePoP != cfg.RequirePoP {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon require_pop=%v but config require_pop=%v; run rc restart to apply", st.RequirePoP, cfg.RequirePoP))
 			}
-			if cfgValid && st.DirectListen != cfg.DirectListen {
-				r.line("WARN", "config drift", fmt.Sprintf("running daemon direct_listen=%q but config direct_listen=%q; run rc restart to apply", st.DirectListen, cfg.DirectListen))
-			}
-			if cfgValid && st.DirectListenV4 != cfg.DirectListenV4 {
-				r.line("WARN", "config drift", fmt.Sprintf("running daemon direct_listen_v4=%q but config direct_listen_v4=%q; run rc restart to apply", st.DirectListenV4, cfg.DirectListenV4))
-			}
 			if cfgValid && st.E2EEListen != cfg.E2EEListen {
 				r.line("WARN", "config drift", fmt.Sprintf("running daemon e2ee_listen=%q but config e2ee_listen=%q; run rc restart to apply", st.E2EEListen, cfg.E2EEListen))
 			}
@@ -226,37 +191,6 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 					state = "ENABLED"
 				}
 				r.line(lvl, "e2ee", fmt.Sprintf("e2ee_listen %s exposure %s read_only=%v bundle v%d (toggle with rc on|off)", st.E2EEListen, state, st.ReadOnly, st.BundleVersion))
-			}
-			if st.DirectListen != "" || st.DirectListenV4 != "" {
-				lvl := "OK"
-				state := "disabled"
-				if st.Exposed {
-					lvl = "WARN"
-					state = "ENABLED"
-				}
-				r.line(lvl, "direct", fmt.Sprintf("exposure %s (toggle with rc expose on|off)", state))
-			}
-			if st.PCPStatus != "" {
-				r.line("OK", "pcp", "active mappings: "+st.PCPStatus)
-			}
-			if cfg.DirectListen != "" || cfg.DirectListenV4 != "" {
-				if u, err := parsePublicURL(cfg.PublicURL); err == nil {
-					if host := hostFromURL(u); !isLoopbackHostname(host) {
-						ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-						var localV6 net.IP
-						if stable := stableGlobalIPv6(enumerateAddrs(ctx2)); len(stable) > 0 {
-							localV6 = stable[0]
-						}
-						for _, ln := range dnsReachability(ctx2, host, localV6, nil) {
-							lvl := "WARN"
-							if strings.Contains(ln, "matches this Mac") {
-								lvl = "OK"
-							}
-							r.line(lvl, "dns", ln)
-						}
-						cancel2()
-					}
-				}
 			}
 		}
 	}

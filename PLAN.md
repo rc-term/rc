@@ -6,6 +6,13 @@ keeper/PTY runtime as the terminal backend (tmux was removed; see NATIVE.md).
 The release candidate keeps the implementation small, auditable
 and standard-library-only, with an iPhone-friendly embedded PWA.
 
+> **Addendum (legacy transport removal):** references below to the direct
+> IPv6/IPv4 + TLS listeners, `rc relay`, `rc ddns`, the PCP client, `rc ca`
+> and `rc net` describe removed experiments, kept as design history. The
+> only remote transport in the current implementation is a Cloudflare
+> Tunnel (rc-managed or owner-run) carrying E2EE ciphertext to the
+> loopback `e2ee_listen` listener; see SECURITY.md for the current model.
+
 ## Constraints (all phases)
 
 - Go standard library only; no npm, Node.js, frontend frameworks, CDN, database,
