@@ -358,6 +358,20 @@ func decodeConfigWithMigration(data []byte) (Config, bool, error) {
 	if repairConfigInvariants(&cfg) {
 		changed = true
 	}
+	// Legacy direct/TLS configs also carry non-loopback public_hosts,
+	// which cannot validate without e2ee_listen: drop those entries
+	// (loopback hosts are kept). Only in this migration path — a
+	// hand-written config with non-loopback hosts and no legacy keys
+	// still fails closed at validation.
+	if cfg.E2EEListen == "" {
+		kept := cfg.PublicHosts[:0]
+		for _, h := range cfg.PublicHosts {
+			if isLoopbackHostname(h) {
+				kept = append(kept, h)
+			}
+		}
+		cfg.PublicHosts = kept
+	}
 	// A legacy https public_url without local TLS cannot validate in
 	// the current model (no proxy mode): fall back to the loopback
 	// default. The original host remains in the backup file and is

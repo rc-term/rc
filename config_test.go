@@ -242,7 +242,7 @@ func TestRemovedTransportConfigKeysMigrate(t *testing.T) {
 	// transactionally (keys dropped, https public_url reset to the
 	// loopback default, backup preserved) instead of failing, so
 	// `make install` keeps working after upgrade.
-	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","tls_listen":"127.0.0.1:8788","tls_cert":"/tmp/rc-tls.pem","tls_key":"/tmp/rc-tls.key","direct_listen":"[::]:9999","direct_listen_v4":"192.168.1.50:9999","pcp_enabled":true,"ddns":{"provider":"cloudflare","hostname":"rc.example.com","token":"x","zone_id":"z"},"require_pop":true,"max_devices":1}`)
+	legacy := []byte(`{"listen":"127.0.0.1:8787","public_url":"https://rc.example.com","public_hosts":["rc.example.com"],"tls_listen":"127.0.0.1:8788","tls_cert":"/tmp/rc-tls.pem","tls_key":"/tmp/rc-tls.key","direct_listen":"[::]:9999","direct_listen_v4":"192.168.1.50:9999","pcp_enabled":true,"ddns":{"provider":"cloudflare","hostname":"rc.example.com","token":"x","zone_id":"z"},"require_pop":true,"max_devices":1}`)
 	dir := shortTempDir(t)
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, legacy, 0o600); err != nil {
@@ -257,6 +257,11 @@ func TestRemovedTransportConfigKeysMigrate(t *testing.T) {
 	}
 	if cfg.E2EEListen != "" {
 		t.Fatalf("e2ee_listen=%q, want empty (migration must not invent remote access)", cfg.E2EEListen)
+	}
+	for _, h := range cfg.PublicHosts {
+		if !isLoopbackHostname(h) {
+			t.Fatalf("public_hosts still carries non-loopback %q after migration", h)
+		}
 	}
 	onDisk, err := os.ReadFile(path)
 	if err != nil {
