@@ -549,7 +549,7 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if tunnelMode == "" {
 		tunnelMode = cfg.TunnelMode
 	}
-	if cloudflaredPath == "" {
+	if cloudflaredPath == "" && tunnelMode == "managed" {
 		cloudflaredPath = cfg.CloudflaredPath
 	}
 	if tunnelConfig == "" && tunnelMode == "managed" {
@@ -827,8 +827,11 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if err != nil {
-		if !enabled && errors.Is(err, errDaemonNotRunning) {
-			// Already off (no daemon, nothing exposed): idempotent success.
+		if !enabled && daemonAbsent(paths) {
+			// Already off (no daemon holds the lock, nothing
+			// exposed): idempotent success. A live daemon whose
+			// socket was unlinked still holds the lock and must
+			// NOT read as absent — that would lie while exposed.
 			fmt.Fprintln(stdout, "remote exposure already disabled (daemon not running; sessions keep running locally)")
 			return 0
 		}
@@ -1040,6 +1043,50 @@ func cmdRevoke(paths Paths, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// daemonAbsent reports whether positively no daemon owns this
+// data dir: the admin socket is missing AND the daemon flock is
+// free. A live daemon with an unlinked socket still holds the
+// flock, so it reads as present (fail closed, never "already off").
+func daemonAbsent(paths Paths) bool {
+	if _, err := os.Lstat(paths.Socket); err == nil {
+		return false // socket file exists (maybe stale): probe decides
+	}
+	held, err := daemonLockHeld(paths.DataDir)
+	if err != nil {
+		return false
+	}
+	return !held
+}
+
+// cmdOffDaemonDown performs rc off's revocation contract with no
+// daemon running: take the daemon lock (proves absence again),
+// then Store.Off() under it so persisted devices/shares cannot
+// silently regain access at the next rc on.
+func cmdOffDaemonDown(paths Paths, stdout, stderr io.Writer) int {
+	if err := ensurePrivateDir(paths.DataDir); err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	lock, err := acquireDaemonLock(paths.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: cannot confirm daemon absence for revocation: %v\n", err)
+		return 1
+	}
+	defer lock.Close()
+	store, err := NewStore(paths.State, defaultDeviceTTL)
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	devices, shares, err := store.Off()
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "remote access off (daemon not running): revoked %d device(s), cleared %d shared session(s); managed sessions left running\n", devices, shares)
+	return 0
+}
+
 func cmdOff(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		fmt.Fprintf(stderr, "rc: off takes no arguments\n")
@@ -1047,15 +1094,17 @@ func cmdOff(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
-		if errors.Is(err, errDaemonNotRunning) {
-			fmt.Fprintln(stdout, "remote access already off (daemon not running; sessions keep running locally)")
-			return 0
+		if errors.Is(err, errDaemonNotRunning) && daemonAbsent(paths) {
+			return cmdOffDaemonDown(paths, stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
 	var resp AdminOffResponse
 	if err := client.do(http.MethodPost, "/admin/off", struct{}{}, &resp); err != nil {
+		if daemonAbsent(paths) {
+			return cmdOffDaemonDown(paths, stdout, stderr)
+		}
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}

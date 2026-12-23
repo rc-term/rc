@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"encoding/hex"
 	"github.com/coder/websocket"
 	"github.com/flynn/noise"
 	"syscall"
@@ -696,7 +697,7 @@ func verifyEdgeManifest(publicURL string, macPriv ed25519.PrivateKey) (bool, str
 		return false, "app.js fetch through edge failed: " + err.Error()
 	}
 	sum := sha256.Sum256(appBytes)
-	if base64.StdEncoding.EncodeToString(sum[:]) != man.SHA256 {
+	if hex.EncodeToString(sum[:]) != man.SHA256 {
 		return false, "served app.js SHA-256 mismatch"
 	}
 	return true, "signed bundle verified through the edge (manifest + app.js)"
@@ -739,7 +740,7 @@ func verifyEdgeRejectsUnknown(wsURL string, macPub ed25519.PublicKey) (string, s
 		if ctx.Err() != nil {
 			return "inconclusive", "flight2 read timed out"
 		}
-		return "rejected", "server closed handshake for unknown client"
+		return "inconclusive", "flight2 read failed (transport anomaly, not a proven rejection): " + err.Error()
 	}
 	if len(flight2) < 32 {
 		return "inconclusive", "flight2 malformed"
@@ -750,7 +751,7 @@ func verifyEdgeRejectsUnknown(wsURL string, macPub ed25519.PublicKey) (string, s
 	}
 	hPre2 := sha256.Sum256(append(append([]byte{}, hB...), flight2[:32]...))
 	if !ed25519.Verify(macPub, e2eeMacSigDigest(hPre2[:]), payload) {
-		return "accepted", "edge endpoint is not the pinned Mac (signature mismatch)"
+		return "accepted", "FAILURE: edge endpoint is not the pinned Mac (signature mismatch)"
 	}
 	hFinal := hs.ChannelBinding()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -772,7 +773,7 @@ func verifyEdgeRejectsUnknown(wsURL string, macPub ed25519.PublicKey) (string, s
 		return "inconclusive", err.Error()
 	}
 	if err := ws.Write(ctx, websocket.MessageBinary, ct3); err != nil {
-		return "rejected", "server closed on unknown-device flight3"
+		return "inconclusive", "flight3 write failed (inconclusive): " + err.Error()
 	}
 	if _, _, err := ws.Read(ctx); err != nil {
 		if ctx.Err() != nil {

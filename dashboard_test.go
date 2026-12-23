@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -118,6 +123,8 @@ func TestStatusRemoteFalseWithoutPhone(t *testing.T) {
 	e.startSession(t, "statwork", 80, 24, "/bin/sh", "-c", "exec cat")
 	paths := testDaemonPaths(t)
 	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	var metaCalls atomic.Int32
+	d.backend = &countingBackend{Backend: e.fake, metaCalls: &metaCalls}
 	meta, err := e.fake.ResolveSelector(t.Context(), "statwork")
 	if err != nil {
 		t.Fatal(err)
@@ -137,10 +144,23 @@ func TestStatusRemoteFalseWithoutPhone(t *testing.T) {
 			t.Fatalf("E2EEClients=%d, want 0", st.E2EEClients)
 		}
 	}
+	if n := metaCalls.Load(); n != 0 {
+		t.Fatalf("status() called Backend.Meta %d time(s): probing meta must not happen (self-counting F-01)", n)
+	}
 	v := humanStatus(d.status(), time.Now())
 	if v.RemoteCount != 0 {
 		t.Fatalf("RemoteCount=%d, want 0", v.RemoteCount)
 	}
+}
+
+type countingBackend struct {
+	Backend
+	metaCalls *atomic.Int32
+}
+
+func (c *countingBackend) Meta(ctx context.Context, id string) (backendSession, error) {
+	c.metaCalls.Add(1)
+	return c.Backend.Meta(ctx, id)
 }
 
 // authedCount counts occupied slots, not free ones.
@@ -256,11 +276,20 @@ func TestDashboardKeyParser(t *testing.T) {
 // rc off with no daemon running is an idempotent success.
 func TestCmdOffDaemonDownIdempotent(t *testing.T) {
 	paths := testDaemonPaths(t)
+	// Store saves may debounce: wait until the device is on disk.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rawState, _ := os.ReadFile(paths.State)
+		if strings.Contains(string(rawState), `"phone"`) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	var out, errOut bytes.Buffer
 	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
 		t.Fatalf("cmdOff daemon-down code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
-	if !strings.Contains(out.String(), "already off") {
+	if !strings.Contains(out.String(), "remote access off") {
 		t.Fatalf("cmdOff output=%q", out.String())
 	}
 }
@@ -314,5 +343,195 @@ func TestSetupPreservesManagedTunnel(t *testing.T) {
 	if got.TunnelMode != "managed" || got.TunnelConfig != cfg.TunnelConfig ||
 		got.CloudflaredPath != cfg.CloudflaredPath || got.E2EEListen != "127.0.0.1:9999" {
 		t.Fatalf("managed fields not preserved: %+v", got)
+	}
+}
+
+// summaryLine renders every tunnel state without truncation or
+// overclaiming (F-07/NEW-03 closure).
+func TestSummaryLineTunnelStates(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		st   AdminStatus
+		want string
+	}{
+		{AdminStatus{TunnelMode: "managed"}, "tunnel stopped"},
+		{AdminStatus{TunnelMode: "managed", TunnelRunning: true}, "tunnel starting"},
+		{AdminStatus{TunnelMode: "managed", TunnelRunning: true, TunnelReady: true}, "tunnel running"},
+		{AdminStatus{E2EEListen: "127.0.0.1:8787"}, "tunnel not configured"},
+		{AdminStatus{TunnelMode: "external", E2EEListen: "127.0.0.1:8787"}, "tunnel external"},
+	}
+	for _, tc := range cases {
+		line := humanStatus(tc.st, now).summaryLine()
+		if !strings.Contains(line, tc.want) {
+			t.Errorf("summary %q missing %q (status %+v)", line, tc.want, tc.st)
+		}
+	}
+}
+
+// Expired devices count separately and read as expired, not paired.
+func TestStatusExpiredDevices(t *testing.T) {
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	capability, secret, _, err := d.store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, spki := e2eeTestDeviceKey(t)
+	device, _, err := d.store.ConsumeEnrollmentWithPubkey(capability, secret, "oldphone", spki)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = device
+	d.store.now = func() time.Time { return time.Now().Add(31 * 24 * time.Hour) }
+	st := d.status()
+	if st.Devices != 0 || st.ExpiredDevices != 1 {
+		t.Fatalf("devices=%d expired=%d, want 0/1", st.Devices, st.ExpiredDevices)
+	}
+	if got := humanStatus(st, time.Now()).DeviceState; !strings.Contains(got, "expired") {
+		t.Fatalf("device state=%q, want expired guidance", got)
+	}
+}
+
+// daemonAbsent: lock held means present even without a socket file.
+func TestDaemonAbsentLockSemantics(t *testing.T) {
+	dir := shortTempDir(t)
+	paths := Paths{DataDir: dir, Socket: filepath.Join(dir, "rc.sock")}
+	if !daemonAbsent(paths) {
+		t.Fatal("no socket + no lock must read absent")
+	}
+	lock, err := acquireDaemonLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if daemonAbsent(paths) {
+		t.Fatal("lock held must NOT read absent (fail-open regression)")
+	}
+}
+
+// rc off with daemon down revokes persisted devices under the lock.
+func TestCmdOffDaemonDownRevokesPersisted(t *testing.T) {
+	dir := shortTempDir(t)
+	paths := Paths{
+		DataDir: dir, Config: filepath.Join(dir, "config.json"),
+		State: filepath.Join(dir, "state.json"), Socket: filepath.Join(dir, "rc.sock"),
+	}
+	store, err := NewStore(paths.State, defaultDeviceTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability, secret, _, err := store.CreateEnrollment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, spki := e2eeTestDeviceKey(t)
+	if _, _, err := store.ConsumeEnrollmentWithPubkey(capability, secret, "phone", spki); err != nil {
+		t.Fatal(err)
+	}
+	// Store saves may debounce: wait until the device is on disk.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rawState, _ := os.ReadFile(paths.State)
+		if strings.Contains(string(rawState), `"phone"`) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var out, errOut bytes.Buffer
+	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("cmdOff code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "revoked 1 device") {
+		t.Fatalf("cmdOff out=%q, want revoked count", out.String())
+	}
+	reloaded, err := NewStore(paths.State, defaultDeviceTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(reloaded.ListDevices()); n != 0 {
+		t.Fatalf("devices after offline off=%d, want 0", n)
+	}
+}
+
+// Setup switching managed -> external clears the preserved path.
+func TestSetupSwitchToExternalClearsPath(t *testing.T) {
+	dir := shortTempDir(t)
+	paths := Paths{
+		DataDir: dir, Config: filepath.Join(dir, "config.json"),
+		State: filepath.Join(dir, "state.json"), Socket: filepath.Join(dir, "rc.sock"),
+		Log: filepath.Join(dir, "daemon.log"), Plist: filepath.Join(dir, "dev.rc.daemon.plist"),
+	}
+	cfg := DefaultConfig()
+	cfg.VerifierURL = "https://rc-term.github.io/rc"
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.RequirePoP = true
+	cfg.MaxDevices = 1
+	cfg.TunnelMode = "managed"
+	cfg.E2EEListen = "127.0.0.1:8787"
+	cfg.CloudflaredPath = "/opt/homebrew/bin/cloudflared"
+	cfg.TunnelConfig = filepath.Join(dir, "cloudflared.yml")
+	if err := saveConfig(paths.Config, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"--public-url", "https://rc.example.com", "--tunnel", "external"}
+	if code := cmdSetup(paths, args, &out, &errOut); code != 0 {
+		t.Fatalf("setup external code=%d err=%q", code, errOut.String())
+	}
+	got, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TunnelMode != "external" || got.CloudflaredPath != "" || got.TunnelConfig != "" {
+		t.Fatalf("external switch left managed fields: %+v", got)
+	}
+}
+
+// verifyEdgeManifest: valid served bundle passes; expired manifest fails.
+func TestVerifyEdgeManifest(t *testing.T) {
+	dir := shortTempDir(t)
+	store, err := NewStore(filepath.Join(dir, "state.json"), defaultDeviceTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := loadOrCreateMacIdentity(filepath.Join(dir, "mac-identity.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := newBundlePublisher(priv, store)
+	if _, err := pub.ensurePublished(); err != nil {
+		t.Fatal(err)
+	}
+	manBytes, err := pub.manifestJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man bundleManifest
+	if err := json.Unmarshal(manBytes, &man); err != nil {
+		t.Fatal(err)
+	}
+	serve := func(manifest []byte, app []byte) *httptest.Server {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/bundle/manifest.json", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(manifest) })
+		mux.HandleFunc("/bundle/"+bundleAppName, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(app) })
+		return httptest.NewServer(mux)
+	}
+	good := serve(manBytes, pub.app)
+	defer good.Close()
+	if ok, detail := verifyEdgeManifest(good.URL, priv); !ok {
+		t.Fatalf("valid edge bundle rejected: %s", detail)
+	}
+	man.ExpiresUnix = time.Now().Add(-time.Hour).Unix()
+	expiredBytes, _ := json.Marshal(man)
+	stale := serve(expiredBytes, pub.app)
+	defer stale.Close()
+	if ok, _ := verifyEdgeManifest(stale.URL, priv); ok {
+		t.Fatal("expired manifest accepted")
+	}
+	tampered := serve(manBytes, append(append([]byte{}, pub.app...), 'x'))
+	defer tampered.Close()
+	if ok, _ := verifyEdgeManifest(tampered.URL, priv); ok {
+		t.Fatal("tampered app.js accepted")
 	}
 }

@@ -164,6 +164,7 @@ func (d *Daemon) status() AdminStatus {
 		SharedSessions:    shares,
 		Devices:           devices,
 		DeviceName:        deviceName,
+		ExpiredDevices:    expiredDevices,
 		Sessions:          sessions,
 		E2EEClients:       e2eeClients,
 		LastE2EEHandshake: lastHandshake,

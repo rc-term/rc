@@ -155,10 +155,9 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 		case <-ticker.C:
 			if len(d.pending) == 1 && d.pending[0] == 0x1b && time.Since(d.pendingAt) > 100*time.Millisecond {
 				d.pending = nil
-				d.mode = dashNormal
-				d.prompt = d.prompt[:0]
+				d.cancelModes()
 			}
-			if d.message != "" && !d.messageAt.IsZero() && time.Since(d.messageAt) > 10*time.Second {
+			if d.mode != dashConfirmRevoke && d.message != "" && !d.messageAt.IsZero() && time.Since(d.messageAt) > 10*time.Second {
 				d.message = ""
 			}
 			st, daemonOK = fetchDashStatus(paths)
@@ -173,7 +172,7 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 				return dashNone, "", 0
 			}
 			if act == dashPair || act == dashVerify {
-				d.message = d.fullScreenAction(act, daemonOK, reads)
+				d.setMessage(d.fullScreenAction(act, daemonOK, reads))
 				st, daemonOK = fetchDashStatus(paths)
 				d.clampSelection(st)
 				d.render(st, daemonOK)
@@ -212,7 +211,7 @@ func (d *dashboard) c(code, s string) string {
 // strings before they are drawn into the terminal frame.
 func sanitizeTermText(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
 			return -1
 		}
 		return r
@@ -290,6 +289,17 @@ func (d *dashboard) setMessage(s string) {
 	d.messageAt = time.Now()
 }
 
+// cancelModes leaves prompt/confirm modes via ESC: an armed
+// revoke is disarmed and the footer says so (never a stale [y/N]).
+func (d *dashboard) cancelModes() {
+	if d.mode == dashConfirmRevoke {
+		d.pendingRevokeID = ""
+		d.setMessage("revoke cancelled")
+	}
+	d.mode = dashNormal
+	d.prompt = d.prompt[:0]
+}
+
 // handleKeys processes one raw input chunk. Returns an exec-action
 // when the dashboard should exit and run a canonical command, and
 // dirty=true when live status should be refetched immediately
@@ -341,14 +351,41 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 				i = j
 				continue
 			}
+			if data[i+1] == ']' || data[i+1] == 'P' || data[i+1] == 'X' || data[i+1] == '^' || data[i+1] == '_' {
+				// OSC/DCS/APC/PM/SOS string: consume through
+				// BEL (OSC only) or ST (ESC \), holding a
+				// partial sequence across chunks. Payload bytes
+				// must never reach key dispatch.
+				j := i + 2
+				for j < len(data) {
+					if data[i+1] == ']' && data[j] == 0x07 {
+						j++
+						break
+					}
+					if data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j++
+				}
+				if j >= len(data) {
+					if len(data)-i > 4096 {
+						d.pending = nil
+						i = len(data) - 1
+						continue
+					}
+					d.pending = append([]byte{}, data[i:]...)
+					d.pendingAt = time.Now()
+					return dashNone, "", dirty
+				}
+				i = j - 1
+				continue
+			}
 			// Bare ESC + byte in one chunk reads as Alt+<byte>:
 			// in prompt/confirm modes ESC cancels; in normal mode
 			// the combo is ignored whole, never leaked as a key
 			// (an accidental Alt+O must not toggle exposure).
-			if d.mode != dashNormal {
-				d.mode = dashNormal
-				d.prompt = d.prompt[:0]
-			}
+			d.cancelModes()
 			i++
 			continue
 		}
@@ -447,6 +484,11 @@ func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan r
 	case dashVerify:
 		summary, _ = runVerify(d.paths, d.out)
 	}
+	if d.termRaw {
+		// Re-enter raw mode BEFORE the pause: canonical mode
+		// would require Enter and echo the dismiss key.
+		_ = termSet(d.termFile, d.rawMode)
+	}
 	// Drain keys buffered while the action ran so they cannot
 	// instantly dismiss the report.
 drainReads:
@@ -489,7 +531,9 @@ func (d *dashboard) pairScreen(daemonOK bool) string {
 
 func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 	d.setMessage("working…")
-	d.render(st, daemonOK)
+	if d.out != nil {
+		d.render(st, daemonOK)
+	}
 	if !daemonOK {
 		if err := ensureDaemonStarted(d.paths, io.Discard); err != nil {
 			return err.Error()
