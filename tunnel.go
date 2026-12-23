@@ -449,6 +449,9 @@ func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
 			d.mu.Lock()
 			ok := d.exposeGen == gen && d.tunnel == mt && mt.alive() && !(d.ctx != nil && d.ctx.Err() != nil)
 			d.mu.Unlock()
+			if ok {
+				d.tunnelReady.Store(true)
+			}
 			if !ok {
 				return fmt.Errorf("exposure superseded during tunnel startup")
 			}
@@ -554,6 +557,7 @@ func (d *Daemon) probePublicURLAsync() {
 // SIGTERM→SIGKILL escalation. Safe without d.mu held; callers
 // serialize transitions through tunnelOpMu.
 func (d *Daemon) stopTunnel(mt *managedTunnel, grace time.Duration) {
+	d.tunnelReady.Store(false)
 	if mt == nil {
 		return
 	}

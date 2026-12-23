@@ -320,7 +320,7 @@ history. Machine-specific configuration and credentials live outside the repo.
   executes only the Mac-signed, hash-verified bundle.
 - **Finite, unified exposure (consolidation).** One gate governs the
   E2EE listener: default-off at every daemon start,
-  finite TTL by construction (default 4h, max 24h, no indefinite path),
+  finite TTL by construction (default 24h, max 24h, no indefinite path),
   generation-guarded expiry plus a wall-clock watchdog for sleep. While
   off, the underlying listening sockets are closed (not merely refusing
   accepts) and outstanding PoP challenges are invalidated; queued writes

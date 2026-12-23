@@ -114,6 +114,7 @@ func (b *KeeperBackend) Meta(ctx context.Context, id string) (backendSession, er
 		} else {
 			out.Attached = 0
 		}
+		out.AttachedRemote = meta.AttachedRemote
 	} else if errors.Is(merr, errKeeperIncompatible) {
 		// An old keeper that cannot speak this protocol must not
 		// masquerade as a healthy stale-metadata session.

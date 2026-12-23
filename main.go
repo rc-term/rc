@@ -38,7 +38,7 @@ DAILY USE (native sessions, no daemon required)
   rc attach --pid <pid>       attach by managed child PID
   rc on [--ttl DUR] [--read-only]   enable remote access (alias: expose on)
   rc off                      disable remote access and revoke devices
-  rc pair [--qr] [--replace]
+  rc pair [--qr|--link-only] [--replace]
   rc setup [--public-url URL] [--create-tunnel]
   rc bundle info|publish|require-min <version>
   rc expose on|off
@@ -322,14 +322,44 @@ func cmdRestart(paths Paths, stdout, stderr io.Writer) int {
 func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	client, err := newAdminClient(paths)
 	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
+		fmt.Fprintf(stdout, "rc ○ daemon not running (sessions keep running locally)\n")
+		fmt.Fprintf(stdout, "Start it with: rc install (launchd) or: rc daemon\n")
 		return 1
 	}
 	var st AdminStatus
 	if err := client.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
+		fmt.Fprintf(stdout, "rc ○ daemon not responding (%v)\n", err)
 		return 1
 	}
+	now := time.Now()
+	v := humanStatus(st, now)
+	fmt.Fprintln(stdout, v.summaryLine())
+	fmt.Fprintln(stdout)
+	fmt.Fprintf(stdout, "Remote access:       %s", v.RemoteState)
+	if v.ReadOnly && st.Exposed {
+		fmt.Fprint(stdout, " (read-only)")
+	}
+	if v.ExpiresIn != "" {
+		fmt.Fprintf(stdout, " — auto-off in %s", v.ExpiresIn)
+	}
+	fmt.Fprintln(stdout)
+	if !st.Exposed {
+		fmt.Fprintln(stdout, "                     (your agents keep running locally; `rc on` enables phone access)")
+	}
+	fmt.Fprintf(stdout, "Daemon:              Running (pid %d, up %s)\n", st.PID, time.Since(st.StartedAt).Round(time.Second))
+	fmt.Fprintf(stdout, "Cloudflare Tunnel:   %s\n", v.TunnelState)
+	fmt.Fprintf(stdout, "E2EE:                %s\n", v.E2EEState)
+	fmt.Fprintf(stdout, "Device:              %s\n", v.DeviceState)
+	fmt.Fprintf(stdout, "Remote client:       %s\n", v.ClientState)
+	if st.Devices == 0 && st.E2EEListen != "" {
+		fmt.Fprintln(stdout, "                     (pairing needed: rc pair)")
+	}
+	fmt.Fprintf(stdout, "Sessions:            %d running · %d remote\n", v.RunningCount, v.RemoteCount)
+	for _, s := range st.Sessions {
+		fmt.Fprintf(stdout, "  %-16s %-10s %s\n", s.Name, s.Command, sessionAttachLabel(s))
+	}
+	fmt.Fprintln(stdout)
+	fmt.Fprintln(stdout, "details:")
 	uptime := time.Since(st.StartedAt).Round(time.Second)
 	fmt.Fprintf(stdout, "version:  %s\n", st.Version)
 	fmt.Fprintf(stdout, "pid:      %d (up %s)\n", st.PID, uptime)
@@ -348,7 +378,7 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "exposed until: %s (auto-off)\n", st.ExposedUntil)
 	}
 	if st.TunnelMode != "" {
-		fmt.Fprintf(stdout, "tunnel:   mode=%s running=%v (public URL %s)\n", st.TunnelMode, st.TunnelRunning, st.PublicURL)
+		fmt.Fprintf(stdout, "tunnel:   mode=%s running=%v ready=%v (public URL %s)\n", st.TunnelMode, st.TunnelRunning, st.TunnelReady, st.PublicURL)
 	}
 	fmt.Fprintf(stdout, "public:   %s\n", st.PublicURL)
 	fmt.Fprintf(stdout, "socket:   %s\n", paths.Socket)
@@ -607,6 +637,47 @@ func cmdBundle(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// ensureDaemonStarted starts the daemon when `rc on` is invoked
+// with none running: via launchd when installed, else as a
+// detached child of this command (new session, log in the data
+// dir) so `rc on` is the single activation step. Sessions are
+// never touched either way.
+func ensureDaemonStarted(paths Paths, stdout io.Writer) error {
+	if _, err := os.Stat(paths.Plist); err == nil {
+		fmt.Fprintln(stdout, "rc: starting daemon (launchd)…")
+		if err := defaultLaunchd(paths).Start(); err != nil {
+			return fmt.Errorf("start daemon via launchd: %w (or run: rc daemon)", err)
+		}
+	} else {
+		fmt.Fprintln(stdout, "rc: starting daemon…")
+		if err := ensurePrivateDir(paths.DataDir); err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("locate rc binary: %w", err)
+		}
+		logf, err := os.OpenFile(paths.Log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("open daemon log: %w", err)
+		}
+		defer logf.Close()
+		cmd := exec.Command(exe, "daemon")
+		cmd.Env = os.Environ()
+		cmd.Stdout = logf
+		cmd.Stderr = logf
+		cmd.Stdin = nil
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("start daemon: %w (or run: rc daemon)", err)
+		}
+	}
+	if _, err := waitForDaemon(paths, 8*time.Second); err != nil {
+		return fmt.Errorf("daemon did not become reachable: %w (see %s)", err, paths.Log)
+	}
+	return nil
+}
+
 func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
 		fmt.Fprintf(stderr, "rc: usage: rc expose on [--ttl DURATION] [--read-only] | rc expose off\n")
@@ -659,8 +730,20 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
-		return 1
+		if !enabled {
+			// Already off (no daemon, nothing exposed): idempotent success.
+			fmt.Fprintln(stdout, "remote exposure already disabled (daemon not running; sessions keep running locally)")
+			return 0
+		}
+		if aerr := ensureDaemonStarted(paths, stdout); aerr != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", aerr)
+			return 1
+		}
+		client, err = newAdminClient(paths)
+		if err != nil {
+			fmt.Fprintf(stderr, "rc: daemon did not become reachable: %v\n", err)
+			return 1
+		}
 	}
 	var resp struct {
 		Exposed      bool   `json:"exposed"`
@@ -669,6 +752,8 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		Tunnel       string `json:"tunnel,omitempty"`
 		PublicURL    string `json:"public_url,omitempty"`
 		VerifierURL  string `json:"verifier_url,omitempty"`
+		Devices      int    `json:"devices"`
+		DeviceName   string `json:"device_name,omitempty"`
 	}
 	if err := client.do(http.MethodPost, "/admin/expose", struct {
 		Enabled    bool  `json:"enabled"`
@@ -684,17 +769,29 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 			mode = "read-only"
 		}
 		if resp.ExposedUntil != "" {
-			fmt.Fprintf(stdout, "remote exposure ENABLED (%s) until %s (auto-off)\n", mode, resp.ExposedUntil)
+			if until := parseStatusTime(resp.ExposedUntil); !until.IsZero() {
+				fmt.Fprintf(stdout, "remote access ON (%s) — auto-off in %s (at %s)\n", mode, formatRemaining(until, time.Now()), until.Local().Format("15:04"))
+			} else {
+				fmt.Fprintf(stdout, "remote access ON (%s) until %s (auto-off)\n", mode, resp.ExposedUntil)
+			}
 		} else {
-			fmt.Fprintf(stdout, "remote exposure ENABLED (%s)\n", mode)
+			fmt.Fprintf(stdout, "remote access ON (%s)\n", mode)
+		}
+		if resp.Tunnel == "managed" {
+			fmt.Fprintf(stdout, "managed tunnel: started (%s)\n", resp.PublicURL)
+		} else if resp.PublicURL != "" {
+			fmt.Fprintf(stdout, "public URL: %s\n", resp.PublicURL)
 		}
 		if resp.VerifierURL != "" {
 			fmt.Fprintf(stdout, "open on iPhone: %s/\n", strings.TrimRight(resp.VerifierURL, "/"))
 		}
-		if resp.Tunnel == "managed" {
-			fmt.Fprintf(stdout, "managed tunnel running (relay %s); pair with: rc pair --qr\n", resp.PublicURL)
-		} else if resp.PublicURL != "" {
-			fmt.Fprintf(stdout, "public URL: %s\n", resp.PublicURL)
+		switch {
+		case resp.Devices == 0:
+			fmt.Fprintln(stdout, "no device paired yet — pair now: rc pair --qr")
+		case resp.DeviceName != "":
+			fmt.Fprintf(stdout, "device: %s paired (reconnect from the verifier page; pairing not needed again)\n", resp.DeviceName)
+		default:
+			fmt.Fprintln(stdout, "device paired (reconnect from the verifier page; pairing not needed again)")
 		}
 	} else {
 		fmt.Fprintf(stdout, "remote exposure disabled\n")
@@ -703,18 +800,25 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
-	qr := false
+	// QR is the default on a TTY (scan beats copy-paste, and the
+	// enrollment secret stays in the fragment); --link-only opts
+	// out, --qr forces it (e.g. when stdout is redirected).
+	qr := stdinIsTTY()
 	replace := false
 	for _, a := range args {
-		if a == "--qr" && !qr {
+		if a == "--qr" {
 			qr = true
+			continue
+		}
+		if a == "--link-only" {
+			qr = false
 			continue
 		}
 		if a == "--replace" && !replace {
 			replace = true
 			continue
 		}
-		fmt.Fprintf(stderr, "rc: usage: rc pair [--qr] [--replace]\n")
+		fmt.Fprintf(stderr, "rc: usage: rc pair [--qr|--link-only] [--replace]\n")
 		return 2
 	}
 	client, err := newAdminClient(paths)

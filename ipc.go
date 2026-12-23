@@ -108,6 +108,7 @@ type metaRespMsg struct {
 	Cols           int    `json:"cols"`
 	Rows           int    `json:"rows"`
 	AttachedLocal  bool   `json:"attached_local"`
+	AttachedRemote int    `json:"attached_remote"` // additive within proto 1; older keepers omit (0)
 	ChildPID       int    `json:"child_pid"`
 	OutputSeq      uint64 `json:"output_seq,omitempty"`
 }

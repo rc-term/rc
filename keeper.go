@@ -1441,6 +1441,11 @@ func (k *keeper) handleMetaReq(c *kconn) {
 	k.mu.Lock()
 	resp.AttachedLocal = k.controller != nil
 	resp.ChildPID = k.meta.ChildPID
+	for c := range k.conns {
+		if c.role == "remote" {
+			resp.AttachedRemote++
+		}
+	}
 	k.mu.Unlock()
 	resp.OutputSeq = k.outputSeq.Load()
 	payload, _ := marshalFrame(resp)

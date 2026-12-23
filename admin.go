@@ -33,6 +33,22 @@ type AdminStatus struct {
 	PublicURL      string    `json:"public_url"`
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
+	DeviceName     string    `json:"device_name,omitempty"`
+	// UX status model (additive): per-session attach state, live
+	// E2EE client count/last handshake, managed-tunnel readiness.
+	Sessions          []AdminSessionStatus `json:"sessions,omitempty"`
+	E2EEClients       int                  `json:"e2ee_clients,omitempty"`
+	LastE2EEHandshake string               `json:"last_e2ee_handshake,omitempty"`
+	TunnelReady       bool                 `json:"tunnel_ready,omitempty"`
+}
+
+// AdminSessionStatus is one discovered session's human state for
+// status/dashboard rendering (no IDs beyond name/command).
+type AdminSessionStatus struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
+	Local   bool   `json:"local"`
+	Remote  bool   `json:"remote"`
 }
 
 type AdminSession struct {
@@ -83,23 +99,62 @@ func (d *Daemon) status() AdminStatus {
 		until = u.Format(time.RFC3339)
 	}
 	bundleVersion, _ := d.store.BundleVersions()
+	deviceName := ""
+	if devs := d.store.ListDevices(); len(devs) > 0 {
+		deviceName = devs[0].Name
+	}
+	// Per-session human state: metadata from List, live remote
+	// attach enriched per session with a short timeout (a dead
+	// keeper degrades to "unknown", never blocks status long).
+	var sessions []AdminSessionStatus
+	if d.backend != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if list, err := d.backend.List(ctx); err == nil {
+			for _, s := range list {
+				if len(sessions) >= 64 {
+					break
+				}
+				row := AdminSessionStatus{Name: s.Name, Command: s.Command, Local: s.Attached > 0}
+				mctx, mcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				if m, merr := d.backend.Meta(mctx, s.ID); merr == nil && m.AttachedRemote > 0 {
+					row.Remote = true
+				}
+				mcancel()
+				sessions = append(sessions, row)
+			}
+		}
+		cancel()
+	}
+	e2eeClients := 0
+	lastHandshake := ""
+	if d.e2ee != nil {
+		e2eeClients = d.e2ee.authedCount()
+		if t := d.e2ee.lastHandshakeAt(); !t.IsZero() {
+			lastHandshake = t.Format(time.RFC3339)
+		}
+	}
 	return AdminStatus{
-		Version:        Version,
-		PID:            os.Getpid(),
-		StartedAt:      started,
-		Listen:         d.cfg.Listen,
-		RequirePoP:     d.cfg.RequirePoP,
-		E2EEListen:     d.cfg.E2EEListen,
-		VerifierURL:    d.cfg.VerifierURL,
-		BundleVersion:  bundleVersion,
-		Exposed:        exposed,
-		ExposedUntil:   until,
-		ReadOnly:       exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
-		TunnelMode:     d.cfg.TunnelMode,
-		TunnelRunning:  d.tunnelRunning(),
-		PublicURL:      d.cfg.PublicURL,
-		SharedSessions: shares,
-		Devices:        devices,
+		Version:           Version,
+		PID:               os.Getpid(),
+		StartedAt:         started,
+		Listen:            d.cfg.Listen,
+		RequirePoP:        d.cfg.RequirePoP,
+		E2EEListen:        d.cfg.E2EEListen,
+		VerifierURL:       d.cfg.VerifierURL,
+		BundleVersion:     bundleVersion,
+		Exposed:           exposed,
+		ExposedUntil:      until,
+		ReadOnly:          exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
+		TunnelMode:        d.cfg.TunnelMode,
+		TunnelRunning:     d.tunnelRunning(),
+		PublicURL:         d.cfg.PublicURL,
+		SharedSessions:    shares,
+		Devices:           devices,
+		DeviceName:        deviceName,
+		Sessions:          sessions,
+		E2EEClients:       e2eeClients,
+		LastE2EEHandshake: lastHandshake,
+		TunnelReady:       d.tunnelReady.Load() && d.tunnelRunning(),
 	}
 }
 
@@ -512,6 +567,11 @@ func (d *Daemon) adminHandler() http.Handler {
 			if req.Enabled && ttl > 0 {
 				d.logger.Printf("direct exposure enable requested (ttl %s)", ttl)
 			}
+			deviceName := ""
+			devices := d.store.ListDevices()
+			if len(devices) > 0 {
+				deviceName = devices[0].Name
+			}
 			resp := struct {
 				Exposed      bool   `json:"exposed"`
 				ExposedUntil string `json:"exposed_until,omitempty"`
@@ -519,7 +579,9 @@ func (d *Daemon) adminHandler() http.Handler {
 				Tunnel       string `json:"tunnel,omitempty"`
 				PublicURL    string `json:"public_url,omitempty"`
 				VerifierURL  string `json:"verifier_url,omitempty"`
-			}{Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL}
+				Devices      int    `json:"devices"`
+				DeviceName   string `json:"device_name,omitempty"`
+			}{Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL, Devices: len(devices), DeviceName: deviceName}
 			// Report live gate state, not the request echo: a
 			// concurrent off/crash during tunnel readiness must
 			// not produce a stale ENABLED response.

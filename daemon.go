@@ -54,6 +54,7 @@ type Daemon struct {
 	// tunnelOpMu serializes start/stop transitions (lock order:
 	// tunnelOpMu before mu) so off/on can never overlap children.
 	tunnel        *managedTunnel
+	tunnelReady   atomic.Bool // local E2EE probe passed for the current managed tunnel
 	tunnelOpMu    sync.Mutex
 	tunnelStateMu sync.Mutex // serializes tunnel.json write/clear
 	stopping      bool       // set by Stop under mu; rejects new exposure
@@ -564,7 +565,7 @@ func (s *gateState) applyExposure(enabled bool, gen uint64, deadline time.Time, 
 // explicit --ttl lasts defaultExposeTTL, and no window may exceed
 // maxExposeTTL. There is no indefinite-exposure path.
 const (
-	defaultExposeTTL = 4 * time.Hour
+	defaultExposeTTL = 24 * time.Hour
 	maxExposeTTL     = 24 * time.Hour
 )
 

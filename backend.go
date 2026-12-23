@@ -36,6 +36,7 @@ type backendSession struct {
 	BracketedPaste bool
 	Created        int64
 	Attached       int
+	AttachedRemote int
 	Windows        int
 	Command        string
 	Cwd            string

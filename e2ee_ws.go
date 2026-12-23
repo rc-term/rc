@@ -20,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/flynn/noise"
+	"sync/atomic"
 )
 
 const (
@@ -41,9 +42,23 @@ type E2EEServer struct {
 	publicHost     string
 	pending        chan struct{}
 	authed         chan struct{}
+	lastHandshake  atomic.Int64 // unix nano of last authenticated handshake
 	// readIdleDur overrides the keepalive ping interval when >0
 	// (tests); zero uses e2eeReadIdleTimeout.
 	readIdleDur time.Duration
+}
+
+// authedCount reports currently authenticated E2EE connections.
+func (e *E2EEServer) authedCount() int { return cap(e.authed) - len(e.authed) }
+
+// lastHandshakeAt returns the last successful authenticated
+// handshake time, or the zero time if none yet.
+func (e *E2EEServer) lastHandshakeAt() time.Time {
+	n := e.lastHandshake.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
 
 func (e *E2EEServer) readIdleTimeout() time.Duration {
@@ -275,6 +290,7 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	// release the pending handshake slot.
 	select {
 	case e.authed <- struct{}{}:
+		e.lastHandshake.Store(time.Now().UnixNano())
 		defer func() { <-e.authed }()
 		releasePending()
 	default:
