@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,6 +413,89 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	return 1
 }
 
+// detachCSIWidth reports whether data (starting at ESC) is a
+// terminal encoding of Ctrl+\\ other than the raw 0x1c byte:
+// kitty CSI-u (ESC[92;<mod>u) or xterm modifyOtherKeys
+// (ESC[27;<mod>;92~) with the ctrl modifier bit set. Returns
+// (width, true) on a match, (>0, false) when data is a possible
+// prefix split across chunks (caller holds it as pending), and
+// (0, false) when it is not a detach sequence.
+func detachCSIWidth(data []byte) (int, bool) {
+	if len(data) < 3 || data[1] != '[' {
+		return 0, false
+	}
+	// Parameter bytes are 0x30-0x3f (digits, semicolons, ...); the
+	// final byte is 0x40-0x7e. These forms are short; anything
+	// longer is not ours.
+	end := -1
+	for i := 2; i < len(data) && i <= 14; i++ {
+		if data[i] >= 0x40 && data[i] <= 0x7e {
+			end = i
+			break
+		}
+		if data[i] < 0x30 || data[i] > 0x3f {
+			return 0, false
+		}
+	}
+	if end < 0 {
+		if len(data) > 14 {
+			return 0, false
+		}
+		if detachCSIPrefixPossible(string(data[2:])) {
+			return 1, false
+		}
+		return 0, false
+	}
+	params := strings.Split(string(data[2:end]), ";")
+	ctrl := func(mod int) bool { return mod >= 2 && (mod-1)&4 != 0 }
+	switch data[end] {
+	case 'u': // kitty: ESC[<key>;<mod>u
+		if len(params) == 2 && params[0] == "92" {
+			if mod, err := strconv.Atoi(params[1]); err == nil && ctrl(mod) {
+				return end + 1, true
+			}
+		}
+	case '~': // modifyOtherKeys: ESC[27;<mod>;<key>~
+		if len(params) == 3 && params[0] == "27" && params[2] == "92" {
+			if mod, err := strconv.Atoi(params[1]); err == nil && ctrl(mod) {
+				return end + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// detachCSIPrefixPossible reports whether p (CSI parameter bytes
+// seen so far, no final byte yet) could still grow into a detach
+// sequence: a prefix of "92"/"92;<mod>" or "27"/"27;<mod>;92".
+func detachCSIPrefixPossible(p string) bool {
+	digits := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if p == "" || strings.HasPrefix("92", p) || strings.HasPrefix("27", p) {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(p, "92;"); ok {
+		return digits(rest)
+	}
+	if rest, ok := strings.CutPrefix(p, "27;"); ok {
+		mod, tail, hasTail := strings.Cut(rest, ";")
+		if !digits(mod) {
+			return false
+		}
+		if !hasTail {
+			return true
+		}
+		return strings.HasPrefix("92", tail)
+	}
+	return false
+}
+
 func (s *detachScanner) flushPending() []byte {
 	out := s.pending
 	s.pending = nil
@@ -441,6 +525,19 @@ func (s *detachScanner) feed(chunk []byte, canDetach bool) (forward []byte, deta
 		if !s.inPaste && canDetach && data[i] == detachKeyByte {
 			s.pending = nil
 			return data[:i], true
+		}
+		if !s.inPaste && canDetach && data[i] == 0x1b {
+			// Kitty/modifyOtherKeys terminals encode Ctrl+\ as a
+			// CSI sequence (ESC[92;<mod>u or ESC[27;<mod>;92~), not
+			// the raw 0x1c byte. Recognize both forms; a possible
+			// prefix split across chunks is held as pending.
+			if n, done := detachCSIWidth(data[i:]); done {
+				s.pending = nil
+				return data[:i], true
+			} else if n > 0 {
+				s.pending = append([]byte{}, data[i:]...)
+				return data[:i], false
+			}
 		}
 		if data[i] == 0x1b {
 			if len(data)-i >= len(marker) {

@@ -288,6 +288,44 @@ func TestDetachScanner(t *testing.T) {
 	if _, d := s3.feed([]byte("a\x1cb"), false); d {
 		t.Fatal("detach without TTY mode")
 	}
+	// Kitty CSI-u encoding of Ctrl+\\ (ESC[92;5u) detaches; plain
+	// backslash (ESC[92u) is ordinary input and is forwarded.
+	s4 := &detachScanner{}
+	fwd, detach = s4.feed([]byte("a\x1b[92;5ub"), true)
+	if !detach || string(fwd) != "a" {
+		t.Fatalf("kitty Ctrl+\\ detach: fwd=%q detach=%v", fwd, detach)
+	}
+	s5 := &detachScanner{}
+	fwd, detach = s5.feed([]byte("\x1b[92u"), true)
+	if detach || string(fwd) != "\x1b[92u" {
+		t.Fatalf("plain backslash CSI-u forwarded: fwd=%q detach=%v", fwd, detach)
+	}
+	// modifyOtherKeys form (ESC[27;<mod>;92~) with ctrl detaches;
+	// ctrl+shift (mod 6) too.
+	s6 := &detachScanner{}
+	if _, detach = s6.feed([]byte("\x1b[27;5;92~"), true); !detach {
+		t.Fatal("modifyOtherKeys Ctrl+\\ did not detach")
+	}
+	s7 := &detachScanner{}
+	if _, detach = s7.feed([]byte("\x1b[92;6u"), true); !detach {
+		t.Fatal("kitty Ctrl+Shift+\\ did not detach")
+	}
+	// Split CSI-u across chunks: held as pending, detaches on completion.
+	s8 := &detachScanner{}
+	f1, d1 = s8.feed([]byte("x\x1b[9"), true)
+	if d1 || string(f1) != "x" {
+		t.Fatalf("split CSI-u first chunk: %q %v", f1, d1)
+	}
+	_, d2 = s8.feed([]byte("2;5u"), true)
+	if !d2 {
+		t.Fatal("split kitty Ctrl+\\ did not detach on completion")
+	}
+	// Kitty Ctrl+\\ inside bracketed paste stays literal.
+	s9 := &detachScanner{}
+	fwd, detach = s9.feed([]byte("\x1b[200~\x1b[92;5u\x1b[201~"), true)
+	if detach || !strings.Contains(string(fwd), "\x1b[92;5u") {
+		t.Fatalf("kitty detach inside paste: fwd=%q detach=%v", fwd, detach)
+	}
 }
 
 func TestResolveSelector(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -320,7 +321,8 @@ func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrated load: %v", err)
 	}
-	out, _, err := configureSetupE2EEFull(cfg, "https://verifier.example.com", "https://rc.example.com", "", setupE2EEOpts{TunnelMode: "external"})
+	listen := "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	out, _, err := configureSetupE2EEFull(cfg, "https://verifier.example.com", "https://rc.example.com", listen, setupE2EEOpts{TunnelMode: "external"})
 	if err != nil {
 		t.Fatalf("configureSetupE2EEFull: %v", err)
 	}
@@ -334,7 +336,7 @@ func TestUpgradeLegacyInstallEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Idempotent second setup run.
-	out2, _, err := configureSetupE2EEFull(out, "https://verifier.example.com", "https://rc.example.com", "", setupE2EEOpts{TunnelMode: "external"})
+	out2, _, err := configureSetupE2EEFull(out, "https://verifier.example.com", "https://rc.example.com", listen, setupE2EEOpts{TunnelMode: "external"})
 	if err != nil {
 		t.Fatalf("second setup: %v", err)
 	}
