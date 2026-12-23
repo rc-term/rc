@@ -45,6 +45,7 @@ type keeper struct {
 	ringHead    int
 	ringLen     int
 	ringWrapped bool
+	ringHold    []byte // incomplete escape tail held out of the ring across chunks
 	childExited bool
 	exitCodeVal int
 	outputSeq   atomic.Uint64 // incremented per drained output chunk
@@ -623,7 +624,8 @@ func (k *keeper) ringSnapshotLocked() []byte {
 // the replay ring: replaying them verbatim to a later local
 // terminal makes it answer stale queries into the child's stdin.
 // Live fanout is NOT stripped. Incomplete sequences at chunk
-// boundaries pass through unchanged (documented residual).
+// boundaries are held out of the ring by ringAppendChunkLocked, so
+// only complete bytes reach this function from the ring path.
 func stripTerminalQueries(data []byte) []byte {
 	// IndexByte (not ContainsRune): 0xc2 is a raw lead byte here,
 	// not the rune U+00C2.
@@ -799,9 +801,134 @@ func stripTerminalQueries(data []byte) []byte {
 	}
 	return out
 }
+
+// ringAppendChunkLocked appends one drained chunk to the replay
+// ring, holding back an incomplete escape sequence at the chunk
+// boundary (prepended to the next chunk) so a terminal query split
+// across reads never enters the ring verbatim: replaying it to a
+// later local terminal makes that terminal answer a stale query
+// into the child's stdin. ringMu must be held.
+func (k *keeper) ringAppendChunkLocked(chunk []byte) {
+	data := chunk
+	if len(k.ringHold) > 0 {
+		data = append(append([]byte{}, k.ringHold...), chunk...)
+		k.ringHold = nil
+	}
+	complete, tail := splitIncompleteEscape(data)
+	if len(tail) > 4096 {
+		// Pathological unterminated run: flush rather than hold
+		// unbounded state (bounded by the ring cap anyway).
+		complete, tail = data, nil
+	}
+	k.ringHold = append([]byte{}, tail...)
+	if len(complete) > 0 {
+		k.ringAppendLocked(stripTerminalQueries(complete))
+	}
+}
+
+// splitIncompleteEscape splits data at the start of the first
+// escape sequence that does not terminate within data (CSI without
+// a final byte, unterminated OSC/DCS/APC/PM/SOS string, trailing
+// ESC or C2). Aborted sequences (interrupted by a new ESC or an
+// out-of-range byte) count as complete, mirroring
+// stripTerminalQueries.
+func splitIncompleteEscape(data []byte) (complete, tail []byte) {
+	for i := 0; i < len(data); {
+		b := data[i]
+		var intro int // bytes of introducer consumed
+		var kind byte
+		switch {
+		case b == 0x1b:
+			if i+1 >= len(data) {
+				return data[:i], data[i:]
+			}
+			intro = 2
+			kind = data[i+1]
+		case b == 0xc2:
+			if i+1 >= len(data) {
+				return data[:i], data[i:]
+			}
+			switch data[i+1] {
+			case 0x9b:
+				intro, kind = 2, '['
+			case 0x9d:
+				intro, kind = 2, ']'
+			case 0x90:
+				intro, kind = 2, 'P'
+			case 0x98:
+				intro, kind = 2, 'X'
+			case 0x9e:
+				intro, kind = 2, '^'
+			case 0x9f:
+				intro, kind = 2, '_'
+			default:
+				i++
+				continue
+			}
+		default:
+			i++
+			continue
+		}
+		switch kind {
+		case '[': // CSI
+			j := i + intro
+			for j < len(data) && data[j] >= 0x20 && data[j] <= 0x3f {
+				j++
+			}
+			if j >= len(data) {
+				return data[:i], data[i:]
+			}
+			i = j + 1 // final byte, or abort byte: sequence ended
+		case ']', 'P', 'X', '^', '_': // string sequences until ST
+			j := i + intro
+			terminated := false
+			for j < len(data) {
+				if data[j] == 0x07 && kind == ']' {
+					j++
+					terminated = true
+					break
+				}
+				if data[j] == 0x1b {
+					if j+1 >= len(data) {
+						return data[:i], data[i:]
+					}
+					if data[j+1] == '\\' {
+						j += 2
+						terminated = true
+					}
+					break // ST or aborted by a new escape
+				}
+				if data[j] == 0xc2 && j+1 < len(data) && data[j+1] == 0x9c {
+					j += 2
+					terminated = true
+					break
+				}
+				j++
+			}
+			if !terminated && j >= len(data) {
+				return data[:i], data[i:]
+			}
+			if j < i+intro {
+				j = i + intro
+			}
+			i = j
+		default: // ESC + intermediates + final, or C1 two-byte form
+			j := i + intro
+			for j < len(data) && data[j] >= 0x20 && data[j] <= 0x2f {
+				j++
+			}
+			if j >= len(data) {
+				return data[:i], data[i:]
+			}
+			i = j + 1
+		}
+	}
+	return data, nil
+}
+
 func (k *keeper) fanoutOutput(chunk []byte) {
 	k.ringMu.Lock()
-	k.ringAppendLocked(stripTerminalQueries(chunk))
+	k.ringAppendChunkLocked(chunk)
 	k.mu.Lock()
 	// Only the current controller receives live output: a stolen
 	// (not yet closed) predecessor must not keep streaming.

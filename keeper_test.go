@@ -677,6 +677,49 @@ func TestStripTerminalQueries(t *testing.T) {
 
 // Regression: snapshot frames always fit the IPC payload limit even
 // for escape-dense content whose JSON encoding inflates raw bytes.
+func TestRingAppendHoldsSplitQueries(t *testing.T) {
+	// A terminal query split across drain chunks must never enter
+	// the replay ring verbatim: replaying the fragment to a later
+	// local terminal makes it answer a stale query into the
+	// child's stdin (junk text in the child's input line).
+	k := &keeper{ring: make([]byte, keeperRingCap)}
+	snap := func() string {
+		k.ringMu.Lock()
+		defer k.ringMu.Unlock()
+		return string(k.ringSnapshotLocked())
+	}
+	feed := func(s string) {
+		k.ringMu.Lock()
+		k.ringAppendChunkLocked([]byte(s))
+		k.ringMu.Unlock()
+	}
+	// CPR query ESC[6n split across chunks: held, then stripped
+	// once complete; surrounding text preserved.
+	feed("hello\x1b[6")
+	if got := snap(); got != "hello" {
+		t.Fatalf("after partial query: ring=%q, want %q (fragment held out)", got, "hello")
+	}
+	feed("nworld")
+	if got := snap(); got != "helloworld" {
+		t.Fatalf("after completed query: ring=%q, want %q", got, "helloworld")
+	}
+	// OSC color query split across chunks.
+	feed("A\x1b]11;?\x07B")
+	if got := snap(); !strings.HasSuffix(got, "AB") {
+		t.Fatalf("osc query strip: ring=%q, want suffix AB", got)
+	}
+	feed("C\x1b]11;rgb:00/00/00\x07D")
+	if got := snap(); !strings.HasSuffix(got, "C\x1b]11;rgb:00/00/00\x07D") {
+		t.Fatalf("non-query OSC must be kept verbatim: ring=%q", got)
+	}
+	// Non-query split sequence (SGR color) survives intact.
+	feed("E\x1b[38;5;")
+	feed("196mF")
+	if got := snap(); !strings.HasSuffix(got, "E\x1b[38;5;196mF") {
+		t.Fatalf("split SGR: ring=%q, want suffix intact sequence", got)
+	}
+}
+
 func TestKeeperSnapshotFrameFitsLimit(t *testing.T) {
 	k := &keeper{vt: NewVT(200, 50)}
 	// Newline-separated '<' characters: each survives to the
