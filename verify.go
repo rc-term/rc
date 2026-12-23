@@ -22,6 +22,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/flynn/noise"
+	"syscall"
 )
 
 // `rc verify` — evidence-graded E2EE verification. PASS is printed
@@ -76,15 +77,21 @@ func runVerify(paths Paths, stdout io.Writer) (string, bool) {
 		fmt.Fprintln(stdout)
 	}
 	fmt.Fprintln(stdout, "────────────────────────────────────────")
+	anyFail := false
+	for _, c := range checks {
+		if c.Status == verifyFail {
+			anyFail = true
+		}
+	}
 	summary := "E2EE NOT VERIFIED (see failures)"
-	if aPassed {
+	if aPassed && !anyFail {
 		summary = "E2EE VERIFIED — local protocol (Level A); tunnel/device items as listed"
 	}
 	fmt.Fprintf(stdout, "Result: %s\n", summary)
 	fmt.Fprintln(stdout, "Scope: synthetic canaries only; no terminal content is used or logged.")
 	fmt.Fprintln(stdout, "Trust: the verifier origin (GitHub Pages) must deliver an honest bootstrap;")
 	fmt.Fprintln(stdout, "a compromised endpoint or bootstrap is outside what transport E2EE proves.")
-	return summary, aPassed
+	return summary, aPassed && !anyFail
 }
 
 // verifyStubBackend is a minimal in-memory Backend for the isolated
@@ -158,6 +165,9 @@ func verifyMacIdentity(paths Paths) ed25519.PrivateKey {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return nil // fail closed on loose/corrupt identity, like the loader
 	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		return nil
+	}
 	data, err := os.ReadFile(paths.MacIdentity)
 	if err != nil || len(data) != ed25519.PrivateKeySize {
 		return nil
@@ -207,7 +217,7 @@ func verifyLevelA(paths Paths) ([]verifyCheck, bool) {
 	defer iso.close()
 
 	// Bundle signature self-consistency with the (real or temp) key.
-	if _, ok := iso.checkBundleSignature(); ok {
+	if iso.checkBundleSignature() {
 		add("Signed application bundle", verifyPass, "manifest signature + SHA-256 verified")
 	} else {
 		add("Signed application bundle", verifyFail, "manifest signature/SHA mismatch")
@@ -368,12 +378,14 @@ func setupVerifyIsolated(paths Paths, realMacPriv ed25519.PrivateKey) (*verifyIs
 	pub := newBundlePublisher(macPriv, store)
 	ver, err := pub.ensurePublished()
 	if err != nil {
+		web.Close()
 		return fail(err)
 	}
 	iso.pub = pub
 	iso.bundleVer = ver
 	e2eeSrv, err := NewE2EEServer(web, pub, macPriv, cfg)
 	if err != nil {
+		web.Close()
 		return fail(err)
 	}
 	iso.srv = httptest.NewServer(e2eeSrv.Handler())
@@ -381,24 +393,24 @@ func setupVerifyIsolated(paths Paths, realMacPriv ed25519.PrivateKey) (*verifyIs
 	return iso, nil
 }
 
-func (v *verifyIsolated) checkBundleSignature() (bool, bool) {
+func (v *verifyIsolated) checkBundleSignature() bool {
 	raw, err := v.pub.manifestJSON()
 	if err != nil {
-		return false, false
+		return false
 	}
 	var man bundleManifest
 	if err := json.Unmarshal(raw, &man); err != nil {
-		return false, false
+		return false
 	}
 	if man.SHA256 != v.pub.appSHA256Hex() {
-		return false, false
+		return false
 	}
 	sig, err := base64.StdEncoding.DecodeString(man.Sig)
 	if err != nil {
-		return false, false
+		return false
 	}
 	canonical := bundleManifestCanonical(man.Version, man.ExpiresUnix, man.SHA256)
-	return ed25519.Verify(v.macPub, []byte(canonical), sig), true
+	return ed25519.Verify(v.macPub, []byte(canonical), sig)
 }
 
 // ---- Go E2EE client (production protocol construction) ----
@@ -605,45 +617,27 @@ func verifyLevelB(paths Paths) []verifyCheck {
 	}
 	var checks []verifyCheck
 	macPriv := verifyMacIdentity(paths)
-	// Manifest through the real edge: reachability + bundle sig.
-	macPubOK := macPriv != nil
-	manOK := false
-	manDetail := "manifest fetch failed"
-	if macPubOK && cfg.PublicURL != "" {
-		client := &http.Client{Timeout: 6 * time.Second}
-		url := strings.TrimRight(cfg.PublicURL, "/") + "/bundle/manifest.json"
-		resp, err := client.Get(url)
-		if err == nil && resp.StatusCode == http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			var man bundleManifest
-			if json.Unmarshal(body, &man) == nil {
-				pub := macPriv.Public().(ed25519.PublicKey)
-				sig, derr := base64.StdEncoding.DecodeString(man.Sig)
-				embedded := newBundlePublisher(macPriv, nil)
-				if derr == nil && man.SHA256 == embedded.appSHA256Hex() &&
-					ed25519.Verify(pub, []byte(bundleManifestCanonical(man.Version, man.ExpiresUnix, man.SHA256)), sig) {
-					manOK = true
-					manDetail = "signed bundle verified through the edge"
-				}
-			}
-		} else if err != nil {
-			manDetail = "edge unreachable: " + err.Error()
-		}
-	}
-	if macPubOK && manOK {
-		checks = append(checks, verifyCheck{Name: "Tunnel endpoint (public URL)", Status: verifyPass, Detail: manDetail})
+	if macPriv == nil {
+		checks = append(checks, verifyCheck{Name: "Tunnel endpoint (public URL)", Status: verifyNotTested, Detail: "no Mac identity to verify the served bundle against"})
+	} else if cfg.PublicURL == "" || !strings.HasPrefix(cfg.PublicURL, "https://") {
+		checks = append(checks, verifyCheck{Name: "Tunnel endpoint (public URL)", Status: verifyNotTested, Detail: "public_url is not an https URL"})
+	} else if ok, detail := verifyEdgeManifest(cfg.PublicURL, macPriv); ok {
+		checks = append(checks, verifyCheck{Name: "Tunnel endpoint (public URL)", Status: verifyPass, Detail: detail})
 	} else {
-		checks = append(checks, verifyCheck{Name: "Tunnel endpoint (public URL)", Status: verifyFail, Detail: manDetail})
+		checks = append(checks, verifyCheck{Name: "Tunnel endpoint (public URL)", Status: verifyFail, Detail: detail})
 	}
-	// Unauthenticated handshake through the edge must not authenticate.
-	if cfg.PublicURL != "" && strings.HasPrefix(cfg.PublicURL, "https://") {
+	if macPriv != nil && cfg.PublicURL != "" && strings.HasPrefix(cfg.PublicURL, "https://") {
 		wsURL := "wss://" + strings.TrimPrefix(strings.TrimRight(cfg.PublicURL, "/"), "https://") + "/ws"
-		if err := verifyEdgeRejectsUnknown(wsURL); err != nil {
-			checks = append(checks, verifyCheck{Name: "Edge rejects unknown clients", Status: verifyFail, Detail: err.Error()})
-		} else {
-			checks = append(checks, verifyCheck{Name: "Edge rejects unknown clients", Status: verifyPass, Detail: "no channel without enrolled key"})
+		switch state, detail := verifyEdgeRejectsUnknown(wsURL, macPriv.Public().(ed25519.PublicKey)); state {
+		case "rejected":
+			checks = append(checks, verifyCheck{Name: "Edge rejects unknown clients", Status: verifyPass, Detail: detail})
+		case "accepted":
+			checks = append(checks, verifyCheck{Name: "Edge rejects unknown clients", Status: verifyFail, Detail: detail})
+		default:
+			checks = append(checks, verifyCheck{Name: "Edge rejects unknown clients", Status: verifyNotTested, Detail: detail})
 		}
+	} else {
+		checks = append(checks, verifyCheck{Name: "Edge rejects unknown clients", Status: verifyNotTested, Detail: "public https URL unavailable"})
 	}
 	checks = append(checks, verifyCheck{
 		Name:   "RC <-> cloudflared boundary canary",
@@ -653,36 +647,140 @@ func verifyLevelB(paths Paths) []verifyCheck {
 	return checks
 }
 
-// verifyEdgeRejectsUnknown dials the public WS endpoint, completes
-// flight 1/2, sends a garbage flight-3 and requires that no ready
-// frame (or any readable plaintext response) comes back.
-func verifyEdgeRejectsUnknown(wsURL string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+// verifyEdgeManifest fetches the manifest AND app.js through the
+// public edge (no redirects) and verifies expiry, SHA-256 against
+// the embedded bundle, and the Ed25519 signature with the pinned
+// Mac public key.
+func verifyEdgeManifest(publicURL string, macPriv ed25519.PrivateKey) (bool, string) {
+	base := strings.TrimRight(publicURL, "/")
+	client := &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	fetch := func(p string) ([]byte, error) {
+		resp, err := client.Get(base + p)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("%s: HTTP %d", p, resp.StatusCode)
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	}
+	manBytes, err := fetch("/bundle/manifest.json")
+	if err != nil {
+		return false, "manifest fetch through edge failed: " + err.Error()
+	}
+	var man bundleManifest
+	if err := json.Unmarshal(manBytes, &man); err != nil {
+		return false, "manifest malformed: " + err.Error()
+	}
+	if man.App != bundleAppName || man.Version < 1 {
+		return false, "manifest app/version unexpected"
+	}
+	if man.ExpiresUnix <= time.Now().Unix() {
+		return false, "served manifest expired"
+	}
+	embedded := newBundlePublisher(macPriv, nil)
+	if man.SHA256 != embedded.appSHA256Hex() {
+		return false, "served bundle SHA-256 != embedded bundle"
+	}
+	sig, err := base64.StdEncoding.DecodeString(man.Sig)
+	if err != nil {
+		return false, "manifest signature undecodable"
+	}
+	pub := macPriv.Public().(ed25519.PublicKey)
+	if !ed25519.Verify(pub, []byte(bundleManifestCanonical(man.Version, man.ExpiresUnix, man.SHA256)), sig) {
+		return false, "served manifest signature invalid"
+	}
+	appBytes, err := fetch("/bundle/" + bundleAppName)
+	if err != nil {
+		return false, "app.js fetch through edge failed: " + err.Error()
+	}
+	sum := sha256.Sum256(appBytes)
+	if base64.StdEncoding.EncodeToString(sum[:]) != man.SHA256 {
+		return false, "served app.js SHA-256 mismatch"
+	}
+	return true, "signed bundle verified through the edge (manifest + app.js)"
+}
+
+// verifyEdgeRejectsUnknown performs a real Noise NN handshake
+// through the edge with an unknown (freshly generated) device key
+// and requires the server to close without a ready frame.
+// Returns "rejected" | "accepted" | "inconclusive" (timeouts and
+// transport anomalies are inconclusive, never a pass).
+func verifyEdgeRejectsUnknown(wsURL string, macPub ed25519.PublicKey) (string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, wsURL, nil)
 	if err != nil {
-		return fmt.Errorf("dial failed: %w", err)
+		if ctx.Err() != nil {
+			return "inconclusive", "edge dial timed out"
+		}
+		return "inconclusive", "edge dial failed: " + err.Error()
 	}
 	defer ws.CloseNow()
-	eph := make([]byte, 32)
-	if _, err := rand.Read(eph); err != nil {
-		return err
+	cs := noise.NewCipherSuite(noise.DH25519, noise.CipherAESGCM, noise.HashSHA256)
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite: cs, Pattern: noise.HandshakeNN, Initiator: true,
+		Prologue: e2eePrologue(macPub),
+	})
+	if err != nil {
+		return "inconclusive", err.Error()
 	}
-	if err := ws.Write(ctx, websocket.MessageBinary, eph); err != nil {
-		return err
+	flight1, _, _, err := hs.WriteMessage(nil, nil)
+	if err != nil {
+		return "inconclusive", err.Error()
+	}
+	hB := append([]byte{}, hs.ChannelBinding()...)
+	if err := ws.Write(ctx, websocket.MessageBinary, flight1); err != nil {
+		return "inconclusive", "flight1 write: " + err.Error()
+	}
+	_, flight2, err := ws.Read(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "inconclusive", "flight2 read timed out"
+		}
+		return "rejected", "server closed handshake for unknown client"
+	}
+	if len(flight2) < 32 {
+		return "inconclusive", "flight2 malformed"
+	}
+	payload, iSend, _, err := hs.ReadMessage(nil, flight2)
+	if err != nil {
+		return "inconclusive", "flight2 rejected locally: " + err.Error()
+	}
+	hPre2 := sha256.Sum256(append(append([]byte{}, hB...), flight2[:32]...))
+	if !ed25519.Verify(macPub, e2eeMacSigDigest(hPre2[:]), payload) {
+		return "accepted", "edge endpoint is not the pinned Mac (signature mismatch)"
+	}
+	hFinal := hs.ChannelBinding()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "inconclusive", err.Error()
+	}
+	frame := flight3Auth{DeviceID: "verify-unknown-device", BundleVersion: 1}
+	r, s, serr := ecdsa.Sign(rand.Reader, priv, e2eeDevSigDigest(hFinal, 1))
+	if serr != nil {
+		return "inconclusive", serr.Error()
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	frame.Sig = base64.RawURLEncoding.EncodeToString(sig)
+	plain3, _ := json.Marshal(frame)
+	ct3, err := iSend.Encrypt(nil, nil, plain3)
+	if err != nil {
+		return "inconclusive", err.Error()
+	}
+	if err := ws.Write(ctx, websocket.MessageBinary, ct3); err != nil {
+		return "rejected", "server closed on unknown-device flight3"
 	}
 	if _, _, err := ws.Read(ctx); err != nil {
-		return nil // server dropped pre-auth garbage: rejected
+		if ctx.Err() != nil {
+			return "inconclusive", "no response within timeout (cannot confirm rejection)"
+		}
+		return "rejected", "unknown device rejected after flight3"
 	}
-	garbage := make([]byte, 48)
-	_, _ = rand.Read(garbage)
-	if err := ws.Write(ctx, websocket.MessageBinary, garbage); err != nil {
-		return nil
-	}
-	if _, _, err := ws.Read(ctx); err != nil {
-		return nil
-	}
-	return fmt.Errorf("unknown client was not rejected")
+	return "accepted", "unknown device reached an authenticated channel"
 }
 
 // ---- Level C: physical device observation ----
@@ -718,6 +816,17 @@ func (v *verifyIsolated) checkUnauthorized() error {
 	if err == nil {
 		c.close()
 		return fmt.Errorf("unknown device reached authenticated ready")
+	}
+	// Enrolled device ID but signed by a different key: ECDSA
+	// verification against the enrolled SPKI must reject.
+	priv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	c2, err := dialVerifyClient(v.wsURL, v.macPub, priv2, v.deviceID, v.bundleVer)
+	if err == nil {
+		c2.close()
+		return fmt.Errorf("enrolled device ID with wrong key reached authenticated ready")
 	}
 	return nil
 }

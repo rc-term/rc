@@ -329,6 +329,7 @@ func (d *Daemon) startTunnelLocked(gen uint64) (*managedTunnel, error) {
 	// Bound Wait() if a grandchild inherits the output pipes and
 	// keeps them open after cloudflared itself exits.
 	cmd.WaitDelay = time.Second
+	d.tunnelReady.Store(false)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start cloudflared: %w", err)
 	}
@@ -418,6 +419,7 @@ func (d *Daemon) watchTunnel(mt *managedTunnel) {
 		return
 	}
 	d.tunnel = nil
+	d.tunnelReady.Store(false)
 	d.setExposureLocked(false, 0, false)
 	d.mu.Unlock()
 	d.clearTunnelState(mt.pid, mt.token)
@@ -448,10 +450,10 @@ func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
 			go d.probePublicURLAsync()
 			d.mu.Lock()
 			ok := d.exposeGen == gen && d.tunnel == mt && mt.alive() && !(d.ctx != nil && d.ctx.Err() != nil)
-			d.mu.Unlock()
 			if ok {
 				d.tunnelReady.Store(true)
 			}
+			d.mu.Unlock()
 			if !ok {
 				return fmt.Errorf("exposure superseded during tunnel startup")
 			}

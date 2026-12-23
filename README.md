@@ -77,6 +77,7 @@ needed, create/reuse the tunnel, DNS route) and writes the
 config; remote exposure stays **off** until you turn it on:
 
 ```sh
+rc restart       # pick up the new config if the daemon is already running
 rc on            # starts daemon if needed + tunnel, verifies it, 24h TTL default
 rc pair          # scan the QR from iPhone, Add to Home Screen
 rc verify        # optional: evidence report (local crypto / tunnel / phone)

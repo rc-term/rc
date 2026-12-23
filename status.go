@@ -46,7 +46,7 @@ func humanStatus(st AdminStatus, now time.Time) statusView {
 			v.RemoteState = "DEGRADED"
 		}
 	}
-	if until := parseStatusTime(st.ExposedUntil); st.Exposed && !until.IsZero() {
+	if until := parseStatusTime(st.ExposedUntil); st.Exposed && !until.IsZero() && until.After(now) {
 		v.ExpiresIn = formatRemaining(until, now)
 	}
 	// Tunnel (managed: process + local probe; external: not observable).
@@ -56,7 +56,7 @@ func humanStatus(st AdminStatus, now time.Time) statusView {
 		case !st.TunnelRunning:
 			v.TunnelState = "Stopped"
 		case st.TunnelReady:
-			v.TunnelState = "Connected (local probe OK)"
+			v.TunnelState = "Running (local probe OK)"
 		default:
 			v.TunnelState = "Starting…"
 		}
@@ -85,6 +85,8 @@ func humanStatus(st AdminStatus, now time.Time) statusView {
 	}
 	// Device (single-owner policy: max 1).
 	switch {
+	case st.Devices <= 0 && st.ExpiredDevices > 0:
+		v.DeviceState = "expired — re-pair with: rc pair"
 	case st.Devices <= 0:
 		v.DeviceState = "none paired"
 	case st.DeviceName != "":
@@ -159,9 +161,22 @@ func (v statusView) summaryLine() string {
 	default:
 		parts = append(parts, "remote OFF")
 	}
-	parts = append(parts, "tunnel "+strings.ToLower(strings.Fields(v.TunnelState)[0]))
+	switch v.TunnelState {
+	case "Running (local probe OK)":
+		parts = append(parts, "tunnel running")
+	case "Starting…":
+		parts = append(parts, "tunnel starting")
+	case "Stopped":
+		parts = append(parts, "tunnel stopped")
+	case "Not configured":
+		parts = append(parts, "tunnel not configured")
+	case "External (owner-run, not monitored)":
+		parts = append(parts, "tunnel external")
+	default:
+		parts = append(parts, "tunnel —")
+	}
 	if v.ClientState == "Connected" {
-		parts = append(parts, "phone connected")
+		parts = append(parts, "client connected")
 	}
 	parts = append(parts, fmt.Sprintf("%d session(s) running", v.RunningCount))
 	return strings.Join(parts, " · ")

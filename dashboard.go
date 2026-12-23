@@ -46,6 +46,11 @@ type dashboard struct {
 	out             io.Writer
 	useColor        bool
 	termRaw         bool
+	termFile        *os.File
+	origTermios     *syscall.Termios
+	rawMode         *syscall.Termios
+	messageAt       time.Time
+	pendingAt       time.Time
 	mode            dashMode
 	selected        int
 	prompt          []rune
@@ -97,6 +102,11 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 	}
 	if raw {
 		d.termRaw = true
+		d.termFile = termFile
+		d.origTermios = tio
+		rm := *tio
+		termMakeRaw(&rm)
+		d.rawMode = &rm
 		fmt.Fprint(stdout, "\x1b[?1049h\x1b[?25l")
 	}
 	restore := func() {
@@ -112,6 +122,8 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 	defer signal.Stop(sigCh)
 
 	reads := make(chan readRes, 4)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -122,7 +134,7 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 			}
 			select {
 			case reads <- readRes{cp, rerr}:
-			case <-sigCh:
+			case <-done:
 				return
 			}
 			if rerr != nil {
@@ -141,6 +153,14 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 		case <-sigCh:
 			return dashNone, "", 0
 		case <-ticker.C:
+			if len(d.pending) == 1 && d.pending[0] == 0x1b && time.Since(d.pendingAt) > 100*time.Millisecond {
+				d.pending = nil
+				d.mode = dashNormal
+				d.prompt = d.prompt[:0]
+			}
+			if d.message != "" && !d.messageAt.IsZero() && time.Since(d.messageAt) > 10*time.Second {
+				d.message = ""
+			}
 			st, daemonOK = fetchDashStatus(paths)
 			d.clampSelection(st)
 			d.render(st, daemonOK)
@@ -148,7 +168,7 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 			if !open || r.err != nil {
 				return dashNone, "", 0
 			}
-			act, arg := d.handleKeys(r.data, st, daemonOK)
+			act, arg, dirty := d.handleKeys(r.data, st, daemonOK)
 			if arg == "\x00quit" {
 				return dashNone, "", 0
 			}
@@ -163,7 +183,9 @@ func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.F
 				restore()
 				return act, arg, 0
 			}
-			st, daemonOK = fetchDashStatus(paths)
+			if dirty {
+				st, daemonOK = fetchDashStatus(paths)
+			}
 			d.clampSelection(st)
 			d.render(st, daemonOK)
 		}
@@ -184,6 +206,17 @@ func (d *dashboard) c(code, s string) string {
 		return s
 	}
 	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
+// sanitizeTermText strips control bytes from keeper-reported
+// strings before they are drawn into the terminal frame.
+func sanitizeTermText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func (d *dashboard) render(st AdminStatus, daemonOK bool) {
@@ -225,13 +258,13 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 			if i == d.selected {
 				marker = d.c("1", ">")
 			}
-			fmt.Fprintf(&b, "%s %d %-14s %-10s %s\r\n", marker, i+1, s.Name, s.Command, sessionAttachLabel(s))
+			fmt.Fprintf(&b, "%s %d %-14s %-10s %s\r\n", marker, i+1, sanitizeTermText(s.Name), sanitizeTermText(s.Command), sessionAttachLabel(s))
 		}
 		if len(st.Sessions) == 0 {
 			line("  (none — [N] starts one, e.g. muse or claude)")
 		}
 	} else {
-		line("  (daemon down: attach/run still work — sessions are per-keeper)")
+		line("  (daemon down: sessions still run under their keepers — use `rc ls` / `rc attach <name>` in a shell)")
 	}
 	line(sep)
 	if d.mode == dashPromptNew {
@@ -250,37 +283,73 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 	fmt.Fprint(d.out, b.String())
 }
 
+// setMessage records a footer message with its timestamp (stale
+// messages are cleared by the refresh ticker).
+func (d *dashboard) setMessage(s string) {
+	d.message = s
+	d.messageAt = time.Now()
+}
+
 // handleKeys processes one raw input chunk. Returns an exec-action
-// when the dashboard should exit and run a canonical command.
-func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dashAction, string) {
+// when the dashboard should exit and run a canonical command, and
+// dirty=true when live status should be refetched immediately
+// (state-changing actions only; navigation/prompt keys reuse the
+// cached snapshot).
+func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dashAction, string, bool) {
 	data = append(append([]byte{}, d.pending...), data...)
 	d.pending = nil
+	dirty := false
 	for i := 0; i < len(data); i++ {
 		b := data[i]
-		// Escape sequences: arrows (ESC[A/B, ESC OA/B). A trailing
-		// partial sequence is held for the next chunk.
 		if b == 0x1b {
+			// Parse a full escape sequence: ESC [ params final /
+			// ESC O final / ESC <final>. Incomplete at chunk end:
+			// hold as pending (bare ESC flushes via the ticker).
 			if i+1 >= len(data) {
 				d.pending = append([]byte{}, data[i:]...)
-				return dashNone, ""
+				d.pendingAt = time.Now()
+				return dashNone, "", dirty
 			}
 			if data[i+1] == '[' || data[i+1] == 'O' {
-				if i+2 >= len(data) {
+				j := i + 2
+				for j < len(data) && j <= i+32 && !(data[j] >= 0x40 && data[j] <= 0x7e) {
+					j++
+				}
+				if j >= len(data) {
 					d.pending = append([]byte{}, data[i:]...)
-					return dashNone, ""
+					d.pendingAt = time.Now()
+					return dashNone, "", dirty
 				}
-				switch data[i+2] {
-				case 'A':
-					d.selected--
-				case 'B':
-					d.selected++
+				// Plain Up/Down only (ESC[A, ESC[B, ESC OA/B with
+				// no parameters); modified/extended sequences are
+				// consumed and ignored, never leaked as keys.
+				params := string(data[i+2 : j])
+				if params == "" {
+					switch data[j] {
+					case 'A':
+						d.selected--
+						if d.selected < 0 {
+							d.selected = 0
+						}
+					case 'B':
+						d.selected++
+						if d.selected >= len(st.Sessions) && len(st.Sessions) > 0 {
+							d.selected = len(st.Sessions) - 1
+						}
+					}
 				}
-				i += 2
+				i = j
 				continue
 			}
-			// Bare ESC: cancel prompt/confirm.
-			d.mode = dashNormal
-			d.prompt = d.prompt[:0]
+			// Bare ESC + byte in one chunk reads as Alt+<byte>:
+			// in prompt/confirm modes ESC cancels; in normal mode
+			// the combo is ignored whole, never leaked as a key
+			// (an accidental Alt+O must not toggle exposure).
+			if d.mode != dashNormal {
+				d.mode = dashNormal
+				d.prompt = d.prompt[:0]
+			}
+			i++
 			continue
 		}
 		if d.mode == dashPromptNew {
@@ -290,7 +359,7 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 				d.mode = dashNormal
 				d.prompt = d.prompt[:0]
 				if app != "" {
-					return dashRun, app
+					return dashRun, app, false
 				}
 			case b == 0x7f || b == 0x08:
 				if len(d.prompt) > 0 {
@@ -307,37 +376,43 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 		if d.mode == dashConfirmRevoke {
 			d.mode = dashNormal
 			if b == 'y' || b == 'Y' {
-				d.message = d.revokeSoleDevice()
+				d.setMessage(d.revokeSoleDevice())
 			} else {
-				d.message = "revoke cancelled"
+				d.setMessage("revoke cancelled")
 			}
+			dirty = true
 			continue
 		}
 		switch b {
+		case 0x03: // Ctrl+C quits cleanly in raw mode (ISIG off)
+			return dashNone, "\x00quit", false
 		case 'q', 'Q':
-			return dashNone, "\x00quit"
+			return dashNone, "\x00quit", false
 		case 'a', 'A', '\r', '\n':
 			if daemonOK && d.selected >= 0 && d.selected < len(st.Sessions) {
-				return dashAttach, st.Sessions[d.selected].Name
+				return dashAttach, st.Sessions[d.selected].Name, false
 			}
-			d.message = "no session selected"
+			d.setMessage("no session selected (daemon down? use: rc ls / rc attach <name>)")
 		case 'n', 'N':
 			d.mode = dashPromptNew
 			d.prompt = d.prompt[:0]
+			d.setMessage("")
 		case 'p', 'P':
 			if !daemonOK {
-				d.message = "daemon not running — press O to start remote access"
+				d.setMessage("daemon not running — press O to start remote access")
 			} else {
-				return dashPair, ""
+				return dashPair, "", false
 			}
 		case 'v', 'V':
-			return dashVerify, ""
+			return dashVerify, "", false
 		case 'r', 'R':
-			d.message = d.beginRevoke(daemonOK)
+			d.setMessage(d.beginRevoke(daemonOK))
+			dirty = true
 		case 'o', 'O':
-			d.message = d.toggleRemote(st, daemonOK)
+			d.setMessage(d.toggleRemote(st, daemonOK))
+			dirty = true
 		case 's', 'S':
-			return dashSetup, ""
+			return dashSetup, "", false
 		default:
 			if b >= '1' && b <= '9' {
 				idx := int(b - '1')
@@ -347,7 +422,7 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 			}
 		}
 	}
-	return dashNone, ""
+	return dashNone, "", dirty
 }
 
 // fullScreenAction runs pair/verify on the normal screen (outside
@@ -356,7 +431,14 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan readRes) string {
 	if d.termRaw {
 		fmt.Fprint(d.out, "\x1b[?25h\x1b[?1049l")
-		defer fmt.Fprint(d.out, "\x1b[?1049h\x1b[?25l")
+		// Restore cooked mode while printing: raw mode disables
+		// OPOST (bare \n stair-steps, mangling QR/reports) and
+		// ISIG (Ctrl+C dead). Re-enter raw for the pause/key loop.
+		_ = termSet(d.termFile, d.origTermios)
+		defer func() {
+			_ = termSet(d.termFile, d.rawMode)
+			fmt.Fprint(d.out, "\x1b[?1049h\x1b[?25l")
+		}()
 	}
 	summary := ""
 	switch act {
@@ -364,6 +446,16 @@ func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan r
 		summary = d.pairScreen(daemonOK)
 	case dashVerify:
 		summary, _ = runVerify(d.paths, d.out)
+	}
+	// Drain keys buffered while the action ran so they cannot
+	// instantly dismiss the report.
+drainReads:
+	for {
+		select {
+		case <-reads:
+		default:
+			break drainReads
+		}
 	}
 	fmt.Fprintln(d.out, "\nPress any key to return…")
 	for r := range reads {
@@ -396,8 +488,10 @@ func (d *dashboard) pairScreen(daemonOK bool) string {
 }
 
 func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
+	d.setMessage("working…")
+	d.render(st, daemonOK)
 	if !daemonOK {
-		if err := ensureDaemonStarted(d.paths, d.out); err != nil {
+		if err := ensureDaemonStarted(d.paths, io.Discard); err != nil {
 			return err.Error()
 		}
 		daemonOK = true
@@ -452,8 +546,7 @@ func (d *dashboard) beginRevoke(daemonOK bool) string {
 	}
 	d.pendingRevokeID = resp.Devices[0].ID
 	d.mode = dashConfirmRevoke
-	d.message = fmt.Sprintf("Revoke device %q? Its access ends immediately. [y/N]", resp.Devices[0].Name)
-	return ""
+	return fmt.Sprintf("Revoke device %q? Its access ends immediately. [y/N]", resp.Devices[0].Name)
 }
 
 // cmdDashboard is the `rc` no-arguments TTY entry: run the loop,

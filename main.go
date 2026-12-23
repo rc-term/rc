@@ -64,6 +64,16 @@ Then:   rc run <agent>   &&   rc pair
 // cliStdin and stdinIsTTY are overridable in tests.
 var cliStdin io.Reader = os.Stdin
 
+// writerIsTTY reports whether w is a character terminal.
+func writerIsTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	_, err := termGet(f)
+	return err == nil
+}
+
 var stdinIsTTY = func() bool {
 	// ModeCharDevice is true for /dev/null too; a termios ioctl is
 	// the only reliable TTY test.
@@ -75,7 +85,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		// Interactive TTY: guided dashboard. Noninteractive:
 		// usage text (never hangs waiting for keys).
-		if stdinIsTTY() {
+		if stdinIsTTY() && writerIsTTY(stdout) {
 			if paths, err := ResolvePaths(); err == nil {
 				return cmdDashboard(paths, stdout, stderr)
 			}
@@ -382,7 +392,7 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Sessions:            %d running · %d remote\n", v.RunningCount, v.RemoteCount)
 	for _, s := range st.Sessions {
-		fmt.Fprintf(stdout, "  %-16s %-10s %s\n", s.Name, s.Command, sessionAttachLabel(s))
+		fmt.Fprintf(stdout, "  %-16s %-10s %s\n", sanitizeTermText(s.Name), sanitizeTermText(s.Command), sessionAttachLabel(s))
 	}
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "details:")
@@ -521,12 +531,6 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if tunnelName == "" {
 		tunnelName = "rc"
 	}
-	if tunnelConfig == "" && tunnelMode == "managed" {
-		tunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
-	}
-	if listen == "" {
-		listen = "127.0.0.1:8787"
-	}
 	// Load without creating: bad flags must not write a default
 	// config.json as a side effect.
 	cfg := DefaultConfig()
@@ -537,6 +541,30 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		cfg = loaded
+	}
+	// Idempotent re-setup: flags the user did not pass preserve the
+	// stored values instead of resetting tunnel mode/listen (bare
+	// `rc setup` from the dashboard must never silently downgrade
+	// a managed-tunnel install to unconfigured external mode).
+	if tunnelMode == "" {
+		tunnelMode = cfg.TunnelMode
+	}
+	if cloudflaredPath == "" {
+		cloudflaredPath = cfg.CloudflaredPath
+	}
+	if tunnelConfig == "" && tunnelMode == "managed" {
+		if cfg.TunnelConfig != "" {
+			tunnelConfig = cfg.TunnelConfig
+		} else {
+			tunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
+		}
+	}
+	if listen == "" {
+		if cfg.E2EEListen != "" {
+			listen = cfg.E2EEListen
+		} else {
+			listen = "127.0.0.1:8787"
+		}
 	}
 	out, _, err := configureSetupE2EEFull(cfg, verifierURL, publicURL, listen, setupE2EEOpts{
 		TunnelMode: tunnelMode, CloudflaredPath: cloudflaredPath, TunnelConfig: tunnelConfig,
@@ -591,10 +619,17 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  WARNING: *.github.io project sites share one browser origin (scheme+host, not path) with every other repo on this account. Sibling Pages repos can read this origin's IndexedDB (verifier pins and the device key). Use this origin only if the account hosts no other Pages sites, or bind a dedicated custom domain.\n")
 	}
 	fmt.Fprintf(stdout, "  public URL:    %s\n", out.PublicURL)
+	nextOn := "rc on && rc pair"
+	if client, cerr := newAdminClient(paths); cerr == nil {
+		var probe AdminStatus
+		if client.do(http.MethodGet, "/admin/status", nil, &probe) == nil {
+			nextOn = "rc restart && rc on && rc pair"
+		}
+	}
 	if tunnelMode == "managed" {
-		fmt.Fprintf(stdout, "Next:\n  rc restart && rc on && rc pair --qr\n")
+		fmt.Fprintf(stdout, "Next:\n  %s\n", nextOn)
 	} else {
-		fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. rc restart && rc on && rc pair --qr\n", out.E2EEListen)
+		fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. %s\n", out.E2EEListen, nextOn)
 	}
 	return 0
 }
@@ -663,13 +698,38 @@ func cmdBundle(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// useLaunchdForDaemon reports whether the launchd path should be
+// used to start the daemon: only for the default data dir (no
+// RC_HOME override), where the global plist actually manages
+// this instance's daemon.
+func useLaunchdForDaemon(paths Paths) bool {
+	if os.Getenv("RC_HOME") != "" {
+		return false
+	}
+	_, err := os.Stat(paths.Plist)
+	return err == nil
+}
+
 // ensureDaemonStarted starts the daemon when `rc on` is invoked
 // with none running: via launchd when installed, else as a
 // detached child of this command (new session, log in the data
 // dir) so `rc on` is the single activation step. Sessions are
 // never touched either way.
 func ensureDaemonStarted(paths Paths, stdout io.Writer) error {
-	if _, err := os.Stat(paths.Plist); err == nil {
+	if held, _ := daemonLockHeld(paths.DataDir); held {
+		// A daemon is already starting/running for this data dir:
+		// never kickstart or double-spawn, just wait for it.
+		if _, err := waitForDaemon(paths, 8*time.Second); err != nil {
+			return fmt.Errorf("daemon starting but not reachable: %w (see %s)", err, paths.Log)
+		}
+		return nil
+	}
+	// The launchd plist always manages the DEFAULT ~/.rc daemon
+	// (paths.Plist is global even under RC_HOME): kickstarting it
+	// from an isolated RC_HOME run would kill the live daemon.
+	// Only use launchd for the default data dir.
+	useLaunchd := useLaunchdForDaemon(paths)
+	if useLaunchd {
 		fmt.Fprintln(stdout, "rc: starting daemon (launchd)…")
 		if err := defaultLaunchd(paths).Start(); err != nil {
 			return fmt.Errorf("start daemon via launchd: %w (or run: rc daemon)", err)
@@ -683,7 +743,7 @@ func ensureDaemonStarted(paths Paths, stdout io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("locate rc binary: %w", err)
 		}
-		logf, err := os.OpenFile(paths.Log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		logf, err := os.OpenFile(paths.Log, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			return fmt.Errorf("open daemon log: %w", err)
 		}
@@ -697,6 +757,9 @@ func ensureDaemonStarted(paths Paths, stdout io.Writer) error {
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("start daemon: %w (or run: rc daemon)", err)
 		}
+		// Reap promptly even from a long-lived caller (dashboard):
+		// an exited child must not zombify until process exit.
+		go func() { _ = cmd.Wait() }()
 	}
 	if _, err := waitForDaemon(paths, 8*time.Second); err != nil {
 		return fmt.Errorf("daemon did not become reachable: %w (see %s)", err, paths.Log)
@@ -755,11 +818,23 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		ttlSeconds = int64(d / time.Second)
 	}
 	client, err := newAdminClient(paths)
+	if err == nil {
+		// A stat-able socket can still be stale (daemon crashed):
+		// probe once so rc on recovers instead of failing dead.
+		var probe AdminStatus
+		if perr := client.do(http.MethodGet, "/admin/status", nil, &probe); perr != nil {
+			err = perr
+		}
+	}
 	if err != nil {
-		if !enabled {
+		if !enabled && errors.Is(err, errDaemonNotRunning) {
 			// Already off (no daemon, nothing exposed): idempotent success.
 			fmt.Fprintln(stdout, "remote exposure already disabled (daemon not running; sessions keep running locally)")
 			return 0
+		}
+		if !enabled {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
 		}
 		if aerr := ensureDaemonStarted(paths, stdout); aerr != nil {
 			fmt.Fprintf(stderr, "rc: %v\n", aerr)
@@ -813,7 +888,7 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		}
 		switch {
 		case resp.Devices == 0:
-			fmt.Fprintln(stdout, "no device paired yet — pair now: rc pair --qr")
+			fmt.Fprintln(stdout, "no device paired yet — pair now: rc pair")
 		case resp.DeviceName != "":
 			fmt.Fprintf(stdout, "device: %s paired (reconnect from the verifier page; pairing not needed again)\n", resp.DeviceName)
 		default:
@@ -829,7 +904,7 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 	// QR is the default on a TTY (scan beats copy-paste, and the
 	// enrollment secret stays in the fragment); --link-only opts
 	// out, --qr forces it (e.g. when stdout is redirected).
-	qr := stdinIsTTY()
+	qr := stdinIsTTY() && writerIsTTY(stdout)
 	replace := false
 	for _, a := range args {
 		if a == "--qr" {
@@ -972,6 +1047,10 @@ func cmdOff(paths Paths, args []string, stdout, stderr io.Writer) int {
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
+		if errors.Is(err, errDaemonNotRunning) {
+			fmt.Fprintln(stdout, "remote access already off (daemon not running; sessions keep running locally)")
+			return 0
+		}
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}

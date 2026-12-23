@@ -49,7 +49,7 @@ type E2EEServer struct {
 }
 
 // authedCount reports currently authenticated E2EE connections.
-func (e *E2EEServer) authedCount() int { return cap(e.authed) - len(e.authed) }
+func (e *E2EEServer) authedCount() int { return len(e.authed) }
 
 // lastHandshakeAt returns the last successful authenticated
 // handshake time, or the zero time if none yet.
@@ -290,7 +290,6 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	// release the pending handshake slot.
 	select {
 	case e.authed <- struct{}{}:
-		e.lastHandshake.Store(time.Now().UnixNano())
 		defer func() { <-e.authed }()
 		releasePending()
 	default:
@@ -312,6 +311,7 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	if !stillEnrolled {
 		return
 	}
+	e.lastHandshake.Store(time.Now().UnixNano())
 	defer e.web.revocations.unregister(regID)
 	watchDone := make(chan struct{})
 	defer close(watchDone)

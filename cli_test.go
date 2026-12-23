@@ -89,8 +89,10 @@ func TestCLICommandsWithoutDaemon(t *testing.T) {
 	if code := cmdRevoke(paths, []string{"dev-x"}, &out, &errOut); code != 1 {
 		t.Fatalf("revoke without daemon code=%d", code)
 	}
-	if code := cmdOff(paths, nil, &out, &errOut); code != 1 {
-		t.Fatalf("off without daemon code=%d", code)
+	// rc off with no daemon is an idempotent success: nothing can
+	// be exposed without a daemon, and sessions keep running.
+	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("off without daemon code=%d (want idempotent 0)", code)
 	}
 	// ls is local discovery: it works with no daemon at all.
 	out.Reset()

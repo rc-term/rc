@@ -56,7 +56,7 @@ func TestHumanStatusDerivation(t *testing.T) {
 		{Name: "rc", Command: "codex"},
 	}
 	v = humanStatus(st, now)
-	if v.RemoteState != "ON" || v.TunnelState != "Connected (local probe OK)" {
+	if v.RemoteState != "ON" || v.TunnelState != "Running (local probe OK)" {
 		t.Fatalf("on states: %+v", v)
 	}
 	if v.E2EEState != "Verified 2m ago" || v.ClientState != "Connected" {
@@ -87,8 +87,18 @@ func TestHumanStatusDerivation(t *testing.T) {
 	st.TunnelRunning = true
 	st.ExposedUntil = now.Add(-time.Minute).Format(time.RFC3339)
 	v = humanStatus(st, now)
-	if v.RemoteState != "DEGRADED" || v.ExpiresIn != "expired" {
-		t.Fatalf("expired: %+v", v)
+	if v.RemoteState != "DEGRADED" || v.ExpiresIn != "" {
+		t.Fatalf("expired window must not render a remaining time: %+v", v)
+	}
+	if strings.Contains(v.summaryLine(), "tunnel not ") || strings.Contains(v.summaryLine(), "tunnel connected") {
+		t.Fatalf("summary must not truncate or overclaim tunnel state: %q", v.summaryLine())
+	}
+
+	// Expired-only device reads as expired, not paired.
+	st2 := base
+	st2.ExpiredDevices = 1
+	if got := humanStatus(st2, now).DeviceState; !strings.Contains(got, "expired") {
+		t.Fatalf("expired device state: %q", got)
 	}
 }
 

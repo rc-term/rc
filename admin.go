@@ -34,6 +34,7 @@ type AdminStatus struct {
 	SharedSessions int       `json:"shared_sessions"`
 	Devices        int       `json:"devices"`
 	DeviceName     string    `json:"device_name,omitempty"`
+	ExpiredDevices int       `json:"expired_devices,omitempty"`
 	// UX status model (additive): per-session attach state, live
 	// E2EE client count/last handshake, managed-tunnel readiness.
 	Sessions          []AdminSessionStatus `json:"sessions,omitempty"`
@@ -91,7 +92,20 @@ func (d *Daemon) status() AdminStatus {
 	d.mu.Lock()
 	started := d.startedAt
 	d.mu.Unlock()
-	devices := len(d.store.ListDevices())
+	allDevices := d.store.ListDevices()
+	devices := 0
+	expiredDevices := 0
+	deviceName := ""
+	for _, dv := range allDevices {
+		if dv.Expired {
+			expiredDevices++
+			continue
+		}
+		if deviceName == "" {
+			deviceName = dv.Name
+		}
+		devices++
+	}
 	shares := len(d.store.ListShares())
 	exposed := d.exposeGate != nil && d.exposeGate.Enabled()
 	until := ""
@@ -99,27 +113,26 @@ func (d *Daemon) status() AdminStatus {
 		until = u.Format(time.RFC3339)
 	}
 	bundleVersion, _ := d.store.BundleVersions()
-	deviceName := ""
-	if devs := d.store.ListDevices(); len(devs) > 0 {
-		deviceName = devs[0].Name
-	}
-	// Per-session human state: metadata from List, live remote
-	// attach enriched per session with a short timeout (a dead
-	// keeper degrades to "unknown", never blocks status long).
+	// Per-session human state from discovery metadata plus the web
+	// hub's live subscriber set. Remote means an authenticated
+	// E2EE client is subscribed right now (hub subs only exist
+	// post-auth in E2EE mode; in local-only mode there is no E2EE
+	// server and Remote stays false). No keeper Meta calls here:
+	// probing meta over a cached "remote" IPC conn would count
+	// this very probe as a remote attachment.
 	var sessions []AdminSessionStatus
 	if d.backend != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if list, err := d.backend.List(ctx); err == nil {
+			e2eeLive := d.e2ee != nil && d.e2ee.authedCount() > 0
 			for _, s := range list {
 				if len(sessions) >= 64 {
 					break
 				}
 				row := AdminSessionStatus{Name: s.Name, Command: s.Command, Local: s.Attached > 0}
-				mctx, mcancel := context.WithTimeout(ctx, 500*time.Millisecond)
-				if m, merr := d.backend.Meta(mctx, s.ID); merr == nil && m.AttachedRemote > 0 {
+				if e2eeLive && d.web != nil && d.web.hub != nil && d.web.hub.subscriberCount(s.ID) > 0 {
 					row.Remote = true
 				}
-				mcancel()
 				sessions = append(sessions, row)
 			}
 		}
@@ -568,9 +581,15 @@ func (d *Daemon) adminHandler() http.Handler {
 				d.logger.Printf("direct exposure enable requested (ttl %s)", ttl)
 			}
 			deviceName := ""
-			devices := d.store.ListDevices()
-			if len(devices) > 0 {
-				deviceName = devices[0].Name
+			activeDevices := 0
+			for _, dv := range d.store.ListDevices() {
+				if dv.Expired {
+					continue
+				}
+				if deviceName == "" {
+					deviceName = dv.Name
+				}
+				activeDevices++
 			}
 			resp := struct {
 				Exposed      bool   `json:"exposed"`
@@ -581,7 +600,7 @@ func (d *Daemon) adminHandler() http.Handler {
 				VerifierURL  string `json:"verifier_url,omitempty"`
 				Devices      int    `json:"devices"`
 				DeviceName   string `json:"device_name,omitempty"`
-			}{Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL, Devices: len(devices), DeviceName: deviceName}
+			}{Tunnel: d.cfg.TunnelMode, PublicURL: d.cfg.PublicURL, Devices: activeDevices, DeviceName: deviceName}
 			// Report live gate state, not the request echo: a
 			// concurrent off/crash during tunnel readiness must
 			// not produce a stale ENABLED response.
@@ -627,11 +646,16 @@ type adminClient struct {
 	client *http.Client
 }
 
+// errDaemonNotRunning marks a missing admin socket (no daemon).
+// Other client-construction errors are real failures and must
+// never be treated as "already off".
+var errDaemonNotRunning = errors.New("daemon is not running (socket not found)")
+
 func newAdminClient(paths Paths) (*adminClient, error) {
 	info, err := os.Lstat(paths.Socket)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("daemon is not running (socket not found)")
+			return nil, errDaemonNotRunning
 		}
 		return nil, err
 	}

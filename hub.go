@@ -102,6 +102,13 @@ func (h *hub) subscribe(sessionID string) (<-chan snapshotEvent, func()) {
 	return ch, unsubscribe
 }
 
+// subscriberCount reports live subscribers for a session (0 when none).
+func (h *hub) subscriberCount(sessionID string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs[sessionID])
+}
+
 func (h *hub) unsubscribe(sessionID string, ch chan snapshotEvent) {
 	h.mu.Lock()
 	if m := h.subs[sessionID]; m != nil {
