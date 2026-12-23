@@ -1,12 +1,7 @@
 # rc
 
-> **Pre-release candidate.** RC has completed independent security
-> reviews and automated acceptance testing; physical iPhone
-> acceptance is still pending. Do not treat this as a stable
-> release yet.
-
-Run any interactive CLI — `muse`, `codex`, `claude`, a shell, a
-training script — in a persistent session that survives terminal
+Run any interactive CLI — `claude`, `codex`, a shell, a training
+script — in a persistent session that survives terminal
 closes, reboots of your attention span, and daemon restarts.
 Detach, reattach later, and optionally follow or steer the same
 session from your iPhone over an end-to-end encrypted channel.
@@ -31,18 +26,18 @@ registers a launchd agent for the optional remote daemon;
 ## Daily use — the whole interface
 
 ```sh
-rc run -- muse            # start a session, attached immediately
-rc run --name upb -- muse # …with a chosen name
+rc run -- claude          # start a session, attached immediately
+rc run --name work -- claude # …with a chosen name
 rc ls                     # list sessions
-rc attach upb             # reattach (Ctrl+\ detaches; session keeps running)
-rc stop upb               # stop a session
+rc attach work            # reattach (Ctrl+\ detaches; session keeps running)
+rc stop work              # stop a session
 rc on                     # enable remote access from iPhone (optional)
 rc pair --qr              # pair your iPhone (first time)
 rc off                    # disable remote access instantly
 ```
 
 Replace any bare command with `rc run --`: `rc run -- codex`,
-`rc run -- zsh`, `rc run -- python train.py`. The child runs in
+`rc run -- claude`, `rc run -- zsh`, `rc run -- python train.py`. The child runs in
 its own detached *keeper* process with a real PTY, so closing
 iTerm2, killing the attach client, or restarting the daemon
 never kills your agent. Only `rc stop` (or the command exiting)
