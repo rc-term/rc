@@ -1,0 +1,511 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Guided terminal dashboard: `rc` with no arguments on a TTY.
+// States come from the same live /admin/status snapshot as
+// `rc status` (humanStatus); opening the dashboard never changes
+// exposure. Actions that need the normal terminal (attach, run,
+// setup) exit the dashboard and exec the canonical command after
+// restoring the terminal, so behavior is identical to typing it.
+
+type readRes struct {
+	data []byte
+	err  error
+}
+
+type dashAction int
+
+const (
+	dashNone dashAction = iota
+	dashAttach
+	dashRun
+	dashSetup
+	dashPair
+	dashVerify
+)
+
+type dashMode int
+
+const (
+	dashNormal dashMode = iota
+	dashPromptNew
+	dashConfirmRevoke
+)
+
+type dashboard struct {
+	paths           Paths
+	out             io.Writer
+	useColor        bool
+	termRaw         bool
+	mode            dashMode
+	selected        int
+	prompt          []rune
+	message         string
+	pending         []byte // partial escape sequence across reads
+	pendingRevokeID string
+}
+
+func dashboardColorEnabled() bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	t := os.Getenv("TERM")
+	return t != "" && t != "dumb"
+}
+
+// fetchDashStatus returns the live status snapshot; ok=false when
+// the daemon is unreachable (dashboard still renders, attach/run
+// still work without it).
+func fetchDashStatus(paths Paths) (AdminStatus, bool) {
+	client, err := newAdminClient(paths)
+	if err != nil {
+		return AdminStatus{}, false
+	}
+	var st AdminStatus
+	if err := client.do("GET", "/admin/status", nil, &st); err != nil {
+		return AdminStatus{}, false
+	}
+	return st, true
+}
+
+// runDashboard runs the interactive loop until quit or an
+// exec-action. termFile may be nil (no raw mode, e.g. tests);
+// the caller owns final terminal restoration signalling via the
+// returned action.
+func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.File) (dashAction, string, int) {
+	d := &dashboard{paths: paths, out: stdout, useColor: dashboardColorEnabled()}
+	var tio *syscall.Termios
+	raw := false
+	if termFile != nil {
+		if orig, err := termGet(termFile); err == nil {
+			tio = orig
+			rawMode := *orig
+			termMakeRaw(&rawMode)
+			if err := termSet(termFile, &rawMode); err == nil {
+				raw = true
+			}
+		}
+	}
+	if raw {
+		d.termRaw = true
+		fmt.Fprint(stdout, "\x1b[?1049h\x1b[?25l")
+	}
+	restore := func() {
+		if raw {
+			fmt.Fprint(stdout, "\x1b[?25h\x1b[?1049l")
+			_ = termSet(termFile, tio)
+		}
+	}
+	defer restore()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	reads := make(chan readRes, 4)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := stdin.Read(buf)
+			var cp []byte
+			if n > 0 {
+				cp = append([]byte{}, buf[:n]...)
+			}
+			select {
+			case reads <- readRes{cp, rerr}:
+			case <-sigCh:
+				return
+			}
+			if rerr != nil {
+				close(reads)
+				return
+			}
+		}
+	}()
+
+	st, daemonOK := fetchDashStatus(paths)
+	d.render(st, daemonOK)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sigCh:
+			return dashNone, "", 0
+		case <-ticker.C:
+			st, daemonOK = fetchDashStatus(paths)
+			d.clampSelection(st)
+			d.render(st, daemonOK)
+		case r, open := <-reads:
+			if !open || r.err != nil {
+				return dashNone, "", 0
+			}
+			act, arg := d.handleKeys(r.data, st, daemonOK)
+			if arg == "\x00quit" {
+				return dashNone, "", 0
+			}
+			if act == dashPair || act == dashVerify {
+				d.message = d.fullScreenAction(act, daemonOK, reads)
+				st, daemonOK = fetchDashStatus(paths)
+				d.clampSelection(st)
+				d.render(st, daemonOK)
+				continue
+			}
+			if act != dashNone {
+				restore()
+				return act, arg, 0
+			}
+			st, daemonOK = fetchDashStatus(paths)
+			d.clampSelection(st)
+			d.render(st, daemonOK)
+		}
+	}
+}
+
+func (d *dashboard) clampSelection(st AdminStatus) {
+	if d.selected >= len(st.Sessions) {
+		d.selected = len(st.Sessions) - 1
+	}
+	if d.selected < 0 {
+		d.selected = 0
+	}
+}
+
+func (d *dashboard) c(code, s string) string {
+	if !d.useColor {
+		return s
+	}
+	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
+func (d *dashboard) render(st AdminStatus, daemonOK bool) {
+	now := time.Now()
+	v := humanStatus(st, now)
+	var b strings.Builder
+	b.WriteString("\x1b[H")
+	line := func(s string) { b.WriteString(s + "\r\n") }
+	badge := d.c("2", "REMOTE OFF")
+	switch v.RemoteState {
+	case "ON":
+		badge = d.c("32;1", "REMOTE ON")
+	case "DEGRADED":
+		badge = d.c("31;1", "REMOTE DEGRADED")
+	}
+	sep := strings.Repeat("─", 52)
+	line(d.c("1", "RC") + "  Self-hosted remote terminal          " + badge)
+	line(sep)
+	if !daemonOK {
+		line(d.c("31;1", "Daemon              ") + "Stopped — sessions keep running locally")
+		line("                    Start with [O] (starts daemon) or: rc install")
+	} else {
+		remote := v.RemoteState
+		if v.ExpiresIn != "" {
+			remote += " (auto-off in " + v.ExpiresIn + ")"
+		}
+		line("Remote access       " + remote)
+		line("Daemon              Running")
+		line("Cloudflare Tunnel   " + v.TunnelState)
+		line("E2EE                " + v.E2EEState)
+		line("Device              " + v.DeviceState)
+		line("Remote client       " + v.ClientState)
+	}
+	line(sep)
+	fmt.Fprintf(&b, "Sessions            %d running · %d remote\r\n", v.RunningCount, v.RemoteCount)
+	if daemonOK {
+		for i, s := range st.Sessions {
+			marker := " "
+			if i == d.selected {
+				marker = d.c("1", ">")
+			}
+			fmt.Fprintf(&b, "%s %d %-14s %-10s %s\r\n", marker, i+1, s.Name, s.Command, sessionAttachLabel(s))
+		}
+		if len(st.Sessions) == 0 {
+			line("  (none — [N] starts one, e.g. muse or claude)")
+		}
+	} else {
+		line("  (daemon down: attach/run still work — sessions are per-keeper)")
+	}
+	line(sep)
+	if d.mode == dashPromptNew {
+		line("New session app (e.g. claude, codex, zsh) — Enter run, Esc cancel:")
+		line("> " + string(d.prompt))
+	} else if d.mode == dashConfirmRevoke {
+		line(d.message)
+	} else {
+		line("[A]ttach [N]ew [P]air [V]erify [R]evoke [O]n/off [S]etup [Q]uit")
+		line("↑↓/1-9 select · Enter attach · Q quit")
+		if d.message != "" {
+			line(d.c("33", d.message))
+		}
+	}
+	b.WriteString("\x1b[J")
+	fmt.Fprint(d.out, b.String())
+}
+
+// handleKeys processes one raw input chunk. Returns an exec-action
+// when the dashboard should exit and run a canonical command.
+func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dashAction, string) {
+	data = append(append([]byte{}, d.pending...), data...)
+	d.pending = nil
+	for i := 0; i < len(data); i++ {
+		b := data[i]
+		// Escape sequences: arrows (ESC[A/B, ESC OA/B). A trailing
+		// partial sequence is held for the next chunk.
+		if b == 0x1b {
+			if i+1 >= len(data) {
+				d.pending = append([]byte{}, data[i:]...)
+				return dashNone, ""
+			}
+			if data[i+1] == '[' || data[i+1] == 'O' {
+				if i+2 >= len(data) {
+					d.pending = append([]byte{}, data[i:]...)
+					return dashNone, ""
+				}
+				switch data[i+2] {
+				case 'A':
+					d.selected--
+				case 'B':
+					d.selected++
+				}
+				i += 2
+				continue
+			}
+			// Bare ESC: cancel prompt/confirm.
+			d.mode = dashNormal
+			d.prompt = d.prompt[:0]
+			continue
+		}
+		if d.mode == dashPromptNew {
+			switch {
+			case b == '\r' || b == '\n':
+				app := strings.Join(strings.Fields(string(d.prompt)), " ")
+				d.mode = dashNormal
+				d.prompt = d.prompt[:0]
+				if app != "" {
+					return dashRun, app
+				}
+			case b == 0x7f || b == 0x08:
+				if len(d.prompt) > 0 {
+					d.prompt = d.prompt[:len(d.prompt)-1]
+				}
+			case b == 0x03: // Ctrl+C cancels the prompt
+				d.mode = dashNormal
+				d.prompt = d.prompt[:0]
+			case b >= 0x20 && b < 0x7f:
+				d.prompt = append(d.prompt, rune(b))
+			}
+			continue
+		}
+		if d.mode == dashConfirmRevoke {
+			d.mode = dashNormal
+			if b == 'y' || b == 'Y' {
+				d.message = d.revokeSoleDevice()
+			} else {
+				d.message = "revoke cancelled"
+			}
+			continue
+		}
+		switch b {
+		case 'q', 'Q':
+			return dashNone, "\x00quit"
+		case 'a', 'A', '\r', '\n':
+			if daemonOK && d.selected >= 0 && d.selected < len(st.Sessions) {
+				return dashAttach, st.Sessions[d.selected].Name
+			}
+			d.message = "no session selected"
+		case 'n', 'N':
+			d.mode = dashPromptNew
+			d.prompt = d.prompt[:0]
+		case 'p', 'P':
+			if !daemonOK {
+				d.message = "daemon not running — press O to start remote access"
+			} else {
+				return dashPair, ""
+			}
+		case 'v', 'V':
+			return dashVerify, ""
+		case 'r', 'R':
+			d.message = d.beginRevoke(daemonOK)
+		case 'o', 'O':
+			d.message = d.toggleRemote(st, daemonOK)
+		case 's', 'S':
+			return dashSetup, ""
+		default:
+			if b >= '1' && b <= '9' {
+				idx := int(b - '1')
+				if idx < len(st.Sessions) {
+					d.selected = idx
+				}
+			}
+		}
+	}
+	return dashNone, ""
+}
+
+// fullScreenAction runs pair/verify on the normal screen (outside
+// the alt-screen frame), waits for any key, then re-enters the
+// dashboard. Returns a one-line summary for the frame footer.
+func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan readRes) string {
+	if d.termRaw {
+		fmt.Fprint(d.out, "\x1b[?25h\x1b[?1049l")
+		defer fmt.Fprint(d.out, "\x1b[?1049h\x1b[?25l")
+	}
+	summary := ""
+	switch act {
+	case dashPair:
+		summary = d.pairScreen(daemonOK)
+	case dashVerify:
+		summary, _ = runVerify(d.paths, d.out)
+	}
+	fmt.Fprintln(d.out, "\nPress any key to return…")
+	for r := range reads {
+		if r.err != nil || len(r.data) > 0 {
+			break
+		}
+	}
+	return summary
+}
+
+func (d *dashboard) pairScreen(daemonOK bool) string {
+	if !daemonOK {
+		fmt.Fprintln(d.out, "rc: daemon not running — press O in the dashboard to start remote access first.")
+		return "pairing needs the daemon"
+	}
+	client, err := newAdminClient(d.paths)
+	if err != nil {
+		fmt.Fprintf(d.out, "rc: %v\n", err)
+		return "pair failed"
+	}
+	var resp AdminPairResponse
+	if err := client.do("POST", "/admin/pair", struct {
+		Replace bool `json:"replace,omitempty"`
+	}{}, &resp); err != nil {
+		fmt.Fprintf(d.out, "rc: pair: %v (a device may already be paired — revoke it first to replace, or reconnect from the verifier page)\n", err)
+		return "pair failed"
+	}
+	renderPairResult(resp, d.out, d.out, true)
+	return "pairing link shown (expires " + resp.ExpiresAt.Local().Format("15:04") + ")"
+}
+
+func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
+	if !daemonOK {
+		if err := ensureDaemonStarted(d.paths, d.out); err != nil {
+			return err.Error()
+		}
+		daemonOK = true
+		st, _ = fetchDashStatus(d.paths)
+	}
+	client, err := newAdminClient(d.paths)
+	if err != nil {
+		return err.Error()
+	}
+	enable := !st.Exposed
+	var resp struct {
+		Exposed      bool   `json:"exposed"`
+		ExposedUntil string `json:"exposed_until,omitempty"`
+	}
+	if err := client.do("POST", "/admin/expose", struct {
+		Enabled    bool  `json:"enabled"`
+		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
+	}{Enabled: enable}, &resp); err != nil {
+		return err.Error()
+	}
+	if enable && resp.Exposed {
+		if until := parseStatusTime(resp.ExposedUntil); !until.IsZero() {
+			return "remote ON — auto-off in " + formatRemaining(until, time.Now())
+		}
+		return "remote ON"
+	}
+	if !enable {
+		return "remote OFF — sessions keep running locally"
+	}
+	return "remote did not turn on (see rc doctor)"
+}
+
+func (d *dashboard) beginRevoke(daemonOK bool) string {
+	if !daemonOK {
+		return "daemon not running"
+	}
+	client, err := newAdminClient(d.paths)
+	if err != nil {
+		return err.Error()
+	}
+	var resp struct {
+		Devices []DeviceView `json:"devices"`
+	}
+	if err := client.do("GET", "/admin/devices", nil, &resp); err != nil {
+		return err.Error()
+	}
+	if len(resp.Devices) == 0 {
+		return "no paired device"
+	}
+	if len(resp.Devices) > 1 {
+		return "multiple devices (legacy state) — revoke with: rc revoke <id>"
+	}
+	d.pendingRevokeID = resp.Devices[0].ID
+	d.mode = dashConfirmRevoke
+	d.message = fmt.Sprintf("Revoke device %q? Its access ends immediately. [y/N]", resp.Devices[0].Name)
+	return ""
+}
+
+// cmdDashboard is the `rc` no-arguments TTY entry: run the loop,
+// then exec the canonical command for attach/run/setup actions
+// (terminal already restored, so the child command sees a clean
+// terminal exactly as if typed by hand).
+func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
+	var termFile *os.File
+	if f, ok := cliStdin.(*os.File); ok {
+		if _, err := termGet(f); err == nil {
+			termFile = f
+		}
+	}
+	act, arg, code := runDashboard(paths, cliStdin, stdout, termFile)
+	if termFile == nil || act == dashNone {
+		return code
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", err)
+		return 1
+	}
+	var argv []string
+	switch act {
+	case dashAttach:
+		argv = []string{exe, "attach", arg}
+	case dashRun:
+		argv = append([]string{exe, "run", "--"}, strings.Fields(arg)...)
+	case dashSetup:
+		argv = []string{exe, "setup"}
+	default:
+		return code
+	}
+	if err := syscall.Exec(exe, argv, os.Environ()); err != nil {
+		fmt.Fprintf(stderr, "rc: exec %s: %v\n", argv[1], err)
+		return 1
+	}
+	return code // unreachable on successful exec
+}
+
+func (d *dashboard) revokeSoleDevice() string {
+	id := d.pendingRevokeID
+	d.pendingRevokeID = ""
+	if id == "" {
+		return "nothing to revoke"
+	}
+	client, err := newAdminClient(d.paths)
+	if err != nil {
+		return err.Error()
+	}
+	if err := client.do("POST", "/admin/revoke", map[string]string{"device": id}, nil); err != nil {
+		return err.Error()
+	}
+	return "device revoked"
+}

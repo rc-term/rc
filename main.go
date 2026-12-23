@@ -52,6 +52,7 @@ SERVICE / LIFECYCLE (macOS launchd)
   rc uninstall [--purge]
   rc start | stop | restart
   rc status
+  rc verify                   prove E2EE (local/tunnel/device levels)
   rc doctor
   rc daemon
   rc version
@@ -71,7 +72,18 @@ var stdinIsTTY = func() bool {
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 {
+		// Interactive TTY: guided dashboard. Noninteractive:
+		// usage text (never hangs waiting for keys).
+		if stdinIsTTY() {
+			if paths, err := ResolvePaths(); err == nil {
+				return cmdDashboard(paths, stdout, stderr)
+			}
+		}
+		fmt.Fprint(stdout, usageText)
+		return 0
+	}
+	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprint(stdout, usageText)
 		return 0
 	}
@@ -100,7 +112,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdInstall(paths, args[1:], stdout, stderr)
 	case "uninstall":
 		return cmdUninstall(paths, args[1:], stdout, stderr)
-	case "start", "restart", "status", "doctor":
+	case "start", "restart", "status", "doctor", "verify":
 		if len(args) > 1 {
 			fmt.Fprintf(stderr, "rc: %s takes no arguments\n", args[0])
 			return 2
@@ -112,6 +124,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 			return cmdRestart(paths, stdout, stderr)
 		case "status":
 			return cmdStatus(paths, stdout, stderr)
+		case "verify":
+			return cmdVerify(paths, nil, stdout, stderr)
 		default:
 			return runDoctor(paths, stdout, stderr)
 		}
@@ -316,6 +330,18 @@ func cmdRestart(paths Paths, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintln(stdout, "rc daemon restarted; running sessions are unchanged")
+	return 0
+}
+
+func cmdVerify(paths Paths, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		fmt.Fprintf(stderr, "rc: usage: rc verify\n")
+		return 2
+	}
+	_, aPassed := runVerify(paths, stdout)
+	if !aPassed {
+		return 1
+	}
 	return 0
 }
 
@@ -836,6 +862,15 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if resp.ReplacedDevice != "" {
 		fmt.Fprintf(stdout, "Replaced device %s (revoked; its streams were closed).\n\n", resp.ReplacedDevice)
 	}
+	renderPairResult(resp, stdout, stderr, qr)
+	return 0
+}
+
+// renderPairResult prints the enrollment link/fingerprint and,
+// when qr is set and qrencode exists, the scannable QR (fed via
+// stdin, never argv: process arguments are visible to other local
+// processes and audit logs while the child runs).
+func renderPairResult(resp AdminPairResponse, stdout, stderr io.Writer, qr bool) {
 	fmt.Fprintf(stdout, "Open this single-use enrollment link on your iPhone (expires %s):\n\n%s\n\n", resp.ExpiresAt.Local().Format(time.RFC3339), resp.URL)
 	if resp.Fingerprint != "" {
 		fmt.Fprintf(stdout, "Mac identity fingerprint (your phone shows the same value \u2014 they must match): %s\n\n", resp.Fingerprint)
@@ -858,7 +893,6 @@ func cmdPair(paths Paths, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "rc: qrencode not found (optional: brew install qrencode); use the link above")
 		}
 	}
-	return 0
 }
 
 func cmdDevices(paths Paths, args []string, stdout, stderr io.Writer) int {

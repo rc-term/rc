@@ -10,6 +10,18 @@ RC is one self-contained Go binary. No tmux, no Node.js, no
 telemetry, no mandatory cloud service. Local sessions work
 fully offline.
 
+## Prerequisites
+
+- macOS (Apple Silicon, tested) or Linux (best-effort). Local
+  sessions need nothing but the `rc` binary.
+- To build from source: Go ≥ 1.25 (`brew install go`). Prebuilt
+  release binaries need no Go.
+- Only for iPhone remote access: `cloudflared`
+  (`brew install cloudflared`), your own free Cloudflare account,
+  and a domain whose DNS zone is on Cloudflare. The QR code in
+  `rc pair` uses `qrencode` if present (`brew install qrencode`,
+  optional; without it pairing prints the link instead).
+
 ## Install (macOS)
 
 ```sh
@@ -18,23 +30,30 @@ cd rc
 make install
 ```
 
-Needs Go ≥ 1.25 to build. `make install` builds the binary and
-registers a launchd agent for the optional remote daemon;
-`rc run` itself needs no daemon. On Linux, build with
-`go build` and run the binary directly (best-effort support).
+`make install` builds the binary and registers a launchd agent
+for the optional remote daemon; `rc run` itself needs no daemon.
+On Linux, build with `go build` and run the binary directly.
 
 ## Daily use — the whole interface
 
 ```sh
+rc                        # dashboard: state + sessions + actions (interactive TTY)
 rc run -- claude          # start a session, attached immediately
 rc run --name work -- claude # …with a chosen name
 rc ls                     # list sessions
 rc attach work            # reattach (Ctrl+\ detaches; session keeps running)
 rc stop work              # stop a session
+rc status                 # readable state: daemon, tunnel, E2EE, device, expiry
+rc verify                 # prove the encryption (local/tunnel/device levels)
 rc on                     # enable remote access from iPhone (optional)
-rc pair --qr              # pair your iPhone (first time)
+rc pair                   # pair your iPhone first time (QR by default)
 rc off                    # disable remote access instantly
 ```
+
+`rc` with no arguments opens a small dashboard on a terminal:
+live state, your sessions, and one-key actions (attach, new,
+pair, verify, revoke, on/off, setup). Everything it does is the
+same commands above.
 
 Replace any bare command with `rc run --`: `rc run -- codex`,
 `rc run -- claude`, `rc run -- zsh`, `rc run -- python train.py`. The child runs in
@@ -50,10 +69,7 @@ Cloudflare is required — account login in the browser cannot be
 bypassed or automated away):
 
 ```sh
-brew install cloudflared
-rc setup e2ee --verifier https://rc-term.github.io/rc \
-  --public-url https://rc.example.com --create-tunnel
-rc restart
+rc setup --public-url https://rc.example.com --create-tunnel
 ```
 
 `--create-tunnel` runs the official cloudflared steps (login if
@@ -61,8 +77,9 @@ needed, create/reuse the tunnel, DNS route) and writes the
 config; remote exposure stays **off** until you turn it on:
 
 ```sh
-rc on            # starts the tunnel rc owns, verifies it, finite TTL
-rc pair --qr     # scan from iPhone, Add to Home Screen
+rc on            # starts daemon if needed + tunnel, verifies it, 24h TTL default
+rc pair          # scan the QR from iPhone, Add to Home Screen
+rc verify        # optional: evidence report (local crypto / tunnel / phone)
 rc off           # revokes access and stops only rc's tunnel; sessions keep running
 ```
 
@@ -108,7 +125,8 @@ More detail: [SECURITY.md](SECURITY.md) (threat model),
   cloudflared not installed, config not `0600`, ingress not
   pointing at `e2ee_listen` (external mode).
 - **iPhone can't connect:** `rc status` shows exposure + tunnel
-  state. Re-pair with `rc pair --qr` after any `rc off`/revoke.
+  state in plain words; `rc verify` separates local/tunnel/phone.
+  Re-pair with `rc pair` after revoking a device.
 - **Session missing from `rc ls`:** it exited, or was stopped
   with `rc stop`. Keepers are never auto-restarted.
 - **Rebuild/check:** `make check` (vet + tests + race). Browser

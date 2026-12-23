@@ -16,6 +16,18 @@
   a Cloudflare Tunnel (rc-managed or owner-run external) carrying E2EE
   ciphertext to the loopback `e2ee_listen` listener, paired 1:1 with
   one enrolled phone. `rc setup` now runs only the E2EE+tunnel path.
+- **UX consolidation** (branch `feat/ux-consolidation`): `rc` opens a
+  guided dashboard on a TTY; one shared human status model drives
+  `rc status` and the dashboard (states derived from live daemon
+  facts: tunnel probe readiness, E2EE handshake observations,
+  per-session local/remote attach); `rc on` starts the daemon when
+  needed and guides pairing; default exposure TTL 24h (finite max
+  unchanged); `rc pair` shows QR by default on a TTY; new
+  `rc verify` (Level A isolated protocol self-test with synthetic
+  canaries, Level B edge/bundle checks, Level C phone-connectivity
+  observation — PASS only where actually performed). Local branch
+  only: not installed, pushed or tagged; live daemon/keepers and
+  the proven ~/.rc setup untouched during development.
 - Gates at HEAD: `make check` (fmt/vet/deps/tests/race) green;
   `tools/ansi_browser_test.py` and `tools/e2ee_browser_test.py` PASS.
   Physical iPhone acceptance remains the maintainer's release gate;

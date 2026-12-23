@@ -595,3 +595,49 @@ weaker access paths instead of adding compensating mechanisms:
 - Freezes retained: no WebRTC/ICE/TURN, no WebAuthn production code,
   no NAT-traversal additions, no PCP removal/MAP-E assumptions — all
   still gated on physical Iliad Fibra + iPhone measurements.
+
+## UX consolidation (2026-12-23, branch feat/ux-consolidation)
+
+Goal: users operate RC without remembering command order or
+interpreting booleans. No architectural change: same keepers,
+same E2EE, same tunnel ownership; complexity moves into the
+implementation.
+
+- **Shared status model** (`status.go`): one derivation from a
+  live `/admin/status` snapshot, used by `rc status` and the
+  dashboard. States are observed facts (tunnel process + local
+  probe readiness, last authenticated E2EE handshake, connected
+  clients, per-session local/remote attach), never configuration
+  echoes. Wire additions are additive within proto 1
+  (`AttachedRemote`, session rows, handshake counters).
+- **Dashboard** (`dashboard.go`): bare `rc` on a TTY opens a
+  compact alt-screen frame (states, sessions, one-key actions,
+  1s refresh, terminal restored on every exit path). Attach/run/
+  setup exit and exec the canonical command; pair/verify run
+  full-screen; revoke asks confirmation. Non-TTY bare `rc`
+  prints usage (never hangs). Opening it changes no exposure.
+- **`rc on` completes activation**: starts the daemon if absent
+  (launchd when installed, else detached daemon with data-dir
+  log), prints remaining TTL in local time, tunnel and
+  paired-device state, and guides to `rc pair` when no device
+  exists. `rc off` with no daemon is an idempotent success.
+- **Default TTL 4h → 24h** (finite max 24h unchanged, no silent
+  renewal; enrollment lifetime independent). Trade-off: longer
+  window = longer exposure of the gated listener; mitigated by
+  single-device E2EE auth, read-only windows and instant `rc off`.
+- **QR pairing by default** on TTY (`--link-only` opts out). The
+  external `qrencode` path already feeds the payload via stdin
+  (never argv); a vendored Go QR library was rejected as
+  unnecessary dependency weight for an optional rendering aid —
+  the link fallback is always printed.
+- **`rc verify`** (`verify.go`): Level A isolated production
+  stack with synthetic canaries (handshake/Mac-signature,
+  encrypted ops both ways, tamper/replay/unauthorized
+  rejection); Level B public-edge bundle + unknown-client
+  rejection when exposed (boundary tap explicitly NOT TESTED —
+  ingress targets the same loopback listener Level A proves);
+  Level C phone connectivity OBSERVED from daemon state.
+  PASS is printed only for checks actually executed.
+- `rc remote -- <app>` was evaluated and rejected: the dashboard
+  plus `rc on`/`rc run` already cover the flow with one fewer
+  overlapping alias.
