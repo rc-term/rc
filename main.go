@@ -147,7 +147,19 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		return cmdStop(paths, args[1:], stdout, stderr)
 	case "setup":
-		return cmdSetup(paths, args[1:], stdout, stderr)
+		code := cmdSetup(paths, args[1:], stdout, stderr)
+		if os.Getenv("RC_SETUP_RETURN") != "" {
+			// Dashboard-launched setup: hand the terminal back
+			// to a fresh dashboard (outcome seeded via result
+			// file) instead of dropping the user at a shell.
+			writeSetupResult(paths, code)
+			if exe, err := os.Executable(); err == nil {
+				if err := syscall.Exec(exe, []string{exe}, filterEnvPrefix(os.Environ(), "RC_SETUP_RETURN=")); err != nil {
+					fmt.Fprintf(stderr, "rc: return to dashboard: %v\n", err)
+				}
+			}
+		}
+		return code
 	case "expose":
 		return cmdExpose(paths, args[1:], stdout, stderr)
 	case "pair":
@@ -317,7 +329,46 @@ func cmdStart(paths Paths, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// stopIsolatedDaemon stops the daemon of an isolated RC_HOME via
+// its own admin socket. The launchd label is global (it always
+// manages the DEFAULT ~/.rc daemon), so launchd stop/restart must
+// never run under an RC_HOME override — that would kill the live
+// production daemon. The PID comes from the isolated socket's own
+// /admin/status (private dir, same user), and our own PID is
+// refused outright.
+func stopIsolatedDaemon(paths Paths, requireRunning bool) error {
+	client, err := newAdminClient(paths)
+	if err != nil {
+		if requireRunning {
+			return fmt.Errorf("daemon not running for this data dir: %w", err)
+		}
+		return nil
+	}
+	var st AdminStatus
+	if err := client.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
+		if requireRunning {
+			return fmt.Errorf("daemon not running for this data dir: %w", err)
+		}
+		return nil
+	}
+	if st.PID <= 0 || st.PID == os.Getpid() {
+		return fmt.Errorf("refusing to signal pid %d reported by admin status", st.PID)
+	}
+	if err := syscall.Kill(st.PID, syscall.SIGTERM); err != nil {
+		return fmt.Errorf("stop daemon pid %d: %w", st.PID, err)
+	}
+	return waitForDaemonGone(paths, 6*time.Second)
+}
+
 func cmdDaemonStop(paths Paths, stdout, stderr io.Writer) int {
+	if !useLaunchdForDaemon(paths) {
+		if err := stopIsolatedDaemon(paths, true); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "rc daemon stopped; sessions are unchanged")
+		return 0
+	}
 	if err := defaultLaunchd(paths).Stop(); err != nil {
 		fmt.Fprintf(stderr, "rc: stop failed: %v\n", err)
 		return 1
@@ -331,6 +382,22 @@ func cmdDaemonStop(paths Paths, stdout, stderr io.Writer) int {
 }
 
 func cmdRestart(paths Paths, stdout, stderr io.Writer) int {
+	if !useLaunchdForDaemon(paths) {
+		if err := stopIsolatedDaemon(paths, false); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		if err := ensureDaemonStarted(paths, stdout); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		if _, err := waitForDaemon(paths, 5*time.Second); err != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "rc daemon restarted; running sessions are unchanged")
+		return 0
+	}
 	if err := defaultLaunchd(paths).Restart(); err != nil {
 		fmt.Fprintf(stderr, "rc: restart failed: %v\n", err)
 		return 1
@@ -444,6 +511,7 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var verifierURL, publicURL, listen, tunnelMode, tunnelName, tunnelConfig, cloudflaredPath string
+	publicFromFlag := false
 	createTunnel := false
 	for i := 0; i < len(args); i++ {
 		next := func() (string, bool) {
@@ -466,6 +534,7 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 				return usage()
 			}
 			publicURL = v
+			publicFromFlag = true
 		case "--listen":
 			v, ok := next()
 			if !ok {
@@ -502,25 +571,68 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 			return usage()
 		}
 	}
-	if verifierURL == "" || publicURL == "" {
-		// Re-running setup with no flags reuses the stored
-		// verifier/public URL from the existing config.
-		if _, serr := os.Stat(paths.Config); serr == nil {
-			if loaded, lerr := loadOrCreateConfig(paths.Config); lerr == nil {
-				if verifierURL == "" {
-					verifierURL = loaded.VerifierURL
-				}
-				if publicURL == "" {
-					publicURL = loaded.PublicURL
-				}
-			}
+	// Load any existing config tolerantly BEFORE prompting:
+	// unparseable or unsafe files (bad JSON, wrong permissions)
+	// fail immediately with the real error instead of collecting
+	// answers that would be discarded. Load without creating:
+	// bad flags must not write a default config.json as a side
+	// effect. Re-running setup with no flags reuses the stored
+	// verifier/public URL from this config.
+	cfg := DefaultConfig()
+	if _, serr := os.Stat(paths.Config); serr == nil {
+		loaded, _, lerr := loadConfigForSetup(paths.Config)
+		if lerr != nil {
+			fmt.Fprintf(stderr, "rc: %v\n", lerr)
+			return 1
+		}
+		cfg = loaded
+		if verifierURL == "" {
+			verifierURL = cfg.VerifierURL
+		}
+		if publicURL == "" {
+			publicURL = cfg.PublicURL
 		}
 	}
 	if verifierURL == "" {
 		verifierURL = "https://rc-term.github.io/rc"
 	}
-	if verifierURL == "" || publicURL == "" {
-		return usage()
+	// Guided resolution of the public URL: a stored loopback/http
+	// value (local-only installs, pre-E2EE configs) or a missing
+	// one must never reach validation unexplained — interactive
+	// sessions are asked, scripted ones get the exact flag to pass.
+	var br *bufio.Reader
+	promptReader := func() *bufio.Reader {
+		if br == nil {
+			br = bufio.NewReader(cliStdin)
+		}
+		return br
+	}
+	if !publicFromFlag && !remotePublicURLUsable(publicURL) {
+		if !stdinIsTTY() {
+			fmt.Fprintf(stderr, "rc: setup needs a public https URL for this Mac (the address your tunnel serves).\n  rc setup --public-url https://YOUR-DOMAIN\n")
+			return 2
+		}
+		if publicURL != "" {
+			fmt.Fprintf(stdout, "Current public URL %s cannot be used for remote access (needs https with a non-loopback host).\n", publicURL)
+		}
+		fmt.Fprintln(stdout, "Enter the public https URL your Cloudflare Tunnel serves for this Mac, e.g. https://rc.example.com")
+		got := ""
+		for attempt := 0; attempt < 3 && got == ""; attempt++ {
+			ans, ok := promptSetupLine(promptReader(), stdout, "Public URL: ")
+			if !ok {
+				break
+			}
+			if remotePublicURLUsable(ans) {
+				got = ans
+			} else {
+				fmt.Fprintln(stderr, "rc: public URL must be https with a non-loopback host, e.g. https://rc.example.com")
+			}
+		}
+		if got == "" {
+			fmt.Fprintf(stderr, "rc: setup needs a public https URL.\n  rc setup --public-url https://YOUR-DOMAIN\n")
+			return 2
+		}
+		publicURL = got
 	}
 	if createTunnel && tunnelMode == "external" {
 		return usage()
@@ -531,23 +643,31 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if tunnelName == "" {
 		tunnelName = "rc"
 	}
-	// Load without creating: bad flags must not write a default
-	// config.json as a side effect.
-	cfg := DefaultConfig()
-	if _, serr := os.Stat(paths.Config); serr == nil {
-		loaded, lerr := loadOrCreateConfig(paths.Config)
-		if lerr != nil {
-			fmt.Fprintf(stderr, "rc: %v\n", lerr)
-			return 1
-		}
-		cfg = loaded
-	}
 	// Idempotent re-setup: flags the user did not pass preserve the
 	// stored values instead of resetting tunnel mode/listen (bare
 	// `rc setup` from the dashboard must never silently downgrade
 	// a managed-tunnel install to unconfigured external mode).
 	if tunnelMode == "" {
 		tunnelMode = cfg.TunnelMode
+	}
+	// Guided tunnel-mode choice only when neither flag nor stored
+	// config decided it (fresh / pre-E2EE installs); idempotent
+	// re-setup of a configured install never prompts.
+	if tunnelMode == "" && stdinIsTTY() && !createTunnel {
+		defMode := "external"
+		if _, err := resolveCloudflaredBin(""); err == nil {
+			defMode = "managed"
+		}
+		fmt.Fprintln(stdout, "How will the Cloudflare Tunnel reach this Mac?")
+		fmt.Fprintln(stdout, "  managed  — rc starts and stops cloudflared itself")
+		fmt.Fprintln(stdout, "  external — your own tunnel points at the E2EE listener")
+		ans, ok := promptSetupLine(promptReader(), stdout, fmt.Sprintf("Tunnel mode (managed/external) [%s]: ", defMode))
+		tunnelMode = defMode
+		if ok && (ans == "managed" || ans == "external") {
+			tunnelMode = ans
+		} else if ok && ans != "" {
+			fmt.Fprintf(stderr, "rc: unknown tunnel mode %q, using %s\n", ans, defMode)
+		}
 	}
 	if cloudflaredPath == "" && tunnelMode == "managed" {
 		cloudflaredPath = cfg.CloudflaredPath
@@ -557,6 +677,19 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 			tunnelConfig = cfg.TunnelConfig
 		} else {
 			tunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
+		}
+	}
+	// Offer guided tunnel creation when managed mode was just
+	// chosen interactively and no rc-managed tunnel config exists
+	// yet; declining defers to `rc setup --create-tunnel`.
+	if tunnelMode == "managed" && !createTunnel && stdinIsTTY() {
+		if _, err := os.Stat(tunnelConfig); errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(stdout, "No managed tunnel configuration found yet.")
+			if ans, ok := promptSetupLine(promptReader(), stdout, "Create and configure the Cloudflare Tunnel now (opens cloudflared login in your browser)? [y/N]: "); ok && (strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes")) {
+				createTunnel = true
+			} else {
+				fmt.Fprintln(stdout, "Skipped — run `rc setup --create-tunnel` when ready.")
+			}
 		}
 	}
 	if listen == "" {
@@ -571,6 +704,9 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: setup e2ee: %v\n", err)
+		if strings.Contains(err.Error(), "public_url") {
+			fmt.Fprintln(stderr, "hint: rc setup --public-url https://YOUR-DOMAIN")
+		}
 		return 1
 	}
 	// Guided tunnel creation runs only after every local input
@@ -632,6 +768,28 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. %s\n", out.E2EEListen, nextOn)
 	}
 	return 0
+}
+
+// remotePublicURLUsable reports whether raw can serve as the
+// public URL of a remotely exposed install: https scheme with a
+// non-loopback host (mirrors the ValidateConfig remote rule).
+func remotePublicURLUsable(raw string) bool {
+	u, err := parsePublicURL(raw)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && !isLoopbackHostname(hostFromURL(u))
+}
+
+// promptSetupLine prints prompt and reads one trimmed line.
+// ok=false only on EOF/error with no input read.
+func promptSetupLine(r *bufio.Reader, stdout io.Writer, prompt string) (string, bool) {
+	fmt.Fprint(stdout, prompt)
+	line, err := r.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(line), true
 }
 
 func cmdBundle(paths Paths, args []string, stdout, stderr io.Writer) int {

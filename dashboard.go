@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -13,9 +15,11 @@ import (
 // Guided terminal dashboard: `rc` with no arguments on a TTY.
 // States come from the same live /admin/status snapshot as
 // `rc status` (humanStatus); opening the dashboard never changes
-// exposure. Actions that need the normal terminal (attach, run,
-// setup) exit the dashboard and exec the canonical command after
-// restoring the terminal, so behavior is identical to typing it.
+// exposure. Attach/run exit the dashboard and exec the canonical
+// command after restoring the terminal, so behavior is identical
+// to typing it. Setup is exec'd with RC_SETUP_RETURN=1 and execs
+// back into a fresh dashboard when done (success or failure), so
+// onboarding never dumps the user at a shell prompt mid-flow.
 
 type readRes struct {
 	data []byte
@@ -87,7 +91,14 @@ func fetchDashStatus(paths Paths) (AdminStatus, bool) {
 // the caller owns final terminal restoration signalling via the
 // returned action.
 func runDashboard(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.File) (dashAction, string, int) {
+	return runDashboardMsg(paths, stdin, stdout, termFile, "")
+}
+
+func runDashboardMsg(paths Paths, stdin io.Reader, stdout io.Writer, termFile *os.File, initialMsg string) (dashAction, string, int) {
 	d := &dashboard{paths: paths, out: stdout, useColor: dashboardColorEnabled()}
+	if initialMsg != "" {
+		d.setMessage(initialMsg)
+	}
 	var tio *syscall.Termios
 	raw := false
 	if termFile != nil {
@@ -595,8 +606,12 @@ func (d *dashboard) beginRevoke(daemonOK bool) string {
 
 // cmdDashboard is the `rc` no-arguments TTY entry: run the loop,
 // then exec the canonical command for attach/run/setup actions
-// (terminal already restored, so the child command sees a clean
-// terminal exactly as if typed by hand).
+// (terminal already restored, so the next command sees a clean
+// terminal exactly as if typed by hand). Setup is exec'd with
+// RC_SETUP_RETURN=1: when it ends (success or failure) it execs
+// a fresh dashboard, with the outcome seeded from a result file.
+// A child process cannot be used for setup: the dashboard's
+// async stdin reader would race it for terminal input.
 func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
 	var termFile *os.File
 	if f, ok := cliStdin.(*os.File); ok {
@@ -604,7 +619,7 @@ func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
 			termFile = f
 		}
 	}
-	act, arg, code := runDashboard(paths, cliStdin, stdout, termFile)
+	act, arg, code := runDashboardMsg(paths, cliStdin, stdout, termFile, readSetupResultMsg(paths))
 	if termFile == nil || act == dashNone {
 		return code
 	}
@@ -614,6 +629,7 @@ func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
 		return 1
 	}
 	var argv []string
+	env := os.Environ()
 	switch act {
 	case dashAttach:
 		argv = []string{exe, "attach", arg}
@@ -621,14 +637,61 @@ func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
 		argv = append([]string{exe, "run", "--"}, strings.Fields(arg)...)
 	case dashSetup:
 		argv = []string{exe, "setup"}
+		env = append(filterEnvPrefix(env, "RC_SETUP_RETURN="), "RC_SETUP_RETURN=1")
 	default:
 		return code
 	}
-	if err := syscall.Exec(exe, argv, os.Environ()); err != nil {
+	if err := syscall.Exec(exe, argv, env); err != nil {
 		fmt.Fprintf(stderr, "rc: exec %s: %v\n", argv[1], err)
 		return 1
 	}
 	return code // unreachable on successful exec
+}
+
+func filterEnvPrefix(env []string, prefix string) []string {
+	out := env[:0]
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+const setupResultName = "setup-result.json"
+
+// writeSetupResult records a dashboard-launched setup outcome so
+// the dashboard it execs back into can seed its footer message.
+func writeSetupResult(paths Paths, code int) {
+	if err := ensurePrivateDir(paths.DataDir); err != nil {
+		return
+	}
+	b, err := json.Marshal(map[string]int{"code": code})
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomic(filepath.Join(paths.DataDir, setupResultName), append(b, '\n'), 0o600)
+}
+
+// readSetupResultMsg consumes a pending setup result (if any) and
+// returns the dashboard footer message for it.
+func readSetupResultMsg(paths Paths) string {
+	p := filepath.Join(paths.DataDir, setupResultName)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	_ = os.Remove(p)
+	var r struct {
+		Code int `json:"code"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return ""
+	}
+	if r.Code != 0 {
+		return "setup did not complete — scroll up for the error, fix it and press S to retry"
+	}
+	return "setup complete — remote access is still OFF until you press O"
 }
 
 func (d *dashboard) revokeSoleDevice() string {

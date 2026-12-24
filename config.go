@@ -192,42 +192,56 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func loadOrCreateConfig(path string) (Config, error) {
+// decodeConfigFile reads and decodes the config file with all
+// file-safety checks (regular file, 0600, owner, size) but no
+// semantic validation. exists=false (with DefaultConfig) when
+// the file is absent.
+func decodeConfigFile(path string) (cfg Config, exists bool, migrated bool, data []byte, err error) {
 	if dir := filepath.Dir(path); dir != "" {
 		if err := ensurePrivateDir(dir); err != nil {
-			return Config{}, err
+			return Config{}, false, false, nil, err
 		}
 	}
-	cfg := DefaultConfig()
 	info, err := os.Lstat(path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return Config{}, fmt.Errorf("stat config: %w", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultConfig(), false, false, nil, nil
 		}
+		return Config{}, false, false, nil, fmt.Errorf("stat config: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return Config{}, false, false, nil, fmt.Errorf("config %s is not a regular file", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return Config{}, false, false, nil, fmt.Errorf("config %s has permissions %o; require 0600 (run: chmod 600 %s)", path, info.Mode().Perm(), path)
+	}
+	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
+		return Config{}, false, false, nil, fmt.Errorf("config %s owned by a different user", path)
+	}
+	if info.Size() > 64<<10 {
+		return Config{}, false, false, nil, errors.New("config file too large")
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		return Config{}, false, false, nil, fmt.Errorf("read config: %w", err)
+	}
+	cfg, migrated, err = decodeConfigWithMigration(data)
+	if err != nil {
+		return Config{}, false, false, nil, fmt.Errorf("parse config: %w", err)
+	}
+	return cfg, true, migrated, data, nil
+}
+
+func loadOrCreateConfig(path string) (Config, error) {
+	cfg, exists, migrated, data, err := decodeConfigFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if !exists {
 		if err := saveConfig(path, cfg); err != nil {
 			return Config{}, err
 		}
 		return cfg, nil
-	}
-	if !info.Mode().IsRegular() {
-		return Config{}, fmt.Errorf("config %s is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return Config{}, fmt.Errorf("config %s has permissions %o; require 0600 (run: chmod 600 %s)", path, info.Mode().Perm(), path)
-	}
-	if uid, ok := fileOwnerUID(info); !ok || int(uid) != os.Geteuid() {
-		return Config{}, fmt.Errorf("config %s owned by a different user", path)
-	}
-	if info.Size() > 64<<10 {
-		return Config{}, errors.New("config file too large")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Config{}, fmt.Errorf("read config: %w", err)
-	}
-	cfg, migrated, err := decodeConfigWithMigration(data)
-	if err != nil {
-		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 	if err := ValidateConfig(cfg); err != nil {
 		return Config{}, err
@@ -238,6 +252,18 @@ func loadOrCreateConfig(path string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// loadConfigForSetup reads an existing config for `rc setup`
+// without semantic validation. Setup's job is to repair
+// incomplete configurations (e2ee_listen without verifier_url,
+// loopback public_url, ...), which strict loading would reject
+// before any prompt or default could fix them. File-safety
+// checks still apply, and the completed configuration is fully
+// validated on save (configureSetupE2EEFull + saveConfig).
+func loadConfigForSetup(path string) (Config, bool, error) {
+	cfg, exists, _, _, err := decodeConfigFile(path)
+	return cfg, exists, err
 }
 
 // legacyConfigKeys are fields from older rc versions that current

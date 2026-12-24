@@ -914,3 +914,217 @@ func TestVerifyOutputNoTerminalSecrets(t *testing.T) {
 		t.Fatalf("verify diagnostics leaked terminal content:\n%s", out.String())
 	}
 }
+
+// --- Guided setup regressions ---
+//
+// Bare `rc setup` (what the dashboard S key runs) must guide both
+// fresh installs (no config) and pre-E2EE installs whose stored
+// public_url is loopback http. Previously the stored loopback
+// value flowed straight into validation and setup died with
+// "remote listeners require an https public_url..." and no prompt.
+
+func seedLegacyLoopbackConfig(t *testing.T, paths Paths) []byte {
+	t.Helper()
+	raw := []byte("{\n  \"listen\": \"127.0.0.1:8787\",\n  \"public_url\": \"http://127.0.0.1:8787\",\n  \"require_pop\": true,\n  \"max_devices\": 1,\n  \"poll_interval\": \"350ms\",\n  \"max_lines\": 2000,\n  \"max_bytes\": 262144,\n  \"max_clients\": 8,\n  \"device_ttl_days\": 10,\n  \"max_connections\": 64\n}\n")
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Config, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func stubSetupInput(t *testing.T, input string, tty bool) {
+	t.Helper()
+	oldStdin, oldTTY := cliStdin, stdinIsTTY
+	cliStdin = strings.NewReader(input)
+	stdinIsTTY = func() bool { return tty }
+	t.Cleanup(func() { cliStdin, stdinIsTTY = oldStdin, oldTTY })
+}
+
+func TestSetupGuidedExistingLoopbackConfig(t *testing.T) {
+	paths := testDaemonPaths(t)
+	seedLegacyLoopbackConfig(t, paths)
+	stubSetupInput(t, "https://rc.example.com\nexternal\n", true)
+	var out, errOut bytes.Buffer
+	if code := cmdSetup(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("guided setup code=%d err=%q out=%q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "Public URL") {
+		t.Fatalf("no guided prompt shown:\n%s", out.String())
+	}
+	got, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PublicURL != "https://rc.example.com" || got.E2EEListen != "127.0.0.1:8787" ||
+		got.VerifierURL != "https://rc-term.github.io/rc" || got.TunnelMode != "external" {
+		t.Fatalf("saved config wrong: %+v", got)
+	}
+}
+
+func TestSetupGuidedFreshConfig(t *testing.T) {
+	paths := testDaemonPaths(t)
+	stubSetupInput(t, "https://rc.example.com\nexternal\n", true)
+	var out, errOut bytes.Buffer
+	if code := cmdSetup(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("guided fresh setup code=%d err=%q out=%q", code, errOut.String(), out.String())
+	}
+	got, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PublicURL != "https://rc.example.com" || got.E2EEListen != "127.0.0.1:8787" || got.TunnelMode != "external" {
+		t.Fatalf("saved config wrong: %+v", got)
+	}
+}
+
+func TestSetupGuidedManagedDeclinesCreate(t *testing.T) {
+	paths := testDaemonPaths(t)
+	stubSetupInput(t, "https://rc.example.com\nmanaged\nn\n", true)
+	var out, errOut bytes.Buffer
+	if code := cmdSetup(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("guided managed setup code=%d err=%q out=%q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "Create and configure the Cloudflare Tunnel now") {
+		t.Fatalf("create-tunnel offer not shown:\n%s", out.String())
+	}
+	got, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TunnelMode != "managed" {
+		t.Fatalf("TunnelMode=%q, want managed", got.TunnelMode)
+	}
+}
+
+func TestSetupNonInteractiveLoopbackNeedsFlag(t *testing.T) {
+	paths := testDaemonPaths(t)
+	raw := seedLegacyLoopbackConfig(t, paths)
+	stubSetupInput(t, "", false)
+	var out, errOut bytes.Buffer
+	if code := cmdSetup(paths, nil, &out, &errOut); code != 2 {
+		t.Fatalf("code=%d, want 2 err=%q out=%q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(errOut.String(), "--public-url") {
+		t.Fatalf("no flag guidance: %q", errOut.String())
+	}
+	after, err := os.ReadFile(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(raw) {
+		t.Fatal("config modified by refused non-interactive setup")
+	}
+}
+
+func TestSetupFlagOverridesStoredLoopback(t *testing.T) {
+	paths := testDaemonPaths(t)
+	seedLegacyLoopbackConfig(t, paths)
+	stubSetupInput(t, "", false)
+	var out, errOut bytes.Buffer
+	code := cmdSetup(paths, []string{"--public-url", "https://rc.example.com", "--tunnel", "external"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("flag setup code=%d err=%q out=%q", code, errOut.String(), out.String())
+	}
+	got, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PublicURL != "https://rc.example.com" {
+		t.Fatalf("PublicURL=%q, want flag value", got.PublicURL)
+	}
+}
+
+// A config with e2ee_listen but no verifier_url fails strict
+// loading; setup must tolerate it, fill the official verifier
+// default, and save a valid config (guided recovery).
+func TestSetupToleratesE2EEListenWithoutVerifier(t *testing.T) {
+	paths := testDaemonPaths(t)
+	raw := []byte("{\"listen\":\"127.0.0.1:8787\",\"e2ee_listen\":\"127.0.0.1:8788\",\"public_url\":\"http://127.0.0.1:8787\",\"require_pop\":true,\"max_devices\":1,\"poll_interval\":\"350ms\",\"max_lines\":2000,\"max_bytes\":262144,\"max_clients\":8,\"device_ttl_days\":10,\"max_connections\":64}\n")
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Config, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateConfig(paths.Config); err == nil {
+		t.Fatal("strict load must reject e2ee_listen without verifier_url (premise)")
+	}
+	stubSetupInput(t, "https://rc.example.com\nexternal\n", true)
+	var out, errOut bytes.Buffer
+	if code := cmdSetup(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("setup code=%d err=%q out=%q", code, errOut.String(), out.String())
+	}
+	got, err := loadOrCreateConfig(paths.Config)
+	if err != nil {
+		t.Fatalf("saved config must load strictly: %v", err)
+	}
+	if got.VerifierURL != "https://rc-term.github.io/rc" || got.PublicURL != "https://rc.example.com" || got.E2EEListen != "127.0.0.1:8788" {
+		t.Fatalf("saved config wrong: %+v", got)
+	}
+}
+
+// An unparseable config must fail setup immediately with the
+// parse error — before any prompt collects answers to discard.
+func TestSetupMalformedConfigFailsBeforePrompts(t *testing.T) {
+	paths := testDaemonPaths(t)
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Config, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubSetupInput(t, "https://rc.example.com\n", true)
+	var out, errOut bytes.Buffer
+	if code := cmdSetup(paths, nil, &out, &errOut); code != 1 {
+		t.Fatalf("code=%d, want 1 err=%q out=%q", code, errOut.String(), out.String())
+	}
+	if strings.Contains(out.String(), "Public URL:") {
+		t.Fatalf("prompted before load error:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "parse config") {
+		t.Fatalf("err=%q, want parse config error", errOut.String())
+	}
+}
+
+// Dashboard-launched setup returns via exec with the outcome in a
+// result file; the fresh dashboard seeds its footer from it.
+func TestSetupResultSeedsDashboardMessage(t *testing.T) {
+	paths := testDaemonPaths(t)
+	writeSetupResult(paths, 0)
+	if msg := readSetupResultMsg(paths); !strings.Contains(msg, "setup complete") {
+		t.Fatalf("success msg=%q", msg)
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, setupResultName)); !os.IsNotExist(err) {
+		t.Fatalf("result file not consumed: %v", err)
+	}
+	writeSetupResult(paths, 1)
+	if msg := readSetupResultMsg(paths); !strings.Contains(msg, "setup did not complete") {
+		t.Fatalf("failure msg=%q", msg)
+	}
+	if msg := readSetupResultMsg(paths); msg != "" {
+		t.Fatalf("no result file must seed nothing, got %q", msg)
+	}
+}
+
+// Regression: isolated `rc stop` must never stop the launchd
+// daemon (global label) and must refuse to signal our own pid
+// (in-process test daemon reports the test binary's pid).
+func TestDaemonStopIsolatedRefusesOwnPid(t *testing.T) {
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	t.Setenv("RC_HOME", paths.DataDir)
+	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	var out, errOut bytes.Buffer
+	if code := cmdDaemonStop(paths, &out, &errOut); code != 1 {
+		t.Fatalf("isolated stop code=%d, want 1 (refusal) out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "refusing to signal") {
+		t.Fatalf("err=%q, want refusal", errOut.String())
+	}
+	if _, ok := fetchDashStatus(paths); !ok {
+		t.Fatal("daemon must still be reachable after refused stop")
+	}
+}
