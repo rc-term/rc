@@ -37,8 +37,11 @@ LOG_PATH = os.environ.get("RC_BLACKBOX_LOG", "/tmp/rc-blackbox-receipts.txt")
 # symlink at the log path instead of truncating its target.
 try:
     _log_fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-except OSError:
-    _log_fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+except OSError as _e:
+    # Closure (NEW receipt): NEVER fall back to a followable
+    # open — that would truncate a symlink target. Fail closed.
+    raise SystemExit(f"refusing to open receipt log {LOG_PATH}: {_e} "
+                     "(planted symlink or unwritable path?)")
 LOG = os.fdopen(_log_fd, "w")
 LIVE_BEFORE = "?"
 
@@ -208,6 +211,16 @@ def cleanup_home(env, home):
     # then confirm it is gone. Never signals by name/pid from metadata.
     # Both the stop exit code AND the daemon-down state are asserted
     # steps: a leaked isolated daemon FAILS the gate (false-PASS fix #4).
+    # The exact pre-stop daemon PID must also be DEAD afterwards —
+    # socket-down alone hid a zombie-daemon leak (closure NEW-shutdown).
+    pre_pid = None
+    try:
+        _, st_out = cli(env, "status", timeout=10)
+        m = re.search(r"Running \(pid (\d+)", st_out)
+        if m:
+            pre_pid = int(m.group(1))
+    except Exception:
+        pass
     try:
         code, out = cli(env, "stop", timeout=15)
         # Exit 0, or the explicit not-running refusal when the
@@ -221,6 +234,9 @@ def cleanup_home(env, home):
     time.sleep(0.8)
     down = daemon_is_down(env)
     step(CUR_CASE, f"cleanup: isolated daemon confirmed down", down)
+    if pre_pid is not None:
+        step(CUR_CASE, "cleanup: pre-stop daemon PROCESS is dead (no zombie leak)",
+             wait_pid_dead(pre_pid, timeout=8), f"pid={pre_pid}")
 
 DASH = r"Self-hosted remote terminal"
 KEYS = r"\[A\]ttach \[N\]ew \[P\]air \[V\]erify"
@@ -303,7 +319,12 @@ def heartbeat_advanced(text, min_beat):
 
 def daemon_is_down(env):
     code, out = cli(env, "status", timeout=10)
-    return "daemon up" not in out and "Running (pid" not in out
+    # cmdStatus exits 1 with an explicit down/unreachable line
+    # when the daemon is absent; exit 0 means UP. Require both
+    # the code and the marker (closure L03: code was ignored).
+    return (code == 1 and "Running (pid" not in out
+            and ("daemon not running" in out or "daemon unreachable" in out
+                 or "daemon not responding" in out))
 
 def press_o(case, sess, env, expect_on=True):
     m = sess.mark()
@@ -330,9 +351,7 @@ def validate_pair_payload(text):
     structurally (row count/width) by the caller."""
     m = re.search(r"https://rc-term\.github\.io/rc/#v=2&[^\s\"']+", text)
     if not m:
-        m = re.search(r"https://[^\s\"']*#v=2&[^\s\"']+", text)
-    if not m:
-        return False, "no v2 pair URL on screen"
+        return False, "no v2 pair URL on the OFFICIAL verifier host on screen"
     url = m.group(0)
     frag = url.split("#", 1)[1]
     from urllib.parse import unquote
@@ -345,8 +364,10 @@ def validate_pair_payload(text):
         return False, f"fragment v/role wrong: v={q.get('v')} role={q.get('role')}"
     if q.get("relay") != "https://rc.example.com":
         return False, f"relay wrong: {q.get('relay')}"
-    if len(q.get("cap", "")) < 20 or len(q.get("secret", "")) < 20:
-        return False, "cap/secret missing or short"
+    for _f in ("cap", "secret"):
+        _v = q.get(_f, "")
+        if len(_v) != 43 or not re.fullmatch(r"[A-Za-z0-9_\-]+", _v):
+            return False, f"{_f} malformed (want 43-char base64url token)"
     mac = q.get("mac", "")
     try:
         import base64 as _b64
@@ -360,9 +381,11 @@ def validate_pair_payload(text):
     if "min" not in q:
         return False, "min bundle floor missing"
     try:
-        int(q["min"])
+        _minv = int(q["min"])
     except ValueError:
         return False, "min not an integer"
+    if _minv < 1:
+        return False, f"min floor {_minv} < 1 (rollback protection absent)"
     return True, "payload ok"
 
 def do_pair(case, sess, env=None):
@@ -458,10 +481,22 @@ def qr_decode_check(text):
     except Exception as e:
         return False, f"zbarimg failed to run: {e}"
     decoded = r.stdout.strip()
+    if r.returncode != 0:
+        return False, f"zbarimg exit {r.returncode} (decode failed): {r.stderr.strip()[:200]}"
     if not decoded:
         return False, "zbarimg decoded nothing from glyphs"
     ok, why = validate_pair_payload(decoded)
-    return ok, f"decoded payload validation: {why}"
+    if not ok:
+        return False, f"decoded payload validation: {why}"
+    # The QR must encode EXACTLY the printed URL (closure L03:
+    # a payload-valid but DIFFERENT decoded URL is a failure —
+    # the operator scans the QR, not the printed text).
+    pm = re.search(r"https://rc-term\.github\.io/rc/#v=2&[^\s\"']+", text)
+    if not pm:
+        return False, "no printed official URL to compare QR against"
+    if decoded != pm.group(0):
+        return False, "QR decoded URL differs from printed URL"
+    return True, "decoded payload validation: payload ok; QR == printed URL"
 
 def do_verify(case, sess):
     """Assert EVERY applicable level explicitly (false-PASS fix
@@ -480,6 +515,14 @@ def do_verify(case, sess):
     step(case, "verify report completes (Result line)", ok3,
          excerpt(sess, m, 700).replace("\n", " | ")[:700])
     text = sess.text()[m:]
+    # Closure L03: a report containing Signature FAIL / Result
+    # FAIL must NOT pass. Absence of FAIL verdicts is asserted
+    # explicitly (the isolated-edge Level B FAIL below is the
+    # one expected FAIL line).
+    other_lines = [l for l in text.splitlines() if "Tunnel endpoint (public URL)" not in l]
+    no_fail = not any(re.search(r"\bFAIL\b", l) for l in other_lines)
+    step(case, "verify report: no FAIL outside expected Level B line", no_fail,
+         re.search(r"Result:[^\n]*", text).group(0) if re.search(r"Result:[^\n]*", text) else "")
     okb, _ = sess.expect(r"Tunnel endpoint \(public URL\).*FAIL", since=m, timeout=5)
     step(case, "Level B tunnel endpoint present+FAIL (simulated edge: fake DNS by design)", okb)
     okb2, _ = sess.expect(r"RC <-> cloudflared boundary canary.*NOT TESTED", since=m, timeout=5)
@@ -489,7 +532,7 @@ def do_verify(case, sess):
     sess.send(" ", settle=0.6)
     ok4, _ = sess.expect(KEYS, since=m, timeout=15)
     step(case, "V returns to dashboard on keypress", ok4)
-    return ok and ok2 and ok3 and okb and okb2 and okc and ok4
+    return ok and ok2 and ok3 and no_fail and okb and okb2 and okc and ok4
 
 def reattach_and_check(case, env, min_beat):
     """Respawn dashboard, attach first session (Enter), prove heartbeat advanced."""
@@ -743,8 +786,8 @@ def run_mutations(real_env):
          heartbeat_advanced("HEARTBEAT 7\nHEARTBEAT 8\n", 7) is True)
     # M2: wrong-relay / short-mac pair payloads must be rejected.
     good_mac = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    good = ("https://rc-term.github.io/rc/#v=2&role=enroll&cap=" + "c" * 40 +
-            "&secret=" + "s" * 40 + "&mac=" + good_mac +
+    good = ("https://rc-term.github.io/rc/#v=2&role=enroll&cap=" + "c" * 43 +
+            "&secret=" + "s" * 43 + "&mac=" + good_mac +
             "&relay=https://rc.example.com&min=1&exp=" + str(int(time.time()) + 600))
     step(case, "mutation pair-payload good synthetic accepted",
          validate_pair_payload(good)[0] is True)
@@ -756,6 +799,15 @@ def run_mutations(real_env):
          validate_pair_payload(bad_mac)[0] is False)
     step(case, "mutation pair-payload missing min detected",
          validate_pair_payload(good.replace("&min=1", ""))[0] is False)
+    step(case, "mutation pair-payload short cap detected",
+         validate_pair_payload(good.replace("c" * 43, "c" * 40))[0] is False)
+    step(case, "mutation pair-payload zero min detected",
+         validate_pair_payload(good.replace("&min=1", "&min=0"))[0] is False)
+    step(case, "mutation pair-payload non-official host detected",
+         validate_pair_payload(good.replace("rc-term.github.io", "evil.example.com"))[0] is False)
+    step(case, "mutation do_verify FAIL-line detection sanity",
+         bool(re.search(r"\bFAIL\b", "Signed application bundle FAIL")) and
+         not re.search(r"\bFAIL\b", "E2EE NOT VERIFIED (see failures)"))
     # M3: redaction must strip cap/secret/mac values and QR runs.
     sample = ("url cap=" + "c" * 40 + " secret=" + "s" * 40 +
               " mac=" + "A" * 43 + "\n" + "█" * 30)
