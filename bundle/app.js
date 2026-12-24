@@ -341,9 +341,9 @@
   // keypair WITHOUT clobbering a different tab's staged keypair
   // (closure M09): inside one readwrite transaction it re-reads
   // the stored record; adoption is scoped to THIS enrollment
-  // (closure M09 delta3): staged records always adopt; enrolled
-  // records adopt only on enrollCapHash match; a different-QR
-  // enrolled record is replaced by the caller's fresh keypair.
+  // (closure M09 delta3/delta4): staged and enrolled records
+  // alike adopt only on enrollCapHash match; anything else is
+  // replaced by the caller's fresh keypair.
   // Resolves on transaction complete.
   async function stageDeviceRecord(record) {
     const db = await new Promise((resolve, reject) => {
@@ -360,13 +360,16 @@
       getReq.onsuccess = () => {
         const cur = getReq.result;
         // Adopt an existing record only when it belongs to THIS
-        // enrollment (closure M09 delta3): staged records always
-        // adopt (retry key convergence); enrolled records adopt
-        // only on enrollCapHash match. A different-QR enrolled
-        // record is replaced by the caller's fresh keypair —
-        // adopting it would resurrect a revoked identity.
+        // enrollment (closure M09 delta3/delta4): BOTH staged
+        // and enrolled records require an enrollCapHash match.
+        // A staged record from a PRIOR QR must not be adopted:
+        // it would reuse a possibly-revoked keypair and poison
+        // enrollCapHash (ready save would persist the old hash
+        // under the new device id, breaking later same-QR
+        // recovery). Legacy hash-less records are replaced by
+        // the caller's fresh keypair (one-time re-pair).
         if (cur && cur.privateKey && cur.publicKey &&
-            (!cur.deviceID || (record.enrollCapHash && cur.enrollCapHash === record.enrollCapHash))) {
+            record.enrollCapHash && cur.enrollCapHash === record.enrollCapHash) {
           adopted = cur;
         } else {
           store.put(record, 'device');
@@ -600,7 +603,7 @@
       const capHash = Array.from(capHashBytes).map((b) => b.toString(16).padStart(2, '0')).join('');
       let kp = null;
       const reusable = record && record.privateKey && record.publicKey &&
-        (!record.deviceID || (record.enrollCapHash && record.enrollCapHash === capHash));
+        record.enrollCapHash && record.enrollCapHash === capHash;
       if (reusable) {
         kp = record;
       } else {

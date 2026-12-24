@@ -365,6 +365,16 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				}
 			}
 		}
+		// exitBacklog drains what fits into sendQueue on
+		// detach/EOF and flags any residue as dropped
+		// (closure M15b delta4: returning with a non-empty
+		// backlog previously discarded those chunks silently).
+		exitBacklog := func() {
+			flushBacklog()
+			if len(backlog) > 0 {
+				inputAbandoned.Store(true)
+			}
+		}
 		for {
 			flushBacklog()
 			var spaceC chan []byte
@@ -381,7 +391,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 						pushBacklog(forward)
 					}
 					if detach {
-						flushBacklog()
+						exitBacklog()
 						detached.Store(true)
 						return
 					}
@@ -389,7 +399,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				}
 				if r.err != nil {
 					stdinEOF.Store(true)
-					flushBacklog()
+					exitBacklog()
 					return
 				}
 			case spaceC <- head:

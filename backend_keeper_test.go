@@ -428,6 +428,12 @@ func TestLocalClientDetachWhileWedged(t *testing.T) {
 		t.Fatal("client did not detach within grace behind wedged keeper (M15)")
 	}
 	<-wrote
+	// Closure M15b delta4: with this much input wedged behind a
+	// non-reading child, the detach report must admit dropped
+	// input — a clean detach claim would be a silent loss.
+	if !strings.Contains(stderrBuf.String(), "dropped") {
+		t.Fatalf("wedged detach stderr=%q, want dropped-input notice", stderrBuf.String())
+	}
 }
 
 func TestLocalClientStdoutBrokenDetaches(t *testing.T) {
