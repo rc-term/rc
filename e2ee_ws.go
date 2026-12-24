@@ -43,6 +43,14 @@ type E2EEServer struct {
 	pending        chan struct{}
 	authed         chan struct{}
 	lastHandshake  atomic.Int64 // unix nano of last authenticated handshake
+	// Authenticated-frame counters for rc verify Level C:
+	// totals since process start, with baselines stamped at each
+	// handshake so liveFrameDeltas reports traffic on the live
+	// connection(s) since the last handshake.
+	framesIn      atomic.Int64
+	framesOut     atomic.Int64
+	framesInBase  atomic.Int64
+	framesOutBase atomic.Int64
 	// readIdleDur overrides the keepalive ping interval when >0
 	// (tests); zero uses e2eeReadIdleTimeout.
 	readIdleDur time.Duration
@@ -50,6 +58,22 @@ type E2EEServer struct {
 
 // authedCount reports currently authenticated E2EE connections.
 func (e *E2EEServer) authedCount() int { return len(e.authed) }
+
+// liveFrameDeltas returns authenticated (post-handshake AEAD)
+// frames received and sent since the last completed handshake.
+// rc verify Level C uses it to prove the currently connected
+// enrolled device has exercised the channel in both directions.
+func (e *E2EEServer) liveFrameDeltas() (int64, int64) {
+	in := e.framesIn.Load() - e.framesInBase.Load()
+	out := e.framesOut.Load() - e.framesOutBase.Load()
+	if in < 0 {
+		in = 0
+	}
+	if out < 0 {
+		out = 0
+	}
+	return in, out
+}
 
 // lastHandshakeAt returns the last successful authenticated
 // handshake time, or the zero time if none yet.
@@ -187,6 +211,7 @@ func (c *e2eeConn) writeFrame(ctx context.Context, plain []byte) error {
 		c.ws.CloseNow()
 		return err
 	}
+	c.e.framesOut.Add(1)
 	return nil
 }
 
@@ -210,6 +235,7 @@ func (c *e2eeConn) readFrame(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, errE2EEHandshake
 	}
+	c.e.framesIn.Add(1)
 	return pt, nil
 }
 
@@ -312,6 +338,8 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.lastHandshake.Store(time.Now().UnixNano())
+	e.framesInBase.Store(e.framesIn.Load())
+	e.framesOutBase.Store(e.framesOut.Load())
 	defer e.web.revocations.unregister(regID)
 	watchDone := make(chan struct{})
 	defer close(watchDone)

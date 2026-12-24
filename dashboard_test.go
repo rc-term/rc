@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -102,10 +103,11 @@ func TestVerifyLevelAPassesIsolated(t *testing.T) {
 	for _, want := range []string{
 		"Mac signature + device auth    PASS",
 		"Encrypted canary (client -> Mac)           PASS",
+		"Ingress-boundary canary (tap)              PASS",
 		"Tamper rejection                           PASS",
 		"Replay rejection                           PASS",
 		"Unauthorized device rejection              PASS",
-		"Physical iPhone acceptance                 NOT TESTED",
+		"Physical iPhone E2EE channel               NOT TESTED",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("verify output missing %q:\n%s", want, out.String())
@@ -533,5 +535,115 @@ func TestVerifyEdgeManifest(t *testing.T) {
 	defer tampered.Close()
 	if ok, _ := verifyEdgeManifest(tampered.URL, priv); ok {
 		t.Fatal("tampered app.js accepted")
+	}
+}
+
+// The Level-A tap detector must fire on planted plaintext and
+// stay silent on ciphertext-shaped bytes; otherwise the
+// ingress-boundary PASS line would be vacuous.
+func TestWireLeakLabels(t *testing.T) {
+	canary := "rc-verify-canary-deadbeef"
+	cases := []struct {
+		name string
+		wire []byte
+		want int
+	}{
+		{"canary plaintext", []byte("GET /ws HTTP/1.1\r\n\r\n" + canary), 1},
+		{"echo plaintext", []byte("\x01\x02verify-echo\x03"), 1},
+		{"op keys plaintext", []byte(`{"op":"paste","sessionId":"x"}`), 1},
+		{"ciphertext only", []byte{0x7a, 0x11, 0xfe, 0x42, 0x09, 0xbb}, 0},
+		{"empty", nil, 0},
+	}
+	for _, tc := range cases {
+		if got := wireLeakLabels(tc.wire, canary); len(got) != tc.want {
+			t.Errorf("%s: leaks=%v, want %d label(s)", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Level C counters: flight-3 must not count as inbound traffic;
+// the ready frame counts outbound; a ping/pong pair counts both
+// ways; a fresh handshake resets the baseline.
+func TestE2EELiveFrameDeltas(t *testing.T) {
+	iso, err := setupVerifyIsolated(Paths{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iso.close()
+	client, err := iso.dialAuthed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.close()
+	in, out := iso.e2ee.liveFrameDeltas()
+	if in != 0 {
+		t.Fatalf("inbound delta after handshake = %d, want 0", in)
+	}
+	if out < 1 {
+		t.Fatalf("outbound delta after ready = %d, want >=1", out)
+	}
+	if err := client.sendOp(map[string]any{"op": "ping", "rid": "lc1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.readOp(); err != nil {
+		t.Fatal(err)
+	}
+	in, out = iso.e2ee.liveFrameDeltas()
+	if in < 1 || out < 2 {
+		t.Fatalf("deltas after ping/pong in=%d out=%d, want in>=1 out>=2", in, out)
+	}
+	c2, err := iso.dialAuthed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.close()
+	in, out = iso.e2ee.liveFrameDeltas()
+	if in != 0 {
+		t.Fatalf("inbound delta after re-handshake = %d, want 0 (baseline reset)", in)
+	}
+	if out < 1 {
+		t.Fatalf("outbound delta after re-handshake = %d, want >=1 (ready)", out)
+	}
+}
+
+// Diagnostics must never echo real terminal content: rc verify
+// runs against a live daemon whose session output contains a
+// secret canary; the secret must appear nowhere in verify's
+// output (Levels A/B/C use synthetic data and counters only).
+func TestVerifyOutputNoTerminalSecrets(t *testing.T) {
+	e := newFakeTestEnv(t)
+	e.startSession(t, "secretwork", 80, 24, "/bin/sh", "-c", "exec cat")
+	const secret = "rc-secret-canary-do-not-print-7f3a"
+	e.sendLiteral(t, "secretwork", secret+"\n")
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(e.capture(t, "secretwork"), secret) {
+		if time.Now().After(deadline) {
+			t.Fatal("secret never reached the session output; test would be vacuous")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.VerifierURL = "https://rc-term.github.io/rc"
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.E2EEListen = "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	cfg.RequirePoP = true
+	cfg.TunnelMode = "external"
+	if err := saveConfig(paths.Config, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
+		t.Fatal(err)
+	}
+	_ = startTestDaemon(t, e, paths, cfg)
+
+	var out bytes.Buffer
+	summary, aPassed := runVerify(paths, &out)
+	if !aPassed {
+		t.Fatalf("Level A should pass:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), secret) || strings.Contains(summary, secret) {
+		t.Fatalf("verify diagnostics leaked terminal content:\n%s", out.String())
 	}
 }

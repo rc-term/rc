@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,14 +40,19 @@ import (
 //	Level B (when configured/exposed): manifest fetched through
 //	  the real public URL (edge reachability + bundle signature
 //	  verified against the pinned Mac key) and rejection of an
-//	  unauthenticated handshake through the edge. The byte-level
-//	  RC<->cloudflared boundary canary is NOT TESTED here: the
-//	  tunnel ingress targets this same loopback listener whose
-//	  frames Level A proves are AEAD ciphertext after handshake.
-//	Level C (physical phone): reported OBSERVED only when the
-//	  daemon has an authenticated E2EE client connected now; the
-//	  browser-side decryption half is exercised by that client's
-//	  own session, not by this command.
+//	  unauthenticated handshake through the edge. A tap on the
+//	  live named tunnel is NOT TESTED here (it would need a tap
+//	  at the production listener); Level A taps an identical
+//	  isolated origin listener — the socket cloudflared dials —
+//	  and proves only handshake material and AEAD ciphertext
+//	  cross it.
+//	Level C (physical phone): PASS only when the daemon reports
+//	  an authenticated client whose connection has carried
+//	  AEAD-valid frames in both directions since its handshake
+//	  (enrolled-key possession proven inbound; delivery plus
+//	  the client's own session behavior prove the outbound
+//	  half). Rendering/input feel remain the owner's manual
+//	  acceptance, not this check.
 
 type verifyCheck struct {
 	Name   string
@@ -261,6 +268,22 @@ func verifyLevelA(paths Paths) ([]verifyCheck, bool) {
 		add("Encrypted canary (Mac -> client)", verifyPass, "decrypted with the session key only")
 	}
 
+	// Boundary tap: every byte that crossed the isolated origin
+	// listener (the socket cloudflared dials in production) must
+	// be handshake material or AEAD ciphertext — no plaintext
+	// canary, echo text, or op JSON keys.
+	wire := iso.tap.bytes()
+	switch leaks := wireLeakLabels(wire, canary); {
+	case iso.tap.overflowed():
+		add("Ingress-boundary canary (tap)", verifyFail, "capture overflowed; boundary observation incomplete")
+	case len(leaks) > 0:
+		add("Ingress-boundary canary (tap)", verifyFail, "plaintext at origin listener: "+strings.Join(leaks, ", "))
+	case len(wire) == 0:
+		add("Ingress-boundary canary (tap)", verifyFail, "no bytes captured at origin listener")
+	default:
+		add("Ingress-boundary canary (tap)", verifyPass, fmt.Sprintf("%d wire bytes, plaintext markers absent", len(wire)))
+	}
+
 	// Tamper: flip a byte in a valid next frame; server must drop.
 	if err := client.sendTampered(); err != nil {
 		add("Tamper rejection", verifyPass, "connection dropped, frame unauthenticated")
@@ -295,6 +318,8 @@ type verifyIsolated struct {
 	web        *WebServer
 	pub        *bundlePublisher
 	stub       *verifyStubBackend
+	e2ee       *E2EEServer
+	tap        *byteCapture
 	macPriv    ed25519.PrivateKey
 	macPub     ed25519.PublicKey
 	devPriv    *ecdsa.PrivateKey
@@ -302,6 +327,95 @@ type verifyIsolated struct {
 	deviceName string
 	bundleVer  uint32
 	wsURL      string
+}
+
+// byteCapture is a bounded record of every byte crossing the
+// isolated origin listener, in both directions.
+type byteCapture struct {
+	mu       sync.Mutex
+	buf      []byte
+	capacity int
+	overflow bool
+}
+
+func newByteCapture(capacity int) *byteCapture {
+	return &byteCapture{capacity: capacity}
+}
+
+func (b *byteCapture) add(p []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.buf)+len(p) > b.capacity {
+		b.overflow = true
+		if take := b.capacity - len(b.buf); take > 0 {
+			b.buf = append(b.buf, p[:take]...)
+		}
+		return
+	}
+	b.buf = append(b.buf, p...)
+}
+
+func (b *byteCapture) bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte{}, b.buf...)
+}
+
+func (b *byteCapture) overflowed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.overflow
+}
+
+// wireLeakLabels names plaintext markers found in captured wire
+// bytes. Any hit means application plaintext crossed the origin
+// listener that cloudflared connects to.
+func wireLeakLabels(wire []byte, canary string) []string {
+	var out []string
+	if bytes.Contains(wire, []byte(canary)) {
+		out = append(out, "canary plaintext")
+	}
+	if bytes.Contains(wire, []byte("verify-echo")) {
+		out = append(out, "session echo plaintext")
+	}
+	if bytes.Contains(wire, []byte(`"sessionId"`)) {
+		out = append(out, "op JSON keys")
+	}
+	return out
+}
+
+type tapListener struct {
+	net.Listener
+	rec *byteCapture
+}
+
+func (l tapListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return tapConn{Conn: c, rec: l.rec}, nil
+}
+
+type tapConn struct {
+	net.Conn
+	rec *byteCapture
+}
+
+func (c tapConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.rec.add(p[:n])
+	}
+	return n, err
+}
+
+func (c tapConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.rec.add(p[:n])
+	}
+	return n, err
 }
 
 func (v *verifyIsolated) close() {
@@ -389,7 +503,20 @@ func setupVerifyIsolated(paths Paths, realMacPriv ed25519.PrivateKey) (*verifyIs
 		web.Close()
 		return fail(err)
 	}
-	iso.srv = httptest.NewServer(e2eeSrv.Handler())
+	iso.e2ee = e2eeSrv
+	// Tap the origin listener: in production cloudflared dials
+	// exactly this socket, so captured bytes are what the tunnel
+	// receives before its TLS leg to the edge.
+	iso.tap = newByteCapture(1 << 20)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		web.Close()
+		return fail(err)
+	}
+	srv := httptest.NewUnstartedServer(e2eeSrv.Handler())
+	srv.Listener = tapListener{Listener: ln, rec: iso.tap}
+	srv.Start()
+	iso.srv = srv
 	iso.wsURL = "ws" + strings.TrimPrefix(iso.srv.URL, "http") + "/ws"
 	return iso, nil
 }
@@ -643,7 +770,7 @@ func verifyLevelB(paths Paths) []verifyCheck {
 	checks = append(checks, verifyCheck{
 		Name:   "RC <-> cloudflared boundary canary",
 		Status: verifyNotTested,
-		Detail: "ingress targets the loopback listener proven ciphertext-only in Level A; live tap not performed",
+		Detail: "live named-tunnel tap not performed (would need a tap at the production listener); Level A tap proves the origin listener emits ciphertext-only frames to whatever dials it",
 	})
 	return checks
 }
@@ -789,16 +916,29 @@ func verifyEdgeRejectsUnknown(wsURL string, macPub ed25519.PublicKey) (string, s
 func verifyLevelC(paths Paths) []verifyCheck {
 	st, daemonOK := fetchDashStatus(paths)
 	if !daemonOK {
-		return []verifyCheck{{Name: "Physical iPhone acceptance", Status: verifyNotTested, Detail: "daemon not running — open the verifier on your phone, connect, then re-run rc verify"}}
+		return []verifyCheck{{Name: "Physical iPhone E2EE channel", Status: verifyNotTested, Detail: "daemon not running — open the verifier on your phone, connect, then re-run rc verify"}}
 	}
 	if st.E2EEClients > 0 {
 		detail := "authenticated client connected"
 		if st.LastE2EEHandshake != "" {
 			detail += " (last handshake " + formatAgo(parseStatusTime(st.LastE2EEHandshake), time.Now()) + ")"
 		}
-		return []verifyCheck{{Name: "Physical iPhone acceptance", Status: verifyObserved, Detail: detail + "; browser-side decryption exercised by that client's own session"}}
+		switch {
+		case st.E2EEFramesIn > 0 && st.E2EEFramesOut > 0:
+			// Inbound AEAD-valid frames prove the connected
+			// device holds the enrolled key and session keys;
+			// outbound frames prove the daemon's half. This is
+			// observed live traffic on the current connection,
+			// not a synthetic challenge (the bundle has no
+			// server-ping verb, and none was added).
+			return []verifyCheck{{Name: "Physical iPhone E2EE channel", Status: verifyPass, Detail: detail + fmt.Sprintf("; %d encrypted frame(s) in, %d out since handshake — both directions AEAD-verified", st.E2EEFramesIn, st.E2EEFramesOut)}}
+		case st.E2EEFramesOut > 0:
+			return []verifyCheck{{Name: "Physical iPhone E2EE channel", Status: verifyObserved, Detail: detail + "; outbound encrypted frames only — interact in the app (open a session), then re-run rc verify"}}
+		default:
+			return []verifyCheck{{Name: "Physical iPhone E2EE channel", Status: verifyObserved, Detail: detail + "; no encrypted traffic yet since handshake"}}
+		}
 	}
-	return []verifyCheck{{Name: "Physical iPhone acceptance", Status: verifyNotTested, Detail: "no phone connected — open " + firstNonEmpty(st.VerifierURL, "https://rc-term.github.io/rc/") + " on your iPhone and connect, then re-run rc verify"}}
+	return []verifyCheck{{Name: "Physical iPhone E2EE channel", Status: verifyNotTested, Detail: "no phone connected — open " + firstNonEmpty(st.VerifierURL, "https://rc-term.github.io/rc/") + " on your iPhone and connect, then re-run rc verify"}}
 }
 
 func firstNonEmpty(a, b string) string {

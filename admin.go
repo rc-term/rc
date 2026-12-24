@@ -40,7 +40,11 @@ type AdminStatus struct {
 	Sessions          []AdminSessionStatus `json:"sessions,omitempty"`
 	E2EEClients       int                  `json:"e2ee_clients,omitempty"`
 	LastE2EEHandshake string               `json:"last_e2ee_handshake,omitempty"`
-	TunnelReady       bool                 `json:"tunnel_ready,omitempty"`
+	// Authenticated E2EE frames since the last handshake
+	// (rc verify Level C bidirectional evidence).
+	E2EEFramesIn  int64 `json:"e2ee_frames_in,omitempty"`
+	E2EEFramesOut int64 `json:"e2ee_frames_out,omitempty"`
+	TunnelReady   bool  `json:"tunnel_ready,omitempty"`
 }
 
 // AdminSessionStatus is one discovered session's human state for
@@ -140,11 +144,13 @@ func (d *Daemon) status() AdminStatus {
 	}
 	e2eeClients := 0
 	lastHandshake := ""
+	var framesIn, framesOut int64
 	if d.e2ee != nil {
 		e2eeClients = d.e2ee.authedCount()
 		if t := d.e2ee.lastHandshakeAt(); !t.IsZero() {
 			lastHandshake = t.Format(time.RFC3339)
 		}
+		framesIn, framesOut = d.e2ee.liveFrameDeltas()
 	}
 	return AdminStatus{
 		Version:           Version,
@@ -168,6 +174,8 @@ func (d *Daemon) status() AdminStatus {
 		Sessions:          sessions,
 		E2EEClients:       e2eeClients,
 		LastE2EEHandshake: lastHandshake,
+		E2EEFramesIn:      framesIn,
+		E2EEFramesOut:     framesOut,
 		TunnelReady:       d.tunnelReady.Load() && d.tunnelRunning(),
 	}
 }
