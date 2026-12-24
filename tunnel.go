@@ -826,7 +826,9 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 			break
 		}
 		end := w.head + rel
-		line := strings.TrimRight(string(w.buf[w.head:end]), "\r")
+		// Helper diagnostics reach daemon.log verbatim otherwise:
+		// strip controls and bound length (M05).
+		line := truncateDisplay(strings.TrimRight(string(w.buf[w.head:end]), "\r"), 512)
 		w.head = end + 1
 		w.emit(line)
 	}

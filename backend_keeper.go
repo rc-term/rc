@@ -385,6 +385,12 @@ func (b *KeeperBackend) sendInputFrame(ctx context.Context, sess discoveredSessi
 				return errors.New("bracketed-paste markers not allowed in text")
 			case inputAckRefusedMode:
 				return errors.New("multiline paste refused: terminal paste mode changed")
+			case inputAckWriteFailed:
+				// The PTY write did not complete after
+				// admission (error or ack-wait cancel):
+				// partial delivery is possible, so this is
+				// uncertain, never a clean retry.
+				return fmt.Errorf("%w: keeper PTY write incomplete", errDeliveryUncertain)
 			default:
 				return errors.New("keeper refused input (role)")
 			}

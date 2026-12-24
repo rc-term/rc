@@ -62,8 +62,8 @@ func TestDashboardRunningFrameAndAttachAction(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code=%d", code)
 	}
-	if act != dashAttach || arg != "dashwork" {
-		t.Fatalf("attach action=%v arg=%q out=%q", act, arg, out.String())
+	if act != dashAttach || arg != sid {
+		t.Fatalf("attach action=%v arg=%q want session ID %q out=%q", act, arg, sid, out.String())
 	}
 	if !strings.Contains(out.String(), "Running") || !strings.Contains(out.String(), "dashwork") {
 		t.Fatalf("running frame missing states:\n%s", out.String())
@@ -215,7 +215,7 @@ func TestCheckBundleSignatureMismatch(t *testing.T) {
 // selection time, Ctrl+C quits, ESC cancels prompts without
 // re-executing the following byte as a command.
 func TestDashboardKeyParser(t *testing.T) {
-	st := AdminStatus{Sessions: []AdminSessionStatus{{Name: "one"}, {Name: "two"}}}
+	st := AdminStatus{Sessions: []AdminSessionStatus{{ID: "id-one", Name: "one"}, {ID: "id-two", Name: "two"}}}
 	mk := func() *dashboard { return &dashboard{paths: Paths{}} }
 
 	// Modified arrow / PgUp / mouse sequences: no action, no quit.
@@ -232,13 +232,13 @@ func TestDashboardKeyParser(t *testing.T) {
 	// Up at top clamps, then Enter in the SAME chunk attaches "one".
 	d := mk()
 	act, arg, _ := d.handleKeys([]byte("\x1b[A\r"), st, true)
-	if act != dashAttach || arg != "one" {
-		t.Fatalf("up+enter: act=%v arg=%q", act, arg)
+	if act != dashAttach || arg != "id-one" {
+		t.Fatalf("up+enter: act=%v arg=%q (want stable ID, not name)", act, arg)
 	}
-	// Down then Enter attaches "two".
+	// Down then Enter attaches "two" by ID.
 	d = mk()
 	act, arg, _ = d.handleKeys([]byte("\x1b[B\r"), st, true)
-	if act != dashAttach || arg != "two" {
+	if act != dashAttach || arg != "id-two" {
 		t.Fatalf("down+enter: act=%v arg=%q", act, arg)
 	}
 	// Ctrl+C quits in normal mode.
@@ -263,7 +263,7 @@ func TestDashboardKeyParser(t *testing.T) {
 		t.Fatal("bare ESC chunk moved selection")
 	}
 	act, arg, _ = d.handleKeys([]byte("[B\r"), st, true)
-	if act != dashAttach || arg != "two" {
+	if act != dashAttach || arg != "id-two" {
 		t.Fatalf("split down+enter: act=%v arg=%q", act, arg)
 	}
 	// Prompt typing then Enter runs the app.
@@ -1114,14 +1114,18 @@ func TestSetupMalformedConfigFailsBeforePrompts(t *testing.T) {
 // result file; the fresh dashboard seeds its footer from it.
 func TestSetupResultSeedsDashboardMessage(t *testing.T) {
 	paths := testDaemonPaths(t)
-	writeSetupResult(paths, 0)
+	writeSetupResult(paths, 0, "")
 	if msg := readSetupResultMsg(paths); !strings.Contains(msg, "setup complete") {
 		t.Fatalf("success msg=%q", msg)
 	}
 	if _, err := os.Stat(filepath.Join(paths.DataDir, setupResultName)); !os.IsNotExist(err) {
 		t.Fatalf("result file not consumed: %v", err)
 	}
-	writeSetupResult(paths, 1)
+	writeSetupResult(paths, 1, "config validation failed: verifier_url required")
+	if msg := readSetupResultMsg(paths); !strings.Contains(msg, "setup failed: config validation failed") {
+		t.Fatalf("failure msg=%q, want preserved error line", msg)
+	}
+	writeSetupResult(paths, 1, "")
 	if msg := readSetupResultMsg(paths); !strings.Contains(msg, "setup did not complete") {
 		t.Fatalf("failure msg=%q", msg)
 	}

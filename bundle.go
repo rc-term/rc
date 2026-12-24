@@ -45,19 +45,20 @@ func (p *bundlePublisher) appSHA256Hex() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ensurePublished publishes version 1 on first use.
+// ensurePublished publishes the embedded bytes: version 1 on
+// first use; on a binary upgrade whose app bytes differ from
+// the published digest, the version advances atomically with
+// the new digest (pinned phones reject same-version different
+// hashes, so changed bytes MUST roll the version — M10). Same
+// bytes return the current version unchanged.
 func (p *bundlePublisher) ensurePublished() (uint32, error) {
-	current, _ := p.store.BundleVersions()
-	if current == 0 {
-		return p.store.PublishBundleVersion()
-	}
-	return current, nil
+	return p.store.EnsureBundleVersion(p.appSHA256Hex())
 }
 
-// publish bumps the published version for the currently embedded bytes
-// (used after a binary upgrade so clients roll forward).
+// publish bumps the published version for the currently embedded
+// bytes (explicit operator roll-forward via /admin/bundle).
 func (p *bundlePublisher) publish() (uint32, error) {
-	return p.store.PublishBundleVersion()
+	return p.store.PublishBundleVersion(p.appSHA256Hex())
 }
 
 func (p *bundlePublisher) versions() (uint32, uint32) {

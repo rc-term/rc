@@ -1026,6 +1026,14 @@ func validatePasteText(text string) (int, string) {
 	if strings.ContainsRune(text, '\r') {
 		return http.StatusBadRequest, "CR not allowed; use LF"
 	}
+	// No other control characters: ESC/C0/DEL inside paste text
+	// would be interpreted by the child as keystrokes/sequences,
+	// not text. Tab and LF are the only admissible controls.
+	for _, r := range text {
+		if (r < 0x20 && r != '\t' && r != '\n') || r == 0x7f {
+			return http.StatusBadRequest, "control characters not allowed in paste text"
+		}
+	}
 	// Bracketed-paste markers inside user text would break out of
 	// the wrapped paste frame; refuse them outright.
 	if strings.Contains(text, "\x1b[200~") || strings.Contains(text, "\x1b[201~") {

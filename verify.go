@@ -155,13 +155,10 @@ func (b *verifyStubBackend) pastedText() string {
 }
 
 // verifyLiveConfig loads the user config if present without
-// creating one; nil when unconfigured.
+// creating or migrating one; nil when unconfigured or unreadable.
 func verifyLiveConfig(paths Paths) *Config {
-	if _, err := os.Stat(paths.Config); err != nil {
-		return nil
-	}
-	cfg, err := loadOrCreateConfig(paths.Config)
-	if err != nil {
+	cfg, exists, err := loadConfigReadOnly(paths.Config)
+	if err != nil || !exists {
 		return nil
 	}
 	return &cfg

@@ -67,6 +67,30 @@ func cloudflaredCertDir() string {
 	return filepath.Join(home, ".cloudflared")
 }
 
+// sanitizeHelperDiag bounds untrusted helper output for error
+// messages: per-line terminal sanitization, last lines only,
+// hard length cap (M05 — helper text can carry controls or
+// unbounded volume into setup errors and, via the dashboard
+// footer capture, back into the dashboard).
+func sanitizeHelperDiag(s string) string {
+	lines := strings.Split(s, "\n")
+	kept := lines[:0]
+	for _, l := range lines {
+		l = sanitizeTermText(strings.TrimSpace(l))
+		if l != "" {
+			kept = append(kept, l)
+		}
+	}
+	if len(kept) > 5 {
+		kept = kept[len(kept)-5:]
+	}
+	out := strings.Join(kept, "\n")
+	if len(out) > 600 {
+		out = out[len(out)-600:]
+	}
+	return out
+}
+
 // runCloudflaredCapture runs cloudflared with stdout/stderr kept
 // separate (parsers must never see merged log noise).
 func runCloudflaredCapture(bin string, args ...string) (stdout string, err error) {
@@ -76,7 +100,7 @@ func runCloudflaredCapture(bin string, args ...string) (stdout string, err error
 	cmd.Stderr = &errBuf
 	err = cmd.Run()
 	if err != nil {
-		return "", fmt.Errorf("%s %s: %w\n%s", filepath.Base(bin), strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()+outBuf.String()))
+		return "", fmt.Errorf("%s %s: %w\n%s", filepath.Base(bin), strings.Join(args, " "), err, sanitizeHelperDiag(errBuf.String()+outBuf.String()))
 	}
 	return outBuf.String(), nil
 }

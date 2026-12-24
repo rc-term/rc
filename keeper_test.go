@@ -473,10 +473,27 @@ func TestKeeperPasteMarkerRefused(t *testing.T) {
 // at unit level with a pre-filled queue (a wedged-PTY integration
 // variant is OS-buffer-dependent: Darwin's line discipline absorbs
 // megabytes of unread input).
+// drainInputItems simulates the keeper's inputWriter for unit
+// tests that construct a keeper without a PTY: items are
+// forwarded to seen and write completion is reported success,
+// so tracked paste/key acks exercise the real await path.
+func drainInputItems(k *keeper) chan *inputItem {
+	seen := make(chan *inputItem, 64)
+	go func() {
+		for item := range k.inputQueue {
+			if item.done != nil {
+				item.done <- true
+			}
+			seen <- item
+		}
+	}()
+	return seen
+}
+
 func TestKeeperInputQueueFullRefused(t *testing.T) {
-	k := &keeper{inputQueue: make(chan []byte, 32)}
+	k := &keeper{inputQueue: make(chan *inputItem, 32)}
 	for i := 0; i < 32; i++ {
-		k.inputQueue <- []byte("x")
+		k.inputQueue <- &inputItem{data: []byte("x")}
 	}
 	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
 	k.handleInput(c, []byte("hello"))
@@ -524,9 +541,10 @@ func TestFilterKeeperEnvStripsRC(t *testing.T) {
 // snapshot check raced the mode flip.
 func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 	k := &keeper{
-		inputQueue: make(chan []byte, 32),
+		inputQueue: make(chan *inputItem, 32),
 		vt:         NewVT(80, 24), // bracketed paste off by default
 	}
+	seen := drainInputItems(k)
 	// Remote role with no local controller attached: paste path is
 	// live, so the mode refusal (not ownership) decides.
 	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
@@ -543,7 +561,19 @@ func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 	if len(k.inputQueue) != 0 {
 		t.Fatal("refused paste reached the input queue")
 	}
-	// Single-line paste still flows when the mode is off.
+	// H15 regression: for REMOTE callers even a single trailing
+	// LF is refused while the mode is off — delivering it raw
+	// would submit the line the UI reported as not submitted.
+	k.handlePaste(c, []byte("one line\n"))
+	select {
+	case f := <-c.out:
+		if len(f.payload) != 1 || f.payload[0] != inputAckRefusedMode {
+			t.Fatalf("trailing-LF remote paste ack = %v/%v, want RefusedMode", f.typ, f.payload)
+		}
+	default:
+		t.Fatal("no ack for trailing-LF paste")
+	}
+	// Single-line paste without newline still flows when off.
 	k.handlePaste(c, []byte("one line"))
 	select {
 	case f := <-c.out:
@@ -555,7 +585,7 @@ func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 	}
 	// Drain the single-line chunk accepted above.
 	select {
-	case <-k.inputQueue:
+	case <-seen:
 	default:
 		t.Fatal("single-line paste not queued")
 	}
@@ -571,9 +601,9 @@ func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 		t.Fatal("no ack for bracketed paste")
 	}
 	select {
-	case data := <-k.inputQueue:
-		if string(data) != "\x1b[200~a\nb\n\x1b[201~" {
-			t.Fatalf("wrapped paste = %q", data)
+	case item := <-seen:
+		if string(item.data) != "\x1b[200~a\nb\n\x1b[201~" {
+			t.Fatalf("wrapped paste = %q", item.data)
 		}
 	default:
 		t.Fatal("accepted paste not queued")
@@ -623,48 +653,55 @@ func TestKeeperRingCircular(t *testing.T) {
 	k3.ringMu.Unlock()
 }
 
-// Regression: terminal queries are stripped from ring-bound bytes
-// so replaying history cannot make a later-attached terminal
-// answer stale queries into the child's stdin. Settings pass.
+// Regression: terminal queries and side-effecting sequences are
+// stripped from ring-bound bytes so replaying history cannot
+// make a later-attached terminal answer stale queries into the
+// child's stdin or re-execute clipboard/hyperlink setters (M14).
+// Settings pass; live fanout is unaffected.
 func TestStripTerminalQueries(t *testing.T) {
 	in := []byte("a\x1b[6n" + "b\x1b[c" + "c\x1b[18t" + "d\x1b[?u" + "e\x1b[>q" +
 		"f\x1b]11;?\x07" + "g\x1b[31mRED\x1b[?1049h\x1b[2Jh\x1b]8;;http://x\x1b\\link")
-	want := "abcdefg\x1b[31mRED\x1b[?1049h\x1b[2Jh\x1b]8;;http://x\x1b\\link"
-	if got := string(stripTerminalQueries(in)); got != want {
+	want := "abcdefg\x1b[31mRED\x1b[?1049h\x1b[2Jhlink"
+	if got := string(stripReplaySequences(in)); got != want {
 		t.Fatalf("strip = %q\nwant %q", got, want)
 	}
 	// No-escape fast path returns input unchanged.
 	plain := []byte("plain text")
-	if got := stripTerminalQueries(plain); string(got) != "plain text" {
+	if got := stripReplaySequences(plain); string(got) != "plain text" {
 		t.Fatalf("plain mangled: %q", got)
 	}
 	// Incomplete trailing sequence passes through (residual).
 	partial := []byte("x\x1b[6")
-	if got := string(stripTerminalQueries(partial)); got != "x\x1b[6" {
+	if got := string(stripReplaySequences(partial)); got != "x\x1b[6" {
 		t.Fatalf("partial mangled: %q", got)
 	}
-	// Legitimate OSC content containing '?' must survive: only
+	// Legitimate OSC titles containing '?' must survive: only
 	// query-capable commands with a literal "?" field strip.
+	// (Hyperlinks now strip in replay: see drop cases below.)
 	keep := []struct{ in, want string }{
-		{"a\x1b]8;;https://example.com/search?q=1\x1b\\link\x1b]8;;\x1b\\b",
-			"a\x1b]8;;https://example.com/search?q=1\x1b\\link\x1b]8;;\x1b\\b"},
 		{"a\x1b]2;Ready?\ab", "a\x1b]2;Ready?\ab"},
 		{"a\x1b]0;Title?\ab", "a\x1b]0;Title?\ab"},
 	}
 	for _, c := range keep {
-		if got := string(stripTerminalQueries([]byte(c.in))); got != c.want {
+		if got := string(stripReplaySequences([]byte(c.in))); got != c.want {
 			t.Fatalf("strip corrupted legitimate OSC: got %q want %q", got, c.want)
 		}
 	}
-	// Query forms that must strip: OSC 52 '?' field, DCS XTGETTCAP
-	// (+q) and DECRQSS ($q), DECID (ESC Z), ESC ESC CSI, C1 CSI/OSC,
-	// and a query following an aborted CSI.
+	// Forms that must strip from replay: OSC 52 query AND setter,
+	// OSC 8 hyperlinks, DCS XTGETTCAP (+q) / DECRQSS ($q) and DCS
+	// responses, APC/PM strings, DECID (ESC Z), ESC ESC CSI, C1
+	// CSI/OSC/DCS, and a query following an aborted CSI.
 	drop := []struct{ in, want string }{
 		{"a\x1b]52;pc;?\ab", "ab"},
+		{"a\x1b]52;c;SGVsbG8=\x07b", "ab"}, // clipboard setter (M14)
+		{"a\x1b]52;p;SGVsbG8=\x1b\\b", "ab"},
+		{"a\x1b]8;;https://example.com/?q=1\x1b\\link\x1b]8;;\x1b\\b", "alinkb"},
 		{"a\x1b]11;?\x07b", "ab"},
 		{"a\x1bP+q544e\x1b\\b", "ab"},
 		{"a\x1bP$qm\x1b\\b", "ab"},
-		{"a\x1bP1$r\"x\x1b\\b", "a\x1bP1$r\"x\x1b\\b"}, // DCS response passes
+		{"a\x1bP1$r\"x\x1b\\b", "ab"},       // DCS response stripped too (M14)
+		{"a\x1b_Gi=1;payload\x1b\\b", "ab"}, // APC
+		{"a\x1b^payload\x1b\\b", "ab"},      // PM
 		{"a\x1bZb", "ab"},
 		{"a\x1b\x1b[6nb", "ab"},
 		{"a\xc2\x9b6nb", "ab"},
@@ -673,7 +710,7 @@ func TestStripTerminalQueries(t *testing.T) {
 		{"a\x1b[6\x1b[6nb", "a\x1b[6b"},
 	}
 	for _, c := range drop {
-		if got := string(stripTerminalQueries([]byte(c.in))); got != c.want {
+		if got := string(stripReplaySequences([]byte(c.in))); got != c.want {
 			t.Fatalf("strip query form: got %q want %q (in %q)", got, c.want, c.in)
 		}
 	}
@@ -759,9 +796,10 @@ func TestKeeperSnapshotFrameFitsLimit(t *testing.T) {
 // reaching the input queue.
 func TestKeeperHandleKeyAtomicMode(t *testing.T) {
 	k := &keeper{
-		inputQueue: make(chan []byte, 32),
+		inputQueue: make(chan *inputItem, 32),
 		vt:         NewVT(80, 24),
 	}
+	seen := drainInputItems(k)
 	c := &kconn{role: "remote", out: make(chan outFrame, 4), done: make(chan struct{})}
 
 	k.handleKey(c, []byte("up"))
@@ -774,9 +812,9 @@ func TestKeeperHandleKeyAtomicMode(t *testing.T) {
 		t.Fatal("no key ack")
 	}
 	select {
-	case data := <-k.inputQueue:
-		if string(data) != "\x1b[A" {
-			t.Fatalf("normal-mode up = %q, want ESC[A", data)
+	case item := <-seen:
+		if string(item.data) != "\x1b[A" {
+			t.Fatalf("normal-mode up = %q, want ESC[A", item.data)
 		}
 	default:
 		t.Fatal("key not queued")
@@ -794,9 +832,9 @@ func TestKeeperHandleKeyAtomicMode(t *testing.T) {
 		t.Fatal("no app-cursor key ack")
 	}
 	select {
-	case data := <-k.inputQueue:
-		if string(data) != "\x1bOA" {
-			t.Fatalf("app-cursor up = %q, want ESC OA", data)
+	case item := <-seen:
+		if string(item.data) != "\x1bOA" {
+			t.Fatalf("app-cursor up = %q, want ESC OA", item.data)
 		}
 	default:
 		t.Fatal("app-cursor key not queued")

@@ -66,9 +66,22 @@ type keeper struct {
 	// Dedicated PTY input writer: check-and-enqueue is atomic under
 	// inputMu, but the (potentially blocking) master write happens
 	// only here, never on the drain loop.
-	inputQueue chan []byte
+	inputQueue chan *inputItem
 	inputDone  chan struct{}
 	pending    atomic.Int64 // accepted conns pre-hello (cap accounting)
+}
+
+// inputItem is one queued PTY write. Paste/key frames carry a
+// done channel so their InputAck reports actual write
+// completion, not queue admission (M07): done receives true only
+// after writePTYLocked succeeds for the whole frame. A waiter
+// that times out sets cancelled so a still-queued frame is
+// skipped instead of executing later under a revoked/expired
+// authorization.
+type inputItem struct {
+	data      []byte
+	done      chan bool
+	cancelled atomic.Bool
 }
 
 type kconn struct {
@@ -253,7 +266,7 @@ func startKeeperProcess(dir string) (*keeper, error) {
 		dir: dir, pty: pair, cmd: cmd, vt: NewVT(cols, rows),
 		conns:    make(map[*kconn]struct{}),
 		listener: ln, exited: make(chan struct{}), drainDone: make(chan struct{}),
-		inputQueue: make(chan []byte, 32), inputDone: make(chan struct{}),
+		inputQueue: make(chan *inputItem, 32), inputDone: make(chan struct{}),
 		childDone: make(chan struct{}),
 	}
 	k.meta = sessionMeta{
@@ -474,11 +487,43 @@ func (k *keeper) inputWriter() {
 		select {
 		case <-k.inputDone:
 			return
-		case data := <-k.inputQueue:
+		case item := <-k.inputQueue:
+			if item.cancelled.Load() {
+				if item.done != nil {
+					item.done <- false
+				}
+				continue
+			}
 			// Sole writer to the master: blocks here (wedged
 			// child) without ever stalling the drain loop.
-			k.writePTYLocked(data)
+			err := k.writePTYLocked(item.data)
+			if item.done != nil {
+				item.done <- err == nil
+			}
 		}
+	}
+}
+
+// inputWriteWaitTimeout bounds how long a paste/key handler
+// waits for its frame's actual PTY write before cancelling the
+// queued item and reporting delivery uncertain.
+const inputWriteWaitTimeout = 10 * time.Second
+
+// awaitInputWrite waits for a tracked frame's write completion
+// (or conn death / timeout). On timeout the item is cancelled:
+// if still queued it will be skipped, never executed late.
+func awaitInputWrite(c *kconn, item *inputItem) bool {
+	t := time.NewTimer(inputWriteWaitTimeout)
+	defer t.Stop()
+	select {
+	case ok := <-item.done:
+		return ok
+	case <-c.done:
+		item.cancelled.Store(true)
+		return false
+	case <-t.C:
+		item.cancelled.Store(true)
+		return false
 	}
 }
 
@@ -486,15 +531,27 @@ func (k *keeper) inputWriter() {
 // check-and-enqueue stays atomic and frames stay in order. Drops
 // (returns false) when the bounded queue is full.
 func (k *keeper) enqueueInputLocked(data []byte) bool {
+	_, ok := k.enqueueTrackedLocked(data, nil)
+	return ok
+}
+
+// enqueueTrackedLocked is enqueueInputLocked for callers that
+// need write-completion reporting: done (buffered 1) receives
+// the write outcome. Empty data reports immediate success.
+func (k *keeper) enqueueTrackedLocked(data []byte, done chan bool) (*inputItem, bool) {
 	if len(data) == 0 {
-		return true
+		if done != nil {
+			done <- true
+		}
+		return nil, true
 	}
 	cp := append([]byte{}, data...)
+	item := &inputItem{data: cp, done: done}
 	select {
-	case k.inputQueue <- cp:
-		return true
+	case k.inputQueue <- item:
+		return item, true
 	default:
-		return false
+		return nil, false
 	}
 }
 
@@ -624,15 +681,20 @@ func (k *keeper) ringSnapshotLocked() []byte {
 	return out
 }
 
-// stripTerminalQueries removes complete terminal QUERY sequences
+// stripReplaySequences removes complete terminal QUERY sequences
 // (cursor position report, device attributes, window ops, Kitty
-// keyboard query, XTVERSION, OSC queries) from bytes destined for
-// the replay ring: replaying them verbatim to a later local
-// terminal makes it answer stale queries into the child's stdin.
-// Live fanout is NOT stripped. Incomplete sequences at chunk
-// boundaries are held out of the ring by ringAppendChunkLocked, so
-// only complete bytes reach this function from the ring path.
-func stripTerminalQueries(data []byte) []byte {
+// keyboard query, XTVERSION, OSC queries) AND side-effecting
+// string sequences (OSC 52 clipboard writes, OSC 8 hyperlinks,
+// DCS/APC/PM/SOS strings) from bytes destined for the replay
+// ring: replaying queries verbatim to a later local terminal
+// makes it answer stale queries into the child's stdin, and
+// replaying clipboard/hyperlink/graphics setters re-executes
+// output the child produced while nobody was attached (M14).
+// Live fanout is NOT stripped — the attached owner's terminal
+// is trusted live. Incomplete sequences at chunk boundaries are
+// held out of the ring by ringAppendChunkLocked, so only
+// complete bytes reach this function from the ring path.
+func stripReplaySequences(data []byte) []byte {
 	// IndexByte (not ContainsRune): 0xc2 is a raw lead byte here,
 	// not the rune U+00C2.
 	if bytes.IndexByte(data, 0x1b) < 0 && bytes.IndexByte(data, 0xc2) < 0 {
@@ -640,10 +702,11 @@ func stripTerminalQueries(data []byte) []byte {
 	}
 	out := make([]byte, 0, len(data))
 	// oscIsQuery reports whether an OSC payload (without the
-	// introducer/terminator) is a terminal query: only the
-	// query-capable commands, with a literal "?" field. Titles
-	// (OSC 0/1/2), hyperlinks (OSC 8) and URLs containing '?'
-	// are never stripped.
+	// introducer/terminator) must be stripped from replay:
+	// clipboard writes (52) and hyperlinks (8) ALWAYS (setter
+	// forms included — replay must not re-execute them), plus
+	// query-capable commands with a literal "?" field. Titles
+	// (OSC 0/1/2) and URLs containing '?' are never stripped.
 	oscIsQuery := func(p []byte) bool {
 		cmd := 0
 		i := 0
@@ -651,8 +714,11 @@ func stripTerminalQueries(data []byte) []byte {
 			cmd = cmd*10 + int(p[i]-'0')
 			i++
 		}
+		if cmd == 52 || cmd == 8 {
+			return true
+		}
 		switch cmd {
-		case 4, 10, 11, 12, 17, 19, 52, 104, 110, 111, 112, 116, 117:
+		case 4, 10, 11, 12, 17, 19, 104, 110, 111, 112, 116, 117:
 		default:
 			return false
 		}
@@ -694,6 +760,12 @@ func stripTerminalQueries(data []byte) []byte {
 				kind = ']'
 			case 0x90:
 				kind = 'P'
+			case 0x98:
+				kind = 'X'
+			case 0x9e:
+				kind = '^'
+			case 0x9f:
+				kind = '_'
 			}
 		} else {
 			kind = data[i+1]
@@ -766,9 +838,10 @@ func stripTerminalQueries(data []byte) []byte {
 				out = append(out, data[i:end]...)
 			}
 			i = end
-		case 'P': // DCS string until ST; XTGETTCAP (+q) / DECRQSS ($q) are queries
+		case 'P', 'X', '^', '_': // DCS/SOS/PM/APC strings: stripped from replay entirely
+			// (queries, responses and graphics payloads alike —
+			// replaying them re-executes stale side effects).
 			j := i + 2
-			payloadStart := j
 			for j < len(data) {
 				if data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\' {
 					break
@@ -782,15 +855,7 @@ func stripTerminalQueries(data []byte) []byte {
 				out = append(out, data[i:]...)
 				return out
 			}
-			end := j + 2
-			payload := data[payloadStart:j]
-			isQuery := len(payload) >= 2 &&
-				((payload[0] == '+' && payload[1] == 'q') ||
-					(payload[0] == '$' && payload[1] == 'q'))
-			if !isQuery {
-				out = append(out, data[i:end]...)
-			}
-			i = end
+			i = j + 2
 		case 'Z': // DECID query
 			i += 2
 		case 0x1b: // ESC ESC: drop the first ESC, rescan from the second
@@ -828,7 +893,7 @@ func (k *keeper) ringAppendChunkLocked(chunk []byte) {
 	}
 	k.ringHold = append([]byte{}, tail...)
 	if len(complete) > 0 {
-		k.ringAppendLocked(stripTerminalQueries(complete))
+		k.ringAppendLocked(stripReplaySequences(complete))
 	}
 }
 
@@ -837,7 +902,7 @@ func (k *keeper) ringAppendChunkLocked(chunk []byte) {
 // a final byte, unterminated OSC/DCS/APC/PM/SOS string, trailing
 // ESC or C2). Aborted sequences (interrupted by a new ESC or an
 // out-of-range byte) count as complete, mirroring
-// stripTerminalQueries.
+// stripReplaySequences.
 func splitIncompleteEscape(data []byte) (complete, tail []byte) {
 	for i := 0; i < len(data); {
 		b := data[i]
@@ -951,17 +1016,20 @@ func (k *keeper) fanoutOutput(chunk []byte) {
 	k.ringMu.Unlock()
 }
 
-// writePTYLocked writes all of data to the master; inputMu must be held.
-func (k *keeper) writePTYLocked(data []byte) {
+// writePTYLocked writes all of data to the master; inputMu must be
+// held. Returns the first write error (partial delivery is
+// possible and reported as uncertain by callers).
+func (k *keeper) writePTYLocked(data []byte) error {
 	for len(data) > 0 {
 		n, err := k.pty.master.Write(data)
 		if n > 0 {
 			data = data[n:]
 		}
 		if err != nil {
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 func (k *keeper) initiateStop() {
@@ -1306,20 +1374,26 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 		data = payload
 		status = inputAckAccepted
 	}
+	var item *inputItem
 	if status == inputAckAccepted {
 		// Defense in depth, keeper is the last line: the wrap
 		// below must never be broken out of by marker bytes in
 		// the payload itself, and a genuinely multiline paste
 		// must not be delivered raw when the child turned
 		// bracketed-paste mode off after the caller's snapshot
-		// check (that would submit it line by line). A single
-		// trailing newline is the ordinary paste+submit shape
-		// and stays allowed; the server applies its stricter
-		// any-newline rule on top for remote callers.
+		// check (that would submit it line by line). For REMOTE
+		// callers ANY CR/LF is refused while bracketed mode is
+		// off — including a single trailing LF: allowing it
+		// here would let a mode flip between the server's check
+		// and this enqueue submit a line the remote UI reported
+		// as not submitted (H15). The local controller keeps
+		// the paste+submit trailing-newline convenience.
 		switch {
 		case bytes.Contains(payload, pasteStartMarker) || bytes.Contains(payload, pasteEndMarker):
 			status = inputAckRefusedPaste
-		case !bracketed && isMultilinePaste(payload):
+		case !bracketed && c.role == "remote" && bytes.ContainsAny(payload, "\n\r"):
+			status = inputAckRefusedMode
+		case !bracketed && c.role != "remote" && isMultilinePaste(payload):
 			status = inputAckRefusedMode
 		default:
 			if bracketed {
@@ -1329,13 +1403,23 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 				wrapped = append(wrapped, []byte("\x1b[201~")...)
 				data = wrapped
 			}
-			if !k.enqueueInputLocked(data) {
+			var ok bool
+			item, ok = k.enqueueTrackedLocked(data, make(chan bool, 1))
+			if !ok {
 				status = inputAckRefusedFull
 			}
 		}
 	}
 	k.inputMu.Unlock()
 	k.vtMu.Unlock()
+	// M07: Accepted means the bytes reached the PTY master, not
+	// merely the queue. Timeout cancels the still-queued item
+	// so it cannot execute late under a changed authorization.
+	if item != nil && status == inputAckAccepted {
+		if !awaitInputWrite(c, item) {
+			status = inputAckWriteFailed
+		}
+	}
 	c.enqueue(frameInputAck, []byte{status})
 }
 
@@ -1368,16 +1452,26 @@ func (k *keeper) handleKey(c *kconn, payload []byte) {
 		// (see handleInput).
 		status = inputAckAccepted
 	}
+	var item *inputItem
 	if status == inputAckAccepted {
 		data, ok := keyBytes(key, appCursor)
 		if !ok {
 			status = inputAckRefusedRole
-		} else if !k.enqueueInputLocked(data) {
-			status = inputAckRefusedFull
+		} else {
+			var enq bool
+			item, enq = k.enqueueTrackedLocked(data, make(chan bool, 1))
+			if !enq {
+				status = inputAckRefusedFull
+			}
 		}
 	}
 	k.inputMu.Unlock()
 	k.vtMu.Unlock()
+	if item != nil && status == inputAckAccepted {
+		if !awaitInputWrite(c, item) {
+			status = inputAckWriteFailed
+		}
+	}
 	c.enqueue(frameInputAck, []byte{status})
 }
 

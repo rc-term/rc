@@ -86,6 +86,15 @@ func resolveBackendSelector(sessions []backendSession, selector string) (backend
 	if selector == "" {
 		return backendSession{}, errSessionNotFound
 	}
+	// Exact full-ID match BEATS a name match (H14): a session
+	// NAMED with another session's 24-hex SID must never divert
+	// an ID-addressed share/attach to itself. Weaker forms
+	// (prefix) still lose to names below.
+	for _, s := range sessions {
+		if s.ID == selector {
+			return s, nil
+		}
+	}
 	var byName []backendSession
 	for _, s := range sessions {
 		if s.Name == selector {
@@ -97,11 +106,6 @@ func resolveBackendSelector(sessions []backendSession, selector string) (backend
 	}
 	if len(byName) > 1 {
 		return backendSession{}, fmt.Errorf("%w: %q matches %d sessions", errAmbiguousSession, selector, len(byName))
-	}
-	for _, s := range sessions {
-		if s.ID == selector {
-			return s, nil
-		}
 	}
 	if len(selector) >= 6 {
 		var byPrefix []backendSession

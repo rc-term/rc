@@ -61,6 +61,19 @@ type dashboard struct {
 	message         string
 	pending         []byte // partial escape sequence across reads
 	pendingRevokeID string
+	// pasting is true between bracketed-paste markers
+	// (ESC[200~ … ESC[201~): bytes inside a paste never dispatch
+	// as dashboard commands (a pasted 'o' must not toggle remote
+	// access, a pasted 'y' must not confirm a revoke — M16).
+	pasting bool
+	// sigQuit is set when SIGINT/SIGTERM arrives while a
+	// full-screen action owns the wait; the main loop honors it
+	// right after the action returns.
+	sigQuit bool
+	// daemonUnknown distinguishes "daemon unreachable" (socket
+	// or lock present but status failing) from "daemon absent":
+	// unknown must never render as a confident OFF/Stopped (M12).
+	daemonUnknown bool
 }
 
 func dashboardColorEnabled() bool {
@@ -69,6 +82,36 @@ func dashboardColorEnabled() bool {
 	}
 	t := os.Getenv("TERM")
 	return t != "" && t != "dumb"
+}
+
+// dashLocalSessionRows builds display rows from keeper
+// discovery alone (daemon down): local sessions stay visible
+// and attachable from the dashboard (M12).
+func dashLocalSessionRows(paths Paths) []AdminSessionStatus {
+	found := discoverSessions(paths.RunDir)
+	out := make([]AdminSessionStatus, 0, len(found))
+	for _, s := range found {
+		out = append(out, AdminSessionStatus{
+			ID: s.Meta.SID, Name: s.Meta.Name, Command: s.Meta.Command,
+			Local: s.Meta.Attached > 0,
+		})
+	}
+	return out
+}
+
+// refreshStatus fetches daemon status for the dashboard loop,
+// distinguishing absent from unreachable and substituting
+// locally discovered sessions whenever the daemon cannot be
+// asked (M12): local attach never depends on the daemon.
+func (d *dashboard) refreshStatus() (AdminStatus, bool) {
+	st, ok := fetchDashStatus(d.paths)
+	if !ok {
+		d.daemonUnknown = !daemonAbsent(d.paths)
+		st.Sessions = dashLocalSessionRows(d.paths)
+		return st, false
+	}
+	d.daemonUnknown = false
+	return st, true
 }
 
 // fetchDashStatus returns the live status snapshot; ok=false when
@@ -155,7 +198,7 @@ func runDashboardMsg(paths Paths, stdin io.Reader, stdout io.Writer, termFile *o
 		}
 	}()
 
-	st, daemonOK := fetchDashStatus(paths)
+	st, daemonOK := d.refreshStatus()
 	d.render(st, daemonOK)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -171,7 +214,7 @@ func runDashboardMsg(paths Paths, stdin io.Reader, stdout io.Writer, termFile *o
 			if d.mode != dashConfirmRevoke && d.message != "" && !d.messageAt.IsZero() && time.Since(d.messageAt) > 10*time.Second {
 				d.message = ""
 			}
-			st, daemonOK = fetchDashStatus(paths)
+			st, daemonOK = d.refreshStatus()
 			d.clampSelection(st)
 			d.render(st, daemonOK)
 		case r, open := <-reads:
@@ -183,8 +226,11 @@ func runDashboardMsg(paths Paths, stdin io.Reader, stdout io.Writer, termFile *o
 				return dashNone, "", 0
 			}
 			if act == dashPair || act == dashVerify {
-				d.setMessage(d.fullScreenAction(act, daemonOK, reads))
-				st, daemonOK = fetchDashStatus(paths)
+				d.setMessage(d.fullScreenAction(act, daemonOK, reads, sigCh))
+				if d.sigQuit {
+					return dashNone, "", 0
+				}
+				st, daemonOK = d.refreshStatus()
 				d.clampSelection(st)
 				d.render(st, daemonOK)
 				continue
@@ -194,7 +240,7 @@ func runDashboardMsg(paths Paths, stdin io.Reader, stdout io.Writer, termFile *o
 				return act, arg, 0
 			}
 			if dirty {
-				st, daemonOK = fetchDashStatus(paths)
+				st, daemonOK = d.refreshStatus()
 			}
 			d.clampSelection(st)
 			d.render(st, daemonOK)
@@ -220,9 +266,21 @@ func (d *dashboard) c(code, s string) string {
 
 // sanitizeTermText strips control bytes from keeper-reported
 // strings before they are drawn into the terminal frame.
+// sanitizeTermText makes untrusted text (session names, cwds,
+// device names, error strings) inert for terminal display: C0/C1
+// controls (incl. ESC), bidi overrides/isolates and line
+// separators are dropped so a field can neither forge rows nor
+// drive the terminal. Applied BEFORE width truncation.
 func sanitizeTermText(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return -1
+		}
+		switch r {
+		case '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', // bidi embeddings/overrides
+			'\u2066', '\u2067', '\u2068', '\u2069', // bidi isolates
+			'\u200e', '\u200f', // LRM/RLM
+			'\u2028', '\u2029': // line/paragraph separators
 			return -1
 		}
 		return r
@@ -246,8 +304,13 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 	line(d.c("1", "RC") + "  Self-hosted remote terminal          " + badge)
 	line(sep)
 	if !daemonOK {
-		line(d.c("31;1", "Daemon              ") + "Stopped — sessions keep running locally")
-		line("                    Start with [O] (starts daemon) or: rc install")
+		if d.daemonUnknown {
+			line(d.c("31;1", "Daemon              ") + "Unknown — not responding (sessions still run locally)")
+			line("                    Check `rc doctor`; remote state is NOT confirmed OFF")
+		} else {
+			line(d.c("31;1", "Daemon              ") + "Stopped — sessions keep running locally")
+			line("                    Start with [O] (starts daemon) or: rc install")
+		}
 	} else {
 		remote := v.RemoteState
 		if v.ReadOnly {
@@ -267,7 +330,7 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 	}
 	line(sep)
 	fmt.Fprintf(&b, "Sessions            %d running · %d remote\r\n", v.RunningCount, v.RemoteCount)
-	if daemonOK {
+	if daemonOK || len(st.Sessions) > 0 {
 		for i, s := range st.Sessions {
 			marker := " "
 			if i == d.selected {
@@ -301,7 +364,10 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 // setMessage records a footer message with its timestamp (stale
 // messages are cleared by the refresh ticker).
 func (d *dashboard) setMessage(s string) {
-	d.message = s
+	// Footer text may embed helper/daemon error strings: sanitize
+	// so they cannot forge rows or drive the terminal (M22). The
+	// renderer's own color wrap is applied after this point.
+	d.message = sanitizeTermText(s)
 	d.messageAt = time.Now()
 }
 
@@ -314,6 +380,7 @@ func (d *dashboard) cancelModes() {
 	}
 	d.mode = dashNormal
 	d.prompt = d.prompt[:0]
+	d.pasting = false
 }
 
 // handleKeys processes one raw input chunk. Returns an exec-action
@@ -350,6 +417,22 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 				// no parameters); modified/extended sequences are
 				// consumed and ignored, never leaked as keys.
 				params := string(data[i+2 : j])
+				// Bracketed-paste boundaries: ESC[200~ begins a
+				// paste (payload bytes never dispatch), ESC[201~
+				// ends it. Accept an optional private prefix.
+				if data[j] == '~' {
+					np := strings.TrimLeft(params, "?<>=")
+					if np == "200" {
+						d.pasting = true
+						i = j
+						continue
+					}
+					if np == "201" {
+						d.pasting = false
+						i = j
+						continue
+					}
+				}
 				if params == "" {
 					switch data[j] {
 					case 'A':
@@ -405,15 +488,34 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 			i++
 			continue
 		}
+		if d.pasting {
+			// Inside a bracketed paste: never dispatch commands.
+			// In the New-session prompt, printable pasted text
+			// is legitimate prompt input (split at Enter);
+			// pasted CR/LF never submits.
+			if d.mode == dashPromptNew && b >= 0x20 && b < 0x7f {
+				d.prompt = append(d.prompt, rune(b))
+			}
+			continue
+		}
 		if d.mode == dashPromptNew {
 			switch {
 			case b == '\r' || b == '\n':
-				app := strings.Join(strings.Fields(string(d.prompt)), " ")
+				app := strings.TrimSpace(string(d.prompt))
+				if app == "" {
+					d.mode = dashNormal
+					d.prompt = d.prompt[:0]
+					continue
+				}
+				if _, err := splitPromptArgs(app); err != nil {
+					// Stay in the prompt: the user fixes the
+					// quoting instead of losing the input (M17).
+					d.setMessage(err.Error())
+					continue
+				}
 				d.mode = dashNormal
 				d.prompt = d.prompt[:0]
-				if app != "" {
-					return dashRun, app, false
-				}
+				return dashRun, app, false
 			case b == 0x7f || b == 0x08:
 				if len(d.prompt) > 0 {
 					d.prompt = d.prompt[:len(d.prompt)-1]
@@ -442,10 +544,14 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 		case 'q', 'Q':
 			return dashNone, "\x00quit", false
 		case 'a', 'A', '\r', '\n':
-			if daemonOK && d.selected >= 0 && d.selected < len(st.Sessions) {
-				return dashAttach, st.Sessions[d.selected].Name, false
+			// Attach needs only a selected session ID — with the
+			// daemon down the loop supplies locally discovered
+			// rows, so local attach works daemon-less (M12).
+			// By stable ID, never name/index (M17).
+			if d.selected >= 0 && d.selected < len(st.Sessions) && st.Sessions[d.selected].ID != "" {
+				return dashAttach, st.Sessions[d.selected].ID, false
 			}
-			d.setMessage("no session selected (daemon down? use: rc ls / rc attach <name>)")
+			d.setMessage("no session selected — [N] starts one")
 		case 'n', 'N':
 			d.mode = dashPromptNew
 			d.prompt = d.prompt[:0]
@@ -478,10 +584,86 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 	return dashNone, "", dirty
 }
 
+// splitPromptArgs splits the New-session prompt into argv fields
+// honoring single quotes (literal), double quotes (backslash
+// escapes only " and \) and backslash escapes outside quotes.
+// No expansion of any kind: the result is passed as argv to
+// `rc run --`, never through a shell. An unterminated quote is
+// an error so the prompt can correct it in place (M17).
+func splitPromptArgs(s string) ([]string, error) {
+	var out []string
+	var cur strings.Builder
+	inField := false
+	flush := func() {
+		if inField {
+			out = append(out, cur.String())
+			cur.Reset()
+			inField = false
+		}
+	}
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t':
+			flush()
+			i++
+		case c == '\'':
+			inField = true
+			i++
+			start := i
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i >= len(s) {
+				return nil, fmt.Errorf("unclosed single quote in command")
+			}
+			cur.WriteString(s[start:i])
+			i++
+		case c == '"':
+			inField = true
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+					cur.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					closed = true
+					i++
+					break
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unclosed double quote in command")
+			}
+		case c == '\\':
+			inField = true
+			if i+1 < len(s) {
+				cur.WriteByte(s[i+1])
+				i += 2
+			} else {
+				cur.WriteByte('\\')
+				i++
+			}
+		default:
+			inField = true
+			cur.WriteByte(c)
+			i++
+		}
+	}
+	flush()
+	return out, nil
+}
+
 // fullScreenAction runs pair/verify on the normal screen (outside
 // the alt-screen frame), waits for any key, then re-enters the
 // dashboard. Returns a one-line summary for the frame footer.
-func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan readRes) string {
+func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan readRes, sigCh chan os.Signal) string {
 	if d.termRaw {
 		fmt.Fprint(d.out, "\x1b[?25h\x1b[?1049l")
 		// Restore cooked mode while printing: raw mode disables
@@ -506,19 +688,34 @@ func (d *dashboard) fullScreenAction(act dashAction, daemonOK bool, reads chan r
 		_ = termSet(d.termFile, d.rawMode)
 	}
 	// Drain keys buffered while the action ran so they cannot
-	// instantly dismiss the report.
+	// instantly dismiss the report. A CLOSED reads channel
+	// (stdin EOF) is always receivable — checking `open`
+	// prevents a busy spin on it (M16).
+	readsClosed := false
 drainReads:
-	for {
+	for !readsClosed {
 		select {
-		case <-reads:
+		case _, open := <-reads:
+			if !open {
+				readsClosed = true
+			}
 		default:
 			break drainReads
 		}
 	}
 	fmt.Fprintln(d.out, "\nPress any key to return…")
-	for r := range reads {
-		if r.err != nil || len(r.data) > 0 {
-			break
+	if !readsClosed {
+	waitLoop:
+		for {
+			select {
+			case <-sigCh:
+				d.sigQuit = true
+				break waitLoop
+			case r, open := <-reads:
+				if !open || r.err != nil || len(r.data) > 0 {
+					break waitLoop
+				}
+			}
 		}
 	}
 	return summary
@@ -596,7 +793,20 @@ func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 			mode = "remote ON (read-only)"
 		}
 		if until := parseStatusTime(resp.ExposedUntil); !until.IsZero() {
-			return mode + " — auto-off in " + formatRemaining(until, time.Now())
+			mode += " — auto-off in " + formatRemaining(until, time.Now())
+		}
+		// H14: sessions are shared individually (usually at
+		// `rc run` time); ones started while the daemon was
+		// down are NOT silently exposed by activation — say
+		// how many are unreachable and how to share them.
+		unshared := 0
+		for _, s := range st.Sessions {
+			if !s.Shared {
+				unshared++
+			}
+		}
+		if unshared > 0 {
+			mode += fmt.Sprintf(" — %d session(s) not shared yet (rc share NAME)", unshared)
 		}
 		return mode
 	}
@@ -658,7 +868,12 @@ func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
 	case dashAttach:
 		argv = []string{exe, "attach", arg}
 	case dashRun:
-		argv = append([]string{exe, "run", "--"}, strings.Fields(arg)...)
+		fields, ferr := splitPromptArgs(arg)
+		if ferr != nil || len(fields) == 0 {
+			fmt.Fprintf(stderr, "rc: %v\n", ferr)
+			return 1
+		}
+		argv = append([]string{exe, "run", "--"}, fields...)
 	case dashSetup:
 		argv = []string{exe, "setup"}
 		env = append(filterEnvPrefix(env, "RC_SETUP_RETURN="), "RC_SETUP_RETURN=1")
@@ -686,15 +901,55 @@ const setupResultName = "setup-result.json"
 
 // writeSetupResult records a dashboard-launched setup outcome so
 // the dashboard it execs back into can seed its footer message.
-func writeSetupResult(paths Paths, code int) {
+// msg carries the first setup error line so the actionable
+// failure survives the exec into the alt-screen dashboard
+// instead of leaving the user to scroll up (M17).
+func writeSetupResult(paths Paths, code int, msg string) {
 	if err := ensurePrivateDir(paths.DataDir); err != nil {
 		return
 	}
-	b, err := json.Marshal(map[string]int{"code": code})
+	if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	b, err := json.Marshal(map[string]any{"code": code, "msg": msg})
 	if err != nil {
 		return
 	}
 	_ = writeFileAtomic(filepath.Join(paths.DataDir, setupResultName), append(b, '\n'), 0o600)
+}
+
+// captureWriter tees writes to w while retaining a bounded copy
+// for later reporting (setup error capture).
+type captureWriter struct {
+	w   io.Writer
+	buf []byte
+}
+
+func (c *captureWriter) Write(p []byte) (int, error) {
+	if len(c.buf) < 4096 {
+		keep := p
+		if len(c.buf)+len(keep) > 4096 {
+			keep = keep[:4096-len(c.buf)]
+		}
+		c.buf = append(c.buf, keep...)
+	}
+	if c.w != nil {
+		return c.w.Write(p)
+	}
+	return len(p), nil
+}
+
+// firstErrorLine extracts the first non-empty line (trimmed) from
+// captured setup stderr for the dashboard footer.
+func firstErrorLine(b []byte) string {
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "rc: ")
+		if line != "" {
+			return line
+		}
+	}
+	return ""
 }
 
 // readSetupResultMsg consumes a pending setup result (if any) and
@@ -707,13 +962,17 @@ func readSetupResultMsg(paths Paths) string {
 	}
 	_ = os.Remove(p)
 	var r struct {
-		Code int `json:"code"`
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return ""
 	}
 	if r.Code != 0 {
-		return "setup did not complete — scroll up for the error, fix it and press S to retry"
+		if r.Msg != "" {
+			return "setup failed: " + r.Msg + " — press S to retry"
+		}
+		return "setup did not complete — press S to retry"
 	}
 	return "setup complete — remote access is still OFF until you press O"
 }

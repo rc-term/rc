@@ -74,8 +74,12 @@ func runDoctor(paths Paths, stdout, stderr io.Writer) int {
 		} else {
 			r.line("FAIL", "config", err.Error())
 		}
-	} else if c, err := loadOrCreateConfig(paths.Config); err != nil {
+	} else if c, exists, err := loadConfigReadOnly(paths.Config); err != nil {
 		r.line("FAIL", "config", err.Error())
+	} else if !exists {
+		r.line("WARN", "config", paths.Config+" does not exist yet (created by rc install)")
+	} else if verr := ValidateConfig(c); verr != nil {
+		r.line("FAIL", "config", verr.Error())
 	} else {
 		cfg = c
 		cfgValid = true

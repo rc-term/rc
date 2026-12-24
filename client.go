@@ -39,6 +39,11 @@ const (
 	inputSendQueueCap = 64
 	inputAckQueueCap  = 256
 	inputRetryBackoff = 20 * time.Millisecond
+	// detachDrainGrace bounds post-detach input draining: input
+	// the keeper has not accepted within this window is
+	// abandoned (and reported) instead of trapping the user in
+	// raw mode behind a wedged child (M15).
+	detachDrainGrace = 2 * time.Second
 )
 
 func winsizeOfFile(f *os.File) (int, int, bool) {
@@ -159,7 +164,8 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	defer close(done)
 
 	ackCh := make(chan byte, inputAckQueueCap)
-	var inputRefused atomic.Int64 // refusal status byte, 0 = none
+	var inputRefused atomic.Int64  // refusal status byte, 0 = none
+	var inputAbandoned atomic.Bool // detach drain gave up with input unsent (M15)
 	sendQueue := make(chan []byte, inputSendQueueCap)
 	senderDone := make(chan struct{})
 	go func() {
@@ -172,6 +178,19 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			<-retryTimer.C
 		}
 		var retryC <-chan time.Time
+		// M15: detach must complete in bounded time even when
+		// the keeper's input queue stays full behind a wedged
+		// child (RefusedFull retry would otherwise loop
+		// forever with the user trapped in raw mode). Armed
+		// when the input side closes; on expiry the remaining
+		// unsent input is abandoned (reported), never retried.
+		var detachTimer *time.Timer
+		var detachC <-chan time.Time
+		defer func() {
+			if detachTimer != nil {
+				detachTimer.Stop()
+			}
+		}()
 		for {
 			if retryC == nil && len(inFlight) < inputAckWindow && len(pending) > 0 {
 				chunk := pending[0]
@@ -196,9 +215,17 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			case chunk, open := <-queueC:
 				if !open {
 					inputOpen = false
+					if detachTimer == nil {
+						detachTimer = time.NewTimer(detachDrainGrace)
+						detachC = detachTimer.C
+					}
 				} else {
 					pending = append(pending, chunk)
 				}
+			case <-detachC:
+				inputAbandoned.Store(true)
+				conn.Close()
+				return
 			case status := <-ackCh:
 				switch status {
 				case inputAckAccepted:
@@ -403,7 +430,11 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		return 1
 	}
 	if detached.Load() || stdinEOF.Load() {
-		fmt.Fprintln(stderr, "rc: detached (session keeps running)")
+		if inputAbandoned.Load() {
+			fmt.Fprintln(stderr, "rc: detached (session keeps running; some unsent input was dropped)")
+		} else {
+			fmt.Fprintln(stderr, "rc: detached (session keeps running)")
+		}
 		return 0
 	}
 	// Connection ended while stdin was still open: the keeper died

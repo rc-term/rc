@@ -232,6 +232,15 @@ func decodeConfigFile(path string) (cfg Config, exists bool, migrated bool, data
 	return cfg, true, migrated, data, nil
 }
 
+// loadConfigReadOnly decodes an existing config WITHOUT creating
+// or migrating the file. Diagnostics (rc doctor / rc verify) use
+// it so merely inspecting state can never rewrite configuration
+// or mask the original error behind a migration failure.
+func loadConfigReadOnly(path string) (Config, bool, error) {
+	cfg, exists, _, _, err := decodeConfigFile(path)
+	return cfg, exists, err
+}
+
 func loadOrCreateConfig(path string) (Config, error) {
 	cfg, exists, migrated, data, err := decodeConfigFile(path)
 	if err != nil {

@@ -10,10 +10,12 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -377,4 +379,208 @@ func TestCancelExposureStartupGenerationGuard(t *testing.T) {
 	// Unconditional cancel (off/emergency) with no channel set is safe.
 	d2 := &Daemon{}
 	d2.cancelExposureStartup(0)
+}
+
+// L02: read-only config loading (doctor/verify path) never
+// creates a missing file and never rewrites an existing one.
+func TestLoadConfigReadOnlyNeverWrites(t *testing.T) {
+	dir := shortTempDir(t)
+	missing := filepath.Join(dir, "config.json")
+	if _, exists, err := loadConfigReadOnly(missing); err != nil || exists {
+		t.Fatalf("missing: exists=%v err=%v", exists, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatal("loadConfigReadOnly created the config file")
+	}
+	body := []byte("{\"listen\":\"127.0.0.1:9999\",\"public_url\":\"http://127.0.0.1:9999\"}\n")
+	if err := os.WriteFile(missing, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists, err := loadConfigReadOnly(missing); err != nil || !exists {
+		t.Fatalf("existing: exists=%v err=%v", exists, err)
+	}
+	after, _ := os.ReadFile(missing)
+	if string(after) != string(body) {
+		t.Fatalf("config rewritten by read-only load: %q", after)
+	}
+}
+
+// M07: a tracked input item whose waiter times out via conn
+// death is cancelled, and the writer skips cancelled items
+// (reporting false) instead of executing them late.
+func TestAwaitInputWriteCancelSemantics(t *testing.T) {
+	c := &kconn{done: make(chan struct{})}
+	close(c.done)
+	item := &inputItem{data: []byte("x"), done: make(chan bool, 1)}
+	if awaitInputWrite(c, item) {
+		t.Fatal("await reported success on dead conn")
+	}
+	if !item.cancelled.Load() {
+		t.Fatal("item not cancelled after conn death")
+	}
+	k := &keeper{
+		inputQueue: make(chan *inputItem, 4),
+		inputDone:  make(chan struct{}),
+	}
+	go k.inputWriter()
+	defer close(k.inputDone)
+	cancelled := &inputItem{data: []byte("late"), done: make(chan bool, 1)}
+	cancelled.cancelled.Store(true)
+	k.inputQueue <- cancelled
+	select {
+	case ok := <-cancelled.done:
+		if ok {
+			t.Fatal("cancelled item reported write success")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer never resolved cancelled item")
+	}
+}
+
+// M10: changed app bytes advance the published version
+// atomically with the digest; identical bytes are stable.
+func TestBundleVersionAdvancesOnContentChange(t *testing.T) {
+	dir := shortTempDir(t)
+	st, err := NewStore(filepath.Join(dir, "state.json"), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, macPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := func(app string) *bundlePublisher {
+		return &bundlePublisher{macPriv: macPriv, store: st, app: []byte(app)}
+	}
+	v, err := pub("APP-V1").ensurePublished()
+	if err != nil || v != 1 {
+		t.Fatalf("first ensure = %d, %v", v, err)
+	}
+	if v, _ := pub("APP-V1").ensurePublished(); v != 1 {
+		t.Fatalf("same bytes re-ensured at version %d, want stable 1", v)
+	}
+	v, err = pub("APP-V2-CHANGED").ensurePublished()
+	if err != nil || v != 2 {
+		t.Fatalf("changed bytes ensure = %d, %v, want version 2", v, err)
+	}
+	cur, min := st.BundleVersions()
+	if cur != 2 || min != 2 {
+		t.Fatalf("versions cur=%d min=%d after content change, want 2/2 (fresh floor rises)", cur, min)
+	}
+	man, err := pub("APP-V2-CHANGED").manifestJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m bundleManifest
+	if err := json.Unmarshal(man, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Version != 2 || m.SHA256 != pub("APP-V2-CHANGED").appSHA256Hex() {
+		t.Fatalf("manifest = %+v, want v2 with new digest", m)
+	}
+}
+
+// M16: bytes inside a bracketed paste never dispatch dashboard
+// commands — a pasted 'o' cannot toggle, a pasted 'y' cannot
+// confirm a revoke, and a pasted CR cannot submit the prompt.
+func TestDashboardPasteNeverDispatches(t *testing.T) {
+	st := AdminStatus{Sessions: []AdminSessionStatus{{ID: "id-one", Name: "one"}}}
+	d := &dashboard{paths: Paths{}}
+	act, _, _ := d.handleKeys([]byte("\x1b[200~o\x1b[201~"), st, false)
+	if act != dashNone {
+		t.Fatalf("paste dispatched action %v", act)
+	}
+	if d.pasting {
+		t.Fatal("paste end marker did not clear pasting state")
+	}
+	// Confirm mode: pasted 'y' is inert; the revoke stays armed
+	// until a REAL keypress answers it.
+	d.mode = dashConfirmRevoke
+	d.pendingRevokeID = "dev-1"
+	if _, _, _ = d.handleKeys([]byte("\x1b[200~y\x1b[201~"), st, false); d.mode != dashConfirmRevoke {
+		t.Fatal("pasted y answered the revoke confirmation")
+	}
+	// Prompt mode: pasted text lands in the prompt, pasted CR
+	// does not submit.
+	d.mode = dashPromptNew
+	d.prompt = d.prompt[:0]
+	act, _, _ = d.handleKeys([]byte("\x1b[200~claude\r\n\x1b[201~"), st, false)
+	if act != dashNone {
+		t.Fatalf("pasted CR submitted the prompt (%v)", act)
+	}
+	if string(d.prompt) != "claude" {
+		t.Fatalf("prompt = %q, want pasted text only", d.prompt)
+	}
+}
+
+// M17: prompt splitting honors quotes and rejects unclosed ones.
+func TestSplitPromptArgs(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"claude", []string{"claude"}},
+		{"python train.py --epochs 3", []string{"python", "train.py", "--epochs", "3"}},
+		{`"/opt/my app/run" --name "a b"`, []string{"/opt/my app/run", "--name", "a b"}},
+		{`echo 'single quoted' x\ y`, []string{"echo", "single quoted", "x y"}},
+		{`say "a \"b\" c"`, []string{"say", `a "b" c`}},
+	}
+	for _, tc := range cases {
+		got, err := splitPromptArgs(tc.in)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.in, err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%q = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+	for _, bad := range []string{`"unclosed`, `'unclosed`} {
+		if _, err := splitPromptArgs(bad); err == nil {
+			t.Errorf("%q accepted, want unclosed-quote error", bad)
+		}
+	}
+}
+
+// M22: CLI display fields are inert — controls, ESC sequences
+// and bidi overrides never survive sanitize-before-truncate.
+func TestTruncateDisplaySanitizes(t *testing.T) {
+	in := "evil\x1b[31mRED\x1b[0m\nline2\u202egnu\u2066x"
+	out := truncateDisplay(in, 48)
+	for _, r := range out {
+		if r < 0x20 || r == 0x7f || (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			t.Fatalf("control/bidi rune %U survived truncation: %q", r, out)
+		}
+	}
+	if strings.Contains(out, "RED") != true {
+		t.Fatalf("visible text lost: %q", out)
+	}
+}
+
+// H13 helper: live-vs-saved listener config comparison.
+func TestLiveConfigDiffers(t *testing.T) {
+	saved := Config{E2EEListen: "127.0.0.1:8787", VerifierURL: "https://v.example", PublicURL: "https://rc.example", TunnelMode: "managed", Listen: "127.0.0.1:8788", RequirePoP: true}
+	same := AdminStatus{E2EEListen: saved.E2EEListen, VerifierURL: saved.VerifierURL, PublicURL: saved.PublicURL, TunnelMode: saved.TunnelMode, Listen: saved.Listen, RequirePoP: true}
+	if liveConfigDiffers(same, saved) {
+		t.Fatal("identical live config reported as differing")
+	}
+	stale := same
+	stale.E2EEListen = ""
+	if !liveConfigDiffers(stale, saved) {
+		t.Fatal("daemon without e2ee_listen not detected as differing (the H13 trap)")
+	}
+}
+
+// M05: helper diagnostics are sanitized and bounded.
+func TestSanitizeHelperDiag(t *testing.T) {
+	in := strings.Repeat("x", 5000) + "\nok line\n\x1b[31mRED\x1b[0m tail"
+	out := sanitizeHelperDiag(in)
+	if strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("ESC survived helper diag sanitize: %q", out[:80])
+	}
+	if len(out) > 600 {
+		t.Fatalf("helper diag len=%d > 600", len(out))
+	}
+	if !strings.Contains(out, "RED") {
+		t.Fatalf("visible helper text lost: %q", out)
+	}
 }

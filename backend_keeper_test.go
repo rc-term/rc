@@ -35,7 +35,7 @@ func TestKeeperBackendListMetaSnapshotPasteKeys(t *testing.T) {
 	if err != nil || meta.KeeperPID != sess.Meta.KeeperPID || meta.ChildPID != sess.Meta.ChildPID {
 		t.Fatalf("Meta: %+v err=%v", meta, err)
 	}
-	if err := b.PasteText(ctx, sess.Meta.SID, "hello-keeper\n"); err != nil {
+	if err := b.PasteText(ctx, sess.Meta.SID, "hello-keeper"); err != nil {
 		t.Fatalf("PasteText: %v", err)
 	}
 	waitFor(t, 3*time.Second, func() bool {
@@ -89,7 +89,7 @@ func TestKeeperBackendSharedInputWhileLocalAttached(t *testing.T) {
 	}, "local attached")
 	// Shared input: remote paste/keys are accepted while the local
 	// terminal stays attached (no detach required first).
-	if err := b.PasteText(ctx, sess.Meta.SID, "remote-while-local\n"); err != nil {
+	if err := b.PasteText(ctx, sess.Meta.SID, "remote-while-local"); err != nil {
 		t.Fatalf("PasteText while local attached: %v", err)
 	}
 	waitFor(t, 3*time.Second, func() bool {
@@ -111,7 +111,7 @@ func TestKeeperBackendSharedInputWhileLocalAttached(t *testing.T) {
 		m, err := b.Meta(ctx, sess.Meta.SID)
 		return err == nil && m.Attached == 0
 	}, "keeper controller released")
-	if err := b.PasteText(ctx, sess.Meta.SID, "now-ok\n"); err != nil {
+	if err := b.PasteText(ctx, sess.Meta.SID, "now-ok"); err != nil {
 		t.Fatalf("PasteText after detach: %v", err)
 	}
 }
@@ -281,7 +281,7 @@ func TestKeeperBackendPasteMarkerRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "markers") {
 		t.Fatalf("marker paste err = %v, want markers refusal", err)
 	}
-	if err := b.PasteText(ctx, sess.Meta.SID, "clean\n"); err != nil {
+	if err := b.PasteText(ctx, sess.Meta.SID, "clean"); err != nil {
 		t.Fatalf("clean paste after refusal: %v", err)
 	}
 }

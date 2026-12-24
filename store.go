@@ -84,6 +84,12 @@ type persistedState struct {
 	// pre-E2EE defaults: nothing published, nothing required).
 	BundleVersion    uint32 `json:"bundle_version,omitempty"`
 	MinBundleVersion uint32 `json:"min_bundle_version,omitempty"`
+	// BundleSHA is the SHA-256 (hex) of the app bytes published
+	// at BundleVersion. A binary upgrade serving different bytes
+	// at the same version would be rejected by pinned phones
+	// (same-version hash pin), so content changes must advance
+	// the version atomically with the digest (M10).
+	BundleSHA string `json:"bundle_sha,omitempty"`
 }
 
 type enrollment struct {
@@ -708,17 +714,48 @@ func (s *Store) BundleVersions() (current, minimum uint32) {
 	return s.state.BundleVersion, s.state.MinBundleVersion
 }
 
-// PublishBundleVersion increments and persists the published bundle
-// version (rollback on persistence failure, like other mutations).
-func (s *Store) PublishBundleVersion() (uint32, error) {
+// EnsureBundleVersion publishes shaHex iff nothing is published
+// yet or the published digest differs (binary upgrade serving
+// new app bytes): the version advances and the digest is
+// recorded in the same persisted mutation, and the fresh-
+// enrollment floor rises to the new version so a relay cannot
+// replay a still-valid older signed bundle to a fresh profile.
+// Same digest returns the current version unchanged. Rollback
+// on persistence failure, like other mutations.
+func (s *Store) EnsureBundleVersion(shaHex string) (uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	oldVersion := s.state.BundleVersion
+	if s.state.BundleVersion > 0 && s.state.BundleSHA == shaHex {
+		return s.state.BundleVersion, nil
+	}
+	oldVersion, oldSHA, oldMin := s.state.BundleVersion, s.state.BundleSHA, s.state.MinBundleVersion
 	oldDirty := s.dirty
 	s.state.BundleVersion++
+	s.state.BundleSHA = shaHex
+	s.state.MinBundleVersion = s.state.BundleVersion
 	s.dirty = true
 	if err := s.saveLocked(); err != nil {
-		s.state.BundleVersion = oldVersion
+		s.state.BundleVersion, s.state.BundleSHA, s.state.MinBundleVersion = oldVersion, oldSHA, oldMin
+		s.dirty = oldDirty
+		return 0, err
+	}
+	return s.state.BundleVersion, nil
+}
+
+// PublishBundleVersion increments and persists the published bundle
+// version for shaHex (explicit operator roll-forward; rollback on
+// persistence failure, like other mutations). The minimum floor is
+// left unchanged — raising it is EnsureBundleVersion's job.
+func (s *Store) PublishBundleVersion(shaHex string) (uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oldVersion, oldSHA := s.state.BundleVersion, s.state.BundleSHA
+	oldDirty := s.dirty
+	s.state.BundleVersion++
+	s.state.BundleSHA = shaHex
+	s.dirty = true
+	if err := s.saveLocked(); err != nil {
+		s.state.BundleVersion, s.state.BundleSHA = oldVersion, oldSHA
 		s.dirty = oldDirty
 		return 0, err
 	}

@@ -55,12 +55,15 @@ type AdminStatus struct {
 }
 
 // AdminSessionStatus is one discovered session's human state for
-// status/dashboard rendering (no IDs beyond name/command).
+// status/dashboard rendering. ID is the stable session identity
+// (dashboard attach-by-ID, M17); name/command are display-only.
 type AdminSessionStatus struct {
+	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Command string `json:"command"`
 	Local   bool   `json:"local"`
 	Remote  bool   `json:"remote"`
+	Shared  bool   `json:"shared,omitempty"`
 }
 
 type AdminSession struct {
@@ -141,6 +144,10 @@ func (d *Daemon) status() AdminStatus {
 	// server and Remote stays false). No keeper Meta calls here:
 	// probing meta over a cached "remote" IPC conn would count
 	// this very probe as a remote attachment.
+	sharedIDs := make(map[string]bool)
+	for _, sh := range d.store.ListShares() {
+		sharedIDs[sh.SessionID] = true
+	}
 	var sessions []AdminSessionStatus
 	if d.backend != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -150,7 +157,7 @@ func (d *Daemon) status() AdminStatus {
 				if len(sessions) >= 64 {
 					break
 				}
-				row := AdminSessionStatus{Name: s.Name, Command: s.Command, Local: s.Attached > 0}
+				row := AdminSessionStatus{ID: s.ID, Name: s.Name, Command: s.Command, Local: s.Attached > 0, Shared: sharedIDs[s.ID]}
 				if e2eeLive && d.web != nil && d.web.hub != nil && d.web.hub.subscriberCount(s.ID) > 0 {
 					row.Remote = true
 				}

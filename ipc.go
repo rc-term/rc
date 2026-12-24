@@ -62,6 +62,10 @@ const (
 	inputAckRefusedFull  = 3 // bounded input queue full; nothing dropped silently
 	inputAckRefusedPaste = 4 // payload contains bracketed-paste markers
 	inputAckRefusedMode  = 5 // multiline paste but bracketed-paste mode turned off
+	// WriteFailed: the frame was admitted but the PTY write did
+	// not complete (error, or cancelled on ack-wait timeout).
+	// Delivery is uncertain — partial writes may have landed.
+	inputAckWriteFailed = 6
 )
 
 var keeperSIDRe = regexp.MustCompile(`^[0-9a-f]{24}$`)

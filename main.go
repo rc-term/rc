@@ -147,12 +147,23 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		return cmdStop(paths, args[1:], stdout, stderr)
 	case "setup":
-		code := cmdSetup(paths, args[1:], stdout, stderr)
+		setupStderr := stderr
+		var capture *captureWriter
+		if os.Getenv("RC_SETUP_RETURN") != "" {
+			capture = &captureWriter{w: stderr}
+			setupStderr = capture
+		}
+		code := cmdSetup(paths, args[1:], stdout, setupStderr)
 		if os.Getenv("RC_SETUP_RETURN") != "" {
 			// Dashboard-launched setup: hand the terminal back
 			// to a fresh dashboard (outcome seeded via result
-			// file) instead of dropping the user at a shell.
-			writeSetupResult(paths, code)
+			// file, first error line preserved) instead of
+			// dropping the user at a shell.
+			msg := ""
+			if capture != nil {
+				msg = firstErrorLine(capture.buf)
+			}
+			writeSetupResult(paths, code, msg)
 			if exe, err := os.Executable(); err == nil {
 				if err := syscall.Exec(exe, []string{exe}, filterEnvPrefix(os.Environ(), "RC_SETUP_RETURN=")); err != nil {
 					fmt.Fprintf(stderr, "rc: return to dashboard: %v\n", err)
@@ -272,7 +283,7 @@ func cmdInstall(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if !pathListContains(os.Getenv("PATH"), paths.BinDir) {
 		fmt.Fprintf(stdout, "note: %s is not in PATH; add this to your shell profile:\n  export PATH=\"%s:$PATH\"\n", paths.BinDir, paths.BinDir)
 	}
-	fmt.Fprintf(stdout, "rc daemon started. Next: rc run <agent> && rc pair\n")
+	fmt.Fprintf(stdout, "rc daemon started. Next: rc run <agent>, then open the dashboard with bare `rc` (remote stays OFF until `rc on`)\n")
 	return 0
 }
 
@@ -403,28 +414,30 @@ func cmdDaemonStop(paths Paths, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdRestart(paths Paths, stdout, stderr io.Writer) int {
+// restartDaemon restarts this instance's daemon in place
+// (launchd for the default instance, instance-bound RPC +
+// direct start otherwise). Keepers and their child processes
+// are never touched: only the disposable daemon process cycles.
+func restartDaemon(paths Paths, stdout io.Writer) error {
 	if !useLaunchdForDaemon(paths) {
 		if err := stopIsolatedDaemon(paths, false); err != nil {
-			fmt.Fprintf(stderr, "rc: %v\n", err)
-			return 1
+			return err
 		}
 		if err := ensureDaemonStarted(paths, stdout); err != nil {
-			fmt.Fprintf(stderr, "rc: %v\n", err)
-			return 1
+			return err
 		}
-		if _, err := waitForDaemon(paths, 5*time.Second); err != nil {
-			fmt.Fprintf(stderr, "rc: %v\n", err)
-			return 1
-		}
-		fmt.Fprintln(stdout, "rc daemon restarted; running sessions are unchanged")
-		return 0
+		_, err := waitForDaemon(paths, 5*time.Second)
+		return err
 	}
 	if err := defaultLaunchd(paths).Restart(); err != nil {
-		fmt.Fprintf(stderr, "rc: restart failed: %v\n", err)
-		return 1
+		return fmt.Errorf("restart failed: %w", err)
 	}
-	if _, err := waitForDaemon(paths, 5*time.Second); err != nil {
+	_, err := waitForDaemon(paths, 5*time.Second)
+	return err
+}
+
+func cmdRestart(paths Paths, stdout, stderr io.Writer) int {
+	if err := restartDaemon(paths, stdout); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}
@@ -447,8 +460,15 @@ func cmdVerify(paths Paths, args []string, stdout, stderr io.Writer) int {
 func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	client, err := newAdminClient(paths)
 	if err != nil {
-		fmt.Fprintf(stdout, "rc ○ daemon not running (sessions keep running locally)\n")
-		fmt.Fprintf(stdout, "Start it with: rc install (launchd) or: rc daemon\n")
+		if daemonAbsent(paths) {
+			fmt.Fprintf(stdout, "rc ○ daemon not running (sessions keep running locally)\n")
+			fmt.Fprintf(stdout, "Start it with: rc install (launchd) or: rc daemon\n")
+		} else {
+			// Socket/lock present but the daemon cannot be
+			// reached: remote state is unknown, never OFF (M12).
+			fmt.Fprintf(stdout, "rc ○ daemon unreachable (%v) — remote state unknown; sessions keep running locally\n", err)
+			fmt.Fprintf(stdout, "Diagnose with: rc doctor\n")
+		}
 		return 1
 	}
 	var st AdminStatus
@@ -777,12 +797,39 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  WARNING: *.github.io project sites share one browser origin (scheme+host, not path) with every other repo on this account. Sibling Pages repos can read this origin's IndexedDB (verifier pins and the device key). Use this origin only if the account hosts no other Pages sites, or bind a dedicated custom domain.\n")
 	}
 	fmt.Fprintf(stdout, "  public URL:    %s\n", out.PublicURL)
+	// H13 reconciliation: a RUNNING daemon keeps serving the
+	// configuration it started with. If the saved config differs
+	// from the live one, restart the daemon now (keepers and
+	// their CLIs are untouched; exposure stays OFF because the
+	// gate starts off) so the dashboard O/P keys and `rc on`
+	// act on the settings setup just saved — never on a stale
+	// daemon that answers "no remote listener configured".
 	nextOn := "rc on && rc pair"
 	if client, cerr := newAdminClient(paths); cerr == nil {
 		var probe AdminStatus
 		if client.do(http.MethodGet, "/admin/status", nil, &probe) == nil {
-			nextOn = "rc restart && rc on && rc pair"
+			if liveConfigDiffers(probe, out) {
+				fmt.Fprintln(stdout, "  daemon:        running with previous settings — restarting it with the new ones (sessions unchanged, remote still OFF)")
+				if rerr := restartDaemon(paths, stdout); rerr != nil {
+					fmt.Fprintf(stderr, "rc: setup saved, but restarting the daemon failed: %v\n", rerr)
+					fmt.Fprintln(stderr, "hint: run 'rc restart && rc on && rc pair' once the daemon is reachable again")
+					return 1
+				}
+			}
 		}
+	}
+	// Declined/deferred managed-tunnel creation: the config is
+	// saved but no tunnel file exists yet — say so plainly and
+	// make creation the explicit next step (never claim ready).
+	tunnelPending := false
+	if tunnelMode == "managed" && out.TunnelConfig != "" {
+		if _, serr := os.Stat(out.TunnelConfig); errors.Is(serr, os.ErrNotExist) {
+			tunnelPending = true
+		}
+	}
+	if tunnelPending {
+		fmt.Fprintf(stdout, "  tunnel:        NOT created yet — remote access cannot start until you complete this step\n")
+		nextOn = "rc setup --create-tunnel && rc on && rc pair"
 	}
 	if tunnelMode == "managed" {
 		fmt.Fprintf(stdout, "Next:\n  %s\n", nextOn)
@@ -790,6 +837,18 @@ func cmdSetupE2EE(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Next:\n  1. publish the verifier/ files from this repo to your static host (see README)\n  2. point your tunnel at %s\n  3. %s\n", out.E2EEListen, nextOn)
 	}
 	return 0
+}
+
+// liveConfigDiffers reports whether the running daemon's
+// listener-relevant configuration differs from the just-saved
+// one (the subset /admin/status carries).
+func liveConfigDiffers(st AdminStatus, saved Config) bool {
+	return st.E2EEListen != saved.E2EEListen ||
+		st.VerifierURL != saved.VerifierURL ||
+		st.PublicURL != saved.PublicURL ||
+		st.TunnelMode != saved.TunnelMode ||
+		st.Listen != saved.Listen ||
+		st.RequirePoP != saved.RequirePoP
 }
 
 // remotePublicURLUsable reports whether raw can serve as the
@@ -1166,7 +1225,11 @@ func renderPairResult(resp AdminPairResponse, stdout, stderr io.Writer, qr bool)
 	if resp.Fingerprint != "" {
 		fmt.Fprintf(stdout, "Mac identity fingerprint (your phone shows the same value \u2014 they must match): %s\n\n", resp.Fingerprint)
 	}
-	fmt.Fprintln(stdout, "The enrollment secret is in the URL fragment, so it never appears in a URL path, query or log; the pair page sends it exactly once, in the enrollment POST body, over the configured TLS transport. The fragment also carries this Mac's public identity key so the phone can verify enrollment responses. The path capability is single-use and stops working once this link is enrolled or expires.")
+	if strings.Contains(resp.URL, "#v=2&") {
+		fmt.Fprintln(stdout, "The QR carries everything in the URL fragment (capability, secret, this Mac's public key, relay) — fragments never reach server or proxy logs. On the phone, the independent verifier pins this Mac only after you confirm the fingerprint above matches, verifies the signed app bundle, and only then redeems the single-use enrollment inside the encrypted channel; the secret never travels as a URL path or query.")
+	} else {
+		fmt.Fprintln(stdout, "The enrollment secret is in the URL fragment, so it never appears in a URL path, query or log; the pair page sends it exactly once, in the enrollment POST body, over the configured TLS transport. The fragment also carries this Mac's public identity key so the phone can verify enrollment responses. The path capability is single-use and stops working once this link is enrolled or expires.")
+	}
 	if qr {
 		if bin, err := exec.LookPath("qrencode"); err == nil {
 			// Feed the enrollment URL via stdin, never argv: process
@@ -1224,7 +1287,10 @@ func cmdDevices(paths Paths, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// truncateDisplay sanitizes first (single choke point for every
+// CLI table field), then truncates by runes.
 func truncateDisplay(s string, max int) string {
+	s = sanitizeTermText(s)
 	r := []rune(s)
 	if len(r) <= max {
 		return s
@@ -1392,7 +1458,7 @@ func selectKeeperInteractive(runDir string, stdout, stderr io.Writer) (discovere
 	}
 	fmt.Fprintln(stdout, "Available sessions:")
 	for i, s := range sessions {
-		fmt.Fprintf(stdout, " %2d. %s (%s, pid %d, %s, %s) [%s]\n", i+1, s.Meta.Name,
+		fmt.Fprintf(stdout, " %2d. %s (%s, pid %d, %s, %s) [%s]\n", i+1, truncateDisplay(s.Meta.Name, 24),
 			shortSID(s.Meta.SID), s.Meta.ChildPID, truncateDisplay(s.Meta.Command, 24),
 			truncateDisplay(s.Meta.Cwd, 40), keeperState(s))
 	}
@@ -1570,25 +1636,51 @@ func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	if selector == "" && pid == 0 {
-		sess, code := resolveSessionArg(paths, "", stdout, stderr)
-		if code != 0 {
-			return code
+	// Resolve the selector LOCALLY to an exact session identity
+	// and share by that identity: posting the raw selector would
+	// let the daemon resolve it and could divert the share to a
+	// different session (H14; selector resolution now prefers
+	// exact IDs over names on both sides). PID mode stays
+	// daemon-authoritative (ResolvePID). When local discovery
+	// has no such session (e.g. a session the daemon sees but
+	// this RunDir snapshot missed), fall back to the daemon
+	// selector — still ID-first there.
+	var exactSess *discoveredSession
+	fallbackSelector := ""
+	if pid == 0 {
+		if selector == "" {
+			sess, code := resolveSessionArg(paths, "", stdout, stderr)
+			if code != 0 {
+				return code
+			}
+			exactSess = &sess
+		} else if sess, ok := resolveLocalSelector(paths.RunDir, selector); ok {
+			exactSess = &sess
+		} else {
+			fallbackSelector = selector
 		}
-		selector = sess.Meta.SID
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
 		fmt.Fprintf(stderr, "rc: %v\nrun 'rc install' or start the daemon first\n", err)
 		return 1
 	}
-	req := struct {
-		Session string `json:"session"`
-		PID     int    `json:"pid"`
-	}{Session: selector, PID: pid}
 	var resp AdminShareResponse
-	if err := client.do(http.MethodPost, "/admin/share", req, &resp); err != nil {
-		fmt.Fprintf(stderr, "rc: %v\n", err)
+	var serr error
+	switch {
+	case exactSess != nil:
+		serr = client.do(http.MethodPost, "/admin/share", shareExactRequest(*exactSess), &resp)
+	case fallbackSelector != "":
+		serr = client.do(http.MethodPost, "/admin/share", struct {
+			Session string `json:"session"`
+		}{Session: fallbackSelector}, &resp)
+	default:
+		serr = client.do(http.MethodPost, "/admin/share", struct {
+			PID int `json:"pid"`
+		}{PID: pid}, &resp)
+	}
+	if serr != nil {
+		fmt.Fprintf(stderr, "rc: %v\n", serr)
 		return 1
 	}
 	if resp.Added {
@@ -1755,6 +1847,16 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 		}
+		// L01 recheck: the pre-claim snapshot can be stale — a
+		// concurrent launcher may have PUBLISHED this name and
+		// released its claim between our snapshot and our claim
+		// (published sessions hold no claim file). Re-discover
+		// under the claim; a live duplicate releases and fails.
+		if sessNow := findLiveSessionByName(paths.RunDir, name); sessNow != nil {
+			rel()
+			fmt.Fprintf(stderr, "rc: session %q already exists (%s, pid %d); attach to it or choose --name\n", name, shortSID(sessNow.Meta.SID), sessNow.Meta.ChildPID)
+			return 1
+		}
 		releaseName = rel
 	} else {
 		for attempt := 0; attempt < 16 && releaseName == nil; attempt++ {
@@ -1765,6 +1867,12 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			if claimed {
+				// Same L01 recheck as the explicit-name path.
+				if findLiveSessionByName(paths.RunDir, cand) != nil {
+					rel()
+					live = append(live, discoveredSession{Meta: sessionMeta{Name: cand}})
+					continue
+				}
 				name = cand
 				releaseName = rel
 				break
@@ -1811,37 +1919,94 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 	// through one mutex so lines never interleave byte-wise.
 	var stderrMu sync.Mutex
 	syncStderr := &syncWriter{w: stderr, mu: &stderrMu}
-	shareDone := make(chan struct{})
-	shareWithDaemon := func() {
-		defer close(shareDone)
-		client, cerr := newAdminClient(paths)
-		if cerr != nil {
-			return
-		}
-		var resp AdminShareResponse
-		if serr := client.do(http.MethodPost, "/admin/share", struct {
-			Session string `json:"session"`
-		}{Session: sess.Meta.SID}, &resp); serr != nil && os.Getenv("RC_DEBUG") == "1" {
-			fmt.Fprintf(syncStderr, "rc: note: session not shared with daemon: %v\n", serr)
-		}
-	}
-	if detach {
-		shareWithDaemon()
-	} else {
-		go shareWithDaemon()
+	// Share synchronously (bounded) BEFORE attaching, by exact
+	// session identity — never by a name/selector string the
+	// daemon might resolve to a different session (H14). The
+	// outcome is always reported: a session that silently is
+	// not reachable from the phone is a trap, not a feature.
+	if serr := shareExactWithDaemon(paths, sess); serr != nil {
+		fmt.Fprintf(syncStderr, "rc: note: this session is local-only for now (not shared): %v\n", serr)
+		fmt.Fprintf(syncStderr, "      share it later with: rc share %s\n", sanitizeTermText(sess.Meta.Name))
 	}
 	if detach {
 		fmt.Fprintf(stdout, "%s (%s)\n", sess.Meta.Name, sess.Meta.SID)
 		return 0
 	}
-	code := runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, syncStderr)
-	// Give an in-flight background share a bounded chance to land
-	// before exiting (fast exit / immediate detach).
-	select {
-	case <-shareDone:
-	case <-time.After(2 * time.Second):
+	return runLocalClient(sess.SocketPath, sess.Meta.Name, cliStdin, termFile, winsizeFile, stdout, syncStderr)
+}
+
+// resolveLocalSelector resolves a selector over on-disk keeper
+// discovery using the shared backend resolution order (exact
+// ID > unique name > prefix > PID). Ambiguous or missing
+// selectors report ok=false; callers fall back to the daemon.
+func resolveLocalSelector(runDir, selector string) (discoveredSession, bool) {
+	found := discoverSessions(runDir)
+	list := make([]backendSession, 0, len(found))
+	for _, s := range found {
+		list = append(list, backendSession{
+			ID: s.Meta.SID, Name: s.Meta.Name, Command: s.Meta.Command,
+			ChildPID: s.Meta.ChildPID, KeeperPID: s.Meta.KeeperPID, Created: s.Meta.Created,
+		})
 	}
-	return code
+	match, err := resolveBackendSelector(list, selector)
+	if err != nil {
+		return discoveredSession{}, false
+	}
+	for _, s := range found {
+		if s.Meta.SID == match.ID {
+			return s, true
+		}
+	}
+	return discoveredSession{}, false
+}
+
+// shareExactRequest builds the exact-identity /admin/share body
+// for a discovered keeper session.
+func shareExactRequest(sess discoveredSession) struct {
+	SessionID     string `json:"session_id"`
+	Name          string `json:"name"`
+	Created       int64  `json:"created"`
+	KeeperPID     int    `json:"keeper_pid"`
+	KeeperStarted int64  `json:"keeper_started"`
+} {
+	return struct {
+		SessionID     string `json:"session_id"`
+		Name          string `json:"name"`
+		Created       int64  `json:"created"`
+		KeeperPID     int    `json:"keeper_pid"`
+		KeeperStarted int64  `json:"keeper_started"`
+	}{
+		SessionID: sess.Meta.SID, Name: sess.Meta.Name, Created: sess.Meta.Created,
+		KeeperPID: sess.Meta.KeeperPID, KeeperStarted: sess.Meta.KeeperStarted,
+	}
+}
+
+// shareExactWithDaemon registers sess with the daemon by exact
+// identity (bounded attempt; daemon absent is the common
+// local-only case and returns the dial error for the caller to
+// present as guidance).
+func shareExactWithDaemon(paths Paths, sess discoveredSession) error {
+	client, err := newAdminClient(paths)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	var resp AdminShareResponse
+	return client.doContext(ctx, http.MethodPost, "/admin/share", shareExactRequest(sess), &resp)
+}
+
+// findLiveSessionByName returns the live discovered session
+// with exactly this name, or nil. Used to recheck name freedom
+// AFTER claiming (the pre-claim snapshot races publishers).
+func findLiveSessionByName(runDir, name string) *discoveredSession {
+	for _, s := range discoverSessions(runDir) {
+		if s.Meta.Name == name {
+			sess := s
+			return &sess
+		}
+	}
+	return nil
 }
 
 // claimSessionName atomically reserves name for a starting keeper.
