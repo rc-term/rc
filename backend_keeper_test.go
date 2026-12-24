@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -334,6 +335,54 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 // Regression: a broken stdout (piped to head) ends the local
 // attach promptly as a clean local detach instead of consuming
 // frames until the session ends.
+// Closure M15: with a wedged child (keeper input queue full,
+// send queue full), Ctrl+\ must still detach the client within
+// the drain grace — detach scanning must never block behind
+// the send queue.
+// Closure M15 delta3: on a HEALTHY keeper, EOF right after a
+// write must never lose the buffered chunk to the
+// inputClosedCh/sendQueue race (previously ~11% of trials
+// silently dropped the line). The sender must drain sendQueue
+// before honoring input closure.
+func TestLocalClientEOFDeliversBufferedInput(t *testing.T) {
+	paths := testDaemonPaths(t)
+	b, sess := keeperBackendForTest(t, paths, "eoftest", "/bin/cat")
+	ctx := context.Background()
+	for i := 0; i < 20; i++ {
+		token := "eoftok" + strconv.Itoa(i) + "\n"
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderrBuf bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runLocalClient(sess.SocketPath, "eoftest", stdinR, nil, nil, io.Discard, &stderrBuf)
+		}()
+		waitFor(t, 3*time.Second, func() bool {
+			m, err := b.Meta(ctx, sess.Meta.SID)
+			return err == nil && m.Attached == 1
+		}, "local attached")
+		if _, err := stdinW.WriteString(token); err != nil {
+			t.Fatal(err)
+		}
+		stdinW.Close()
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Fatalf("trial %d: client code=%d stderr=%q", i, code, stderrBuf.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("trial %d: client did not exit on stdin EOF", i)
+		}
+		stdinR.Close()
+		waitFor(t, 3*time.Second, func() bool {
+			snap, err := b.Snapshot(ctx, sess.Meta.SID, 100, 16<<10)
+			return err == nil && strings.Contains(snap.Text, strings.TrimSpace(token))
+		}, "echoed token reaches keeper")
+	}
+}
+
 // Closure M15: with a wedged child (keeper input queue full,
 // send queue full), Ctrl+\ must still detach the client within
 // the drain grace — detach scanning must never block behind

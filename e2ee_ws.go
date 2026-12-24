@@ -285,6 +285,12 @@ func (c *e2eeConn) readFrame(ctx context.Context) ([]byte, error) {
 }
 
 func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Closure H08 delta3: bind this connection to the exposure
+	// generation observed at ADMISSION (before Flight 1). An
+	// OFF->ON turnover during the handshake must not let a
+	// flight-3 enrollment captured under the old window commit
+	// into the new one — authenticateFlight3 enforces entryGen.
+	entryGen := e.exposureGenOf()
 	// Bound concurrent unauthenticated handshakes; failures before a
 	// completed handshake are indistinguishable generic 404s. The
 	// pending slot is released as soon as the handshake authenticates
@@ -365,7 +371,7 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil || len(f3plain) > e2eeMaxOpJSON {
 		return
 	}
-	device, ok := e.authenticateFlight3(f3plain, resp.hFinalDigestInput())
+	device, ok := e.authenticateFlight3(f3plain, resp.hFinalDigestInput(), entryGen)
 	if !ok {
 		return
 	}
@@ -435,7 +441,7 @@ func (e *E2EEServer) exposureGenOf() uint64 {
 	return 0
 }
 
-func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, bool) {
+func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte, entryGen uint64) (Device, bool) {
 	// Handshake commit must not land past the exposure deadline:
 	// neither enrollment redemption nor re-authentication may
 	// complete in a dead window (wall jump / wake before the
@@ -451,15 +457,22 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 		return Device{}, false
 	}
 	if probe.Enroll {
-		// Closure H08 (delta2): bind the whole enrollment to
-		// the exposure generation observed at entry. A boolean
-		// live-check alone lets an OFF->ON boundary between
-		// check and commit land the enrollment in a different
-		// window than the one that authorized it; generation
-		// equality closes that gap.
-		gen0 := e.exposureGenOf()
-		windowChanged := func() bool {
-			return e.web.exposureGenHook != nil && e.exposureGenOf() != gen0
+		// Closure H08 (delta3): bind the enrollment to the
+		// exposure generation captured at WebSocket admission
+		// (entryGen). windowOK requires BOTH generation
+		// equality with entryGen AND a live window (enabled +
+		// within wall deadline — the deadline path has no
+		// generation bump until teardown runs). A gate without
+		// a generation hook fails closed instead of silently
+		// skipping the binding.
+		windowOK := func() bool {
+			if e.web.exposureGenHook == nil {
+				return e.web.exposureHook == nil
+			}
+			if e.exposureGenOf() != entryGen {
+				return false
+			}
+			return e.web.exposureHook == nil || e.web.exposureHook()
 		}
 		var f flight3Enroll
 		if err := json.Unmarshal(plain, &f); err != nil {
@@ -475,14 +488,14 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 		// instead of stranding the phone at the cap. The
 		// signature above already proves possession of the key.
 		if dev, ok := e.web.store.DeviceByPubkey(f.SPKI); ok {
-			if windowChanged() {
+			if !windowOK() {
 				return Device{}, false
 			}
 			return dev, true
 		}
-		if windowChanged() {
-			// Window turned over before spending the
-			// capability: fail without consuming it.
+		if !windowOK() {
+			// Window turned over or expired before spending
+			// the capability: fail without consuming it.
 			return Device{}, false
 		}
 		// Only spend the shared enrollment budget on capabilities
@@ -494,27 +507,17 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 		if !e.web.limiter.Allow("enroll", enrollRateLimit, enrollRateWindow) {
 			return Device{}, false
 		}
-		dev, _, err := e.web.store.ConsumeEnrollmentWithPubkey(f.Capability, f.Secret, f.DeviceName, f.SPKI)
+		// Closure H08 delta3: the commit is gated atomically
+		// inside the store (allow evaluated under s.mu right
+		// before consume+persist) — no commit-then-revoke
+		// window, no persistence-failure rollback gap, and the
+		// capability is not spent when the window turned over.
+		dev, _, err := e.web.store.ConsumeEnrollmentWithPubkeyGated(f.Capability, f.Secret, f.DeviceName, f.SPKI, windowOK)
 		if err != nil {
-			if !errors.Is(err, errInvalidEnrollment) && !errors.Is(err, errDeviceLimit) {
+			if errors.Is(err, errEnrollmentWindow) {
+				e.web.logger.Printf("e2ee enrollment refused: exposure window changed before commit")
+			} else if !errors.Is(err, errInvalidEnrollment) && !errors.Is(err, errDeviceLimit) {
 				e.web.logger.Printf("e2ee enrollment failed: %v", err)
-			}
-			return Device{}, false
-		}
-		// Closure H08: the exposure window may have ended (or
-		// turned over OFF->ON) DURING the checks/consume above.
-		// Enrollment must never commit outside the generation
-		// that authorized it — revoke the just-created device
-		// (persisted removal, error-checked with one retry:
-		// a discarded error previously left the device enrolled
-		// past exposure end) and fail the handshake. The
-		// capability stays consumed; re-pair issues a fresh one.
-		if windowChanged() || (e.web.exposureHook != nil && !e.web.exposureHook()) {
-			if _, rerr := e.web.store.Revoke(dev.ID); rerr != nil {
-				e.web.logger.Printf("e2ee enrollment rollback revoke failed for %s: %v (retrying)", dev.ID, rerr)
-				if _, rerr2 := e.web.store.Revoke(dev.ID); rerr2 != nil {
-					e.web.logger.Printf("e2ee enrollment rollback revoke FAILED for %s: %v — device may persist past exposure end; revoke manually (rc revoke)", dev.ID, rerr2)
-				}
 			}
 			return Device{}, false
 		}

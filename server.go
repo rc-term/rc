@@ -67,6 +67,12 @@ type WebOptions struct {
 	// SSE streams consult it per event so a stream cannot outlive
 	// its window beyond the next keepalive tick. Nil means live.
 	ExposureLive func() bool
+	// ExposureGen, when set, returns the current exposure
+	// generation. Flight-3 enrollment binds to the generation
+	// observed at WebSocket admission (closure H08 delta3);
+	// setting ExposureLive without ExposureGen fails enrollment
+	// closed rather than silently skipping the binding.
+	ExposureGen func() uint64
 }
 
 type WebServer struct {
@@ -178,32 +184,33 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		return nil, fmt.Errorf("generate proof-of-possession boot nonce: %w", err)
 	}
 	s := &WebServer{
-		cfg:           opt.Config,
-		backend:       opt.Backend,
-		store:         opt.Store,
-		logger:        logger,
-		allowed:       PublicAllowedHosts(opt.Config),
-		publicURL:     publicURL,
-		sseSlots:      make(chan struct{}, opt.Config.MaxClients),
-		done:          make(chan struct{}),
-		indexHTML:     assets["web/index.html"],
-		appCSS:        assets["web/app.css"],
-		appJS:         assets["web/app.js"],
-		pairHTML:      assets["web/pair.html"],
-		pairJS:        assets["web/pair.js"],
-		manifest:      assets["web/manifest.webmanifest"],
-		icon180:       assets["web/icon-180.png"],
-		icon512:       assets["web/icon-512.png"],
-		limiter:       newRateLimiter(1024),
-		deduper:       newRequestDeduper(),
-		inputLocks:    newKeyedMutex(),
-		revocations:   newRevocationHub(),
-		macIdentity:   opt.MacIdentity,
-		popBoot:       popBoot,
-		popChallenges: make(map[string]popChallengeEntry),
-		readOnlyHook:  opt.ReadOnly,
-		exposureHook:  opt.ExposureLive,
-		activity:      make(map[string]sessionActivity),
+		cfg:             opt.Config,
+		backend:         opt.Backend,
+		store:           opt.Store,
+		logger:          logger,
+		allowed:         PublicAllowedHosts(opt.Config),
+		publicURL:       publicURL,
+		sseSlots:        make(chan struct{}, opt.Config.MaxClients),
+		done:            make(chan struct{}),
+		indexHTML:       assets["web/index.html"],
+		appCSS:          assets["web/app.css"],
+		appJS:           assets["web/app.js"],
+		pairHTML:        assets["web/pair.html"],
+		pairJS:          assets["web/pair.js"],
+		manifest:        assets["web/manifest.webmanifest"],
+		icon180:         assets["web/icon-180.png"],
+		icon512:         assets["web/icon-512.png"],
+		limiter:         newRateLimiter(1024),
+		deduper:         newRequestDeduper(),
+		inputLocks:      newKeyedMutex(),
+		revocations:     newRevocationHub(),
+		macIdentity:     opt.MacIdentity,
+		popBoot:         popBoot,
+		popChallenges:   make(map[string]popChallengeEntry),
+		readOnlyHook:    opt.ReadOnly,
+		exposureHook:    opt.ExposureLive,
+		exposureGenHook: opt.ExposureGen,
+		activity:        make(map[string]sessionActivity),
 	}
 	s.hub = newHub(poll, opt.Backend.Timeout(), s.captureShared)
 	s.hub.shareLive = func(sessionID string, gen uint64) bool {

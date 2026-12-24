@@ -691,9 +691,18 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly *bool) er
 			// Roll back only if this generation still owns the
 			// tunnel; a newer manual toggle supersedes and its
 			// (possibly reused) tunnel must not be stopped.
+			// Closure M23 delta3: a cancel bumped exposeGen
+			// WITHOUT touching exposeGate, so exposeGen != gen
+			// no longer proves supersession. While tunnelOpMu
+			// is held no newer enable can have taken over —
+			// if our tunnel is still the live handle for this
+			// generation, rollback must close the gate itself
+			// BEFORE stopTunnel, never leaving exposure live
+			// (and exposureGenHook reporting the old gen) for
+			// the whole stop window.
 			d.mu.Lock()
 			var dead *managedTunnel
-			if d.exposeGen == gen {
+			if d.rollbackMustDisableLocked(gen, mt) {
 				d.setExposureLocked(false, 0, false)
 			}
 			if d.tunnel == mt && mt.gen == gen {
@@ -713,6 +722,19 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly *bool) er
 		}
 	}
 	return nil
+}
+
+// rollbackMustDisableLocked reports whether a failed/cancelled
+// startup must close the gate itself. Caller holds d.mu (and
+// tunnelOpMu via setExposure). True when the generation is still
+// current, or when the startup's tunnel is still the live handle
+// for that generation (cancel bumped exposeGen but left
+// exposeGate enabled — closure M23 delta3).
+func (d *Daemon) rollbackMustDisableLocked(gen uint64, mt *managedTunnel) bool {
+	if d.exposeGen == gen {
+		return true
+	}
+	return mt != nil && d.tunnel == mt && mt.gen == gen
 }
 
 // disableIfGen disables exposure only if gen is still the current

@@ -1505,6 +1505,53 @@ func testGet(t *testing.T, client *http.Client, baseURL, token string) (int, htt
 	return resp.StatusCode, resp.Header, body
 }
 
+// Closure M23 delta3: after a cancel bumped exposeGen past the
+// startup's generation, rollback must still disable when the
+// startup's tunnel remains the live handle — otherwise the gate
+// (and exposureGenHook) stay live across the whole stopTunnel.
+func TestRollbackMustDisableLocked(t *testing.T) {
+	mt := &managedTunnel{gen: 6}
+	d := &Daemon{exposeGen: 7, tunnel: mt}
+	if !d.rollbackMustDisableLocked(6, mt) {
+		t.Fatal("cancel-bumped gen with live own tunnel must roll back (gate would stay open)")
+	}
+	d.tunnel = nil
+	if d.rollbackMustDisableLocked(6, mt) {
+		t.Fatal("superseded startup with no live tunnel must not disable a newer generation")
+	}
+	d.tunnel = &managedTunnel{gen: 5}
+	if d.rollbackMustDisableLocked(6, mt) {
+		t.Fatal("foreign tunnel handle must not authorize rollback disable")
+	}
+	d.exposeGen = 6
+	if !d.rollbackMustDisableLocked(6, nil) {
+		t.Fatal("current generation must roll back even without a tunnel handle")
+	}
+}
+
+// Closure H14 delta3: adminShare with an expired/cancelled
+// context must refuse the commit with truthful "not committed"
+// wording and must not create a share.
+func TestAdminShareExpiredContextRefusesCommit(t *testing.T) {
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	d := startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	meta := e.fake.AddSession("work", 80, 24, "")
+	exact := &backendSession{ID: meta.ID, Name: meta.Name, Created: meta.Created, KeeperPID: meta.KeeperPID, KeeperStarted: meta.KeeperStarted}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := d.adminShare(ctx, "", 0, exact)
+	if err == nil || !strings.Contains(err.Error(), "not committed") {
+		t.Fatalf("expired-ctx share err=%v, want truthful not-committed refusal", err)
+	}
+	if !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("cancelled-ctx share err=%q, want cancelled wording", err)
+	}
+	if n := len(d.store.ListShares()); n != 0 {
+		t.Fatalf("share committed despite expired ctx (%d shares)", n)
+	}
+}
+
 func TestDisableIfGenGenerationGuard(t *testing.T) {
 	d := &Daemon{
 		exposeGate: &gatedListener{gate: &gateState{}},

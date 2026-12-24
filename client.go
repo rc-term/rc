@@ -221,9 +221,13 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			case <-closedC:
 				// Input side ended (detach/EOF). Arm the drain
 				// grace unconditionally — even with pending at
-				// capacity (closure M15 delta2).
+				// capacity (closure M15 delta2). Do NOT set
+				// inputOpen=false here (closure M15 delta3):
+				// that deselects queueC and can strand buffered
+				// sendQueue chunks behind the clean-exit check.
+				// inputOpen flips only when sendQueue itself
+				// reports closed (queueC !open case below).
 				closedC = nil
-				inputOpen = false
 				if detachTimer == nil {
 					detachTimer = time.NewTimer(detachDrainGrace)
 					detachC = detachTimer.C
@@ -275,8 +279,13 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	// idle timeout instead of sticking in the client (vim Esc).
 	var stdinEOF atomic.Bool
 	go func() {
-		defer close(sendQueue)
+		// Closure M15 delta3: LIFO order closes sendQueue FIRST
+		// (registered last, runs first) so the sender drains
+		// buffered chunks before observing inputClosedCh;
+		// closing inputClosedCh first raced ahead and silently
+		// dropped buffered input on healthy keepers.
 		defer close(inputClosedCh)
+		defer close(sendQueue)
 		type readRes struct {
 			data []byte
 			err  error
@@ -339,6 +348,11 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		pushBacklog := func(chunk []byte) {
 			if len(backlog) < inputSendQueueCap {
 				backlog = append(backlog, chunk)
+			} else {
+				// Closure M15 delta3: never drop silently —
+				// the final detach/EOF report must say input
+				// was dropped even if the wedge later clears.
+				inputAbandoned.Store(true)
 			}
 		}
 		flushBacklog := func() {

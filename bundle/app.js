@@ -340,12 +340,11 @@
   // stageDeviceRecord persists a pre-enrollment (deviceID='')
   // keypair WITHOUT clobbering a different tab's staged keypair
   // (closure M09): inside one readwrite transaction it re-reads
-  // the stored record; if another tab already staged a keypair,
-  // that record is adopted (returned) and this tab enrolls with
-  // the SAME key, so the server-side idempotent retry key can
-  // never be overwritten by a racing tab. An enrolled record
-  // (deviceID set) is replaced — a fresh QR enrollment always
-  // stages a fresh identity. Resolves on transaction complete.
+  // the stored record; adoption is scoped to THIS enrollment
+  // (closure M09 delta3): staged records always adopt; enrolled
+  // records adopt only on enrollCapHash match; a different-QR
+  // enrolled record is replaced by the caller's fresh keypair.
+  // Resolves on transaction complete.
   async function stageDeviceRecord(record) {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open('rc-device-key', 1);
@@ -360,14 +359,14 @@
       const getReq = store.get('device');
       getReq.onsuccess = () => {
         const cur = getReq.result;
-        // Adopt ANY existing keypair record (staged or already
-        // enrolled — closure M09 delta2): a slow tab finishing
-        // enrollment must never be clobbered by a late tab, and
-        // vice versa. Re-enrolling with the same key is
-        // idempotent server-side (DeviceByPubkey recovery), and
-        // a revoked record's key simply enrolls as a fresh
-        // device because the revoked entry no longer resolves.
-        if (cur && cur.privateKey && cur.publicKey) {
+        // Adopt an existing record only when it belongs to THIS
+        // enrollment (closure M09 delta3): staged records always
+        // adopt (retry key convergence); enrolled records adopt
+        // only on enrollCapHash match. A different-QR enrolled
+        // record is replaced by the caller's fresh keypair —
+        // adopting it would resurrect a revoked identity.
+        if (cur && cur.privateKey && cur.publicKey &&
+            (!cur.deviceID || (record.enrollCapHash && cur.enrollCapHash === record.enrollCapHash))) {
           adopted = cur;
         } else {
           store.put(record, 'device');
@@ -589,11 +588,20 @@
       await conn.sendFrame({ deviceId: devID, bundleVersion: cfg.bundleVersion, sig: b64uEncode(sig) });
     } else if (cfg.enroll && cfg.enroll.cap && cfg.enroll.secret) {
       enrolledNow = true;
-      // Reuse a previously staged keypair when present (a retry
-      // after a lost "ready"): the Mac-side redemption is
-      // idempotent per pubkey, but only for the SAME key.
+      // Closure M09 delta3: keypair reuse is scoped to THIS
+      // enrollment capability. Hash the capability (never store
+      // it): a staged record (retry after lost ready) is reused;
+      // an already-enrolled record is reused only when it was
+      // enrolled under the SAME QR (hash match — idempotent
+      // recovery); a NEW QR after revocation rotates to a fresh
+      // keypair instead of resurrecting the revoked identity
+      // (auth-rejected and device-cap-stranding otherwise).
+      const capHashBytes = await e2eeSha256(__E2EE_ENC__.encode(cfg.enroll.cap));
+      const capHash = Array.from(capHashBytes).map((b) => b.toString(16).padStart(2, '0')).join('');
       let kp = null;
-      if (record && record.privateKey && record.publicKey) {
+      const reusable = record && record.privateKey && record.publicKey &&
+        (!record.deviceID || (record.enrollCapHash && record.enrollCapHash === capHash));
+      if (reusable) {
         kp = record;
       } else {
         kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
@@ -603,7 +611,7 @@
       // record's id here would silently keep the dead identity.
       // Retry-after-lost-ready has deviceID '' in storage anyway,
       // and the Mac returns the same id for the same pubkey.
-      record = { privateKey: kp.privateKey, publicKey: kp.publicKey, deviceID: '' };
+      record = { privateKey: kp.privateKey, publicKey: kp.publicKey, deviceID: '', enrollCapHash: capHash };
       // Durable save BEFORE redeeming the enrollment: if this
       // throws we have consumed nothing and a retry is safe.
       // cfg.enroll is cleared only after ready + durable save,

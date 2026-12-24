@@ -366,7 +366,11 @@ func TestDeviceByPubkeyRetryRecovery(t *testing.T) {
 // consume must fail without spending the capability; a turnover
 // after consume must revoke the just-created device.
 func TestFlight3EnrollGenerationBinding(t *testing.T) {
-	makeFlight := func(t *testing.T, st *Store, flipAt int64) (*E2EEServer, []byte) {
+	// makeFlight builds a signed flight3Enroll and an E2EEServer
+	// whose generation hook always returns genNow and whose live
+	// hook returns live. entryGen is passed separately, modeling
+	// admission-time capture (closure H08 delta3).
+	makeFlight := func(t *testing.T, st *Store, genNow uint64, live bool, withGenHook bool) (*E2EEServer, []byte, string, string) {
 		t.Helper()
 		devicePriv, spki := e2eeTestDeviceKey(t)
 		spkiRaw, err := base64.RawURLEncoding.DecodeString(spki)
@@ -379,32 +383,28 @@ func TestFlight3EnrollGenerationBinding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, s, err := ecdsa.Sign(rand.Reader, devicePriv, e2eeEnrollSigDigest(hFinal[:], 2, capability, spkiHash))
+		r, s_, err := ecdsa.Sign(rand.Reader, devicePriv, e2eeEnrollSigDigest(hFinal[:], 2, capability, spkiHash))
 		if err != nil {
 			t.Fatal(err)
 		}
 		sig := make([]byte, 64)
 		r.FillBytes(sig[:32])
-		s.FillBytes(sig[32:])
+		s_.FillBytes(sig[32:])
 		f := flight3Enroll{Enroll: true, Capability: capability, Secret: secret, DeviceName: "phone", SPKI: spki, BundleVersion: 2, Sig: base64.RawURLEncoding.EncodeToString(sig)}
 		plain, err := json.Marshal(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var calls atomic.Int64
 		web := &WebServer{
 			store:        st,
 			limiter:      newRateLimiter(1024),
 			logger:       log.New(io.Discard, "", 0),
-			exposureHook: func() bool { return true },
-			exposureGenHook: func() uint64 {
-				if calls.Add(1) >= flipAt {
-					return 2
-				}
-				return 1
-			},
+			exposureHook: func() bool { return live },
 		}
-		return &E2EEServer{web: web}, plain
+		if withGenHook {
+			web.exposureGenHook = func() uint64 { return genNow }
+		}
+		return &E2EEServer{web: web}, plain, capability, spki
 	}
 	newStore := func(t *testing.T) *Store {
 		t.Helper()
@@ -415,34 +415,56 @@ func TestFlight3EnrollGenerationBinding(t *testing.T) {
 		st.SetMaxDevices(1)
 		return st
 	}
-	// Turnover after consume (hook calls: 1=gen0, 2=pre-consume,
-	// 3=post-consume): enrollment rejected, device revoked.
-	st := newStore(t)
-	e, plain := makeFlight(t, st, 3)
 	hFinal := sha256.Sum256([]byte("transcript-h08"))
-	if _, ok := e.authenticateFlight3(plain, hFinal[:]); ok {
+	// Torn entry / turnover before commit: admission gen 1, hook
+	// now reports 2. Rejected, capability NOT consumed, no device.
+	st := newStore(t)
+	e, plain, capab, _ := makeFlight(t, st, 2, true, true)
+	if _, ok := e.authenticateFlight3(plain, hFinal[:], 1); ok {
 		t.Fatal("enrollment committed across generation turnover (H08)")
 	}
 	if st.ActiveDeviceCount() != 0 {
-		t.Fatal("device persisted after generation-turnover rollback (H08)")
+		t.Fatal("device persisted despite turnover (H08)")
 	}
-	// Turnover before consume (flip at call 2): capability intact.
+	if !st.ValidEnrollment(capab) {
+		t.Fatal("capability consumed by gate-refused enrollment (H08 delta3)")
+	}
+	// Wall-clock expiry with unchanged generation: hook live=false.
 	st2 := newStore(t)
-	e2, plain2 := makeFlight(t, st2, 2)
-	if _, ok := e2.authenticateFlight3(plain2, hFinal[:]); ok {
-		t.Fatal("enrollment committed after pre-consume turnover (H08)")
+	e2, plain2, capab2, _ := makeFlight(t, st2, 1, false, true)
+	if _, ok := e2.authenticateFlight3(plain2, hFinal[:], 1); ok {
+		t.Fatal("enrollment committed into expired window (H08 delta3)")
 	}
-	if st2.ActiveDeviceCount() != 0 {
-		t.Fatal("device created despite pre-consume turnover")
+	if !st2.ValidEnrollment(capab2) {
+		t.Fatal("capability consumed by expired-window enrollment")
 	}
-	// Stable generation: enrollment succeeds.
+	// Gate present but no generation hook: fail closed.
 	st3 := newStore(t)
-	e3, plain3 := makeFlight(t, st3, 1<<62)
-	if _, ok := e3.authenticateFlight3(plain3, hFinal[:]); !ok {
+	e3, plain3, _, _ := makeFlight(t, st3, 0, true, false)
+	if _, ok := e3.authenticateFlight3(plain3, hFinal[:], 0); ok {
+		t.Fatal("enrollment allowed with live hook but no gen hook (H08 delta3)")
+	}
+	// Stable generation + live: enrollment succeeds.
+	st4 := newStore(t)
+	e4, plain4, _, spki4 := makeFlight(t, st4, 1, true, true)
+	if _, ok := e4.authenticateFlight3(plain4, hFinal[:], 1); !ok {
 		t.Fatal("enrollment rejected under stable generation")
 	}
-	if st3.ActiveDeviceCount() != 1 {
+	if st4.ActiveDeviceCount() != 1 {
 		t.Fatal("stable-generation enrollment did not persist device")
+	}
+	// Recovery path respects the window too: same key, gen moved.
+	e5, plain5, _, _ := makeFlight(t, st4, 2, true, true)
+	_ = spki4
+	// plain5 is a DIFFERENT keypair; rebuild recovery with the
+	// enrolled key is covered by DeviceByPubkey+windowOK ordering
+	// in code; here assert a fresh key still cannot commit across
+	// turnover on the same store (cap already spent is fine).
+	if _, ok := e5.authenticateFlight3(plain5, hFinal[:], 1); ok {
+		t.Fatal("enrollment committed across turnover on recovery store (H08)")
+	}
+	if st4.ActiveDeviceCount() != 1 {
+		t.Fatal("device count changed by refused enrollment")
 	}
 }
 

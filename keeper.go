@@ -680,6 +680,9 @@ func (k *keeper) drainLoop() {
 			}
 		}
 		n, err := unix.Read(k.pty.fd, buf)
+		if err != nil && errors.Is(err, syscall.EINTR) {
+			continue
+		}
 		if err != nil && errors.Is(err, syscall.EAGAIN) {
 			continue
 		}
@@ -1246,6 +1249,9 @@ func (k *keeper) writePTYLocked(item *inputItem) error {
 		n, err := unix.Write(fd, data)
 		if n > 0 {
 			data = data[n:]
+		}
+		if err != nil && errors.Is(err, syscall.EINTR) {
+			continue
 		}
 		if err == nil {
 			continue

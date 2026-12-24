@@ -517,7 +517,27 @@ func (s *Store) ValidEnrollment(capability string) bool {
 // base64url, ECDSA P-256) to the new device. A malformed public key
 // is rejected as an invalid enrollment before consumption, so it
 // never burns a legitimate link.
+// errEnrollmentWindow is returned when the exposure-window gate
+// refuses an enrollment commit (closure H08 delta3). The
+// capability is NOT consumed in this case.
+var errEnrollmentWindow = errors.New("enrollment window changed; refusing to commit")
+
 func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u string) (Device, string, error) {
+	return s.consumeEnrollmentGated(capability, secret, name, pubkeyB64u, nil)
+}
+
+// ConsumeEnrollmentWithPubkeyGated is ConsumeEnrollmentWithPubkey
+// with an atomic pre-commit gate: allow (when non-nil) is
+// evaluated under s.mu immediately before the enrollment is
+// consumed and the device persisted, so the commit linearizes
+// at the gate check — no commit-then-revoke window. A false
+// gate returns errEnrollmentWindow without consuming the
+// capability. allow must be cheap and non-blocking.
+func (s *Store) ConsumeEnrollmentWithPubkeyGated(capability, secret, name, pubkeyB64u string, allow func() bool) (Device, string, error) {
+	return s.consumeEnrollmentGated(capability, secret, name, pubkeyB64u, allow)
+}
+
+func (s *Store) consumeEnrollmentGated(capability, secret, name, pubkeyB64u string, allow func() bool) (Device, string, error) {
 	name, err := validateDeviceName(name)
 	if err != nil {
 		return Device{}, "", err
@@ -557,6 +577,12 @@ func (s *Store) ConsumeEnrollmentWithPubkey(capability, secret, name, pubkeyB64u
 		if active >= s.maxDevices {
 			return Device{}, "", errDeviceLimit
 		}
+	}
+	// Atomic pre-commit gate (closure H08 delta3): evaluated
+	// under s.mu after secret+limit validation, before the
+	// capability is consumed or anything persists.
+	if allow != nil && !allow() {
+		return Device{}, "", errEnrollmentWindow
 	}
 	// Single-use: consume before any further work, restoring on any failure.
 	delete(s.enrollments, h)
