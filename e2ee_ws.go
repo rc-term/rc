@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,11 @@ const (
 	e2eePingTimeout      = 10 * time.Second
 	e2eeMaxSubsPerConn   = 16
 	e2eeMaxOpJSON        = 256 << 10
+	// e2eeWriteTimeout bounds every frame write that arrives
+	// without a caller deadline: a peer that stops reading must
+	// never pin writeMu (and with it revocation accounting)
+	// forever.
+	e2eeWriteTimeout = 15 * time.Second
 )
 
 type E2EEServer struct {
@@ -224,6 +230,11 @@ func (c *e2eeConn) writeFrame(ctx context.Context, plain []byte) error {
 // is written uncounted so counters only prove traffic beyond
 // handshake completion.
 func (c *e2eeConn) writeFrameMode(ctx context.Context, plain []byte, countOut bool) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, e2eeWriteTimeout)
+		defer cancel()
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	// Never consume a nonce for a frame that will not be sent:
@@ -288,6 +299,21 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeGenericNotFound(w)
 		return
+	}
+	// Explicit browser-Origin policy BEFORE upgrade: coder/
+	// websocket would also accept an Origin whose host equals the
+	// request Host (the relay origin itself). A present Origin
+	// must be exactly the configured verifier origin (normalized:
+	// case, trailing dot and default port insensitive). A missing
+	// Origin is the non-browser diagnostic client path and stays
+	// allowed — it gains nothing without flight-3 authentication.
+	if origin := r.Header.Get("Origin"); origin != "" {
+		ou, perr := url.Parse(origin)
+		vu, verr := url.Parse(e.verifierOrigin)
+		if perr != nil || verr != nil || ou.Scheme == "" || ou.Host == "" || normalizedOrigin(ou) != normalizedOrigin(vu) {
+			writeGenericNotFound(w)
+			return
+		}
 	}
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns:  []string{e.verifierOrigin},
@@ -362,6 +388,9 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	// registration cannot leave a live channel for a dead device.
 	e.web.authGate.RLock()
 	_, stillEnrolled := e.web.store.DeviceByID(device.ID)
+	if stillEnrolled && e.web.exposureHook != nil && !e.web.exposureHook() {
+		stillEnrolled = false
+	}
 	var regID uint64
 	var revoked <-chan struct{}
 	if stillEnrolled {
@@ -398,6 +427,13 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, bool) {
+	// Handshake commit must not land past the exposure deadline:
+	// neither enrollment redemption nor re-authentication may
+	// complete in a dead window (wall jump / wake before the
+	// gate teardown runs).
+	if e.web.exposureHook != nil && !e.web.exposureHook() {
+		return Device{}, false
+	}
 	_, minVersion := e.web.store.BundleVersions()
 	var probe struct {
 		Enroll bool `json:"enroll"`
@@ -412,6 +448,15 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 		}
 		if err := verifyFlight3EnrollSig(f, hFinal, minVersion); err != nil {
 			return Device{}, false
+		}
+		// Enrollment-retry idempotence: if this exact key is
+		// already enrolled (its first redemption consumed the
+		// capability but the "ready" frame or the phone-side
+		// durable save was lost), recover that same device
+		// instead of stranding the phone at the cap. The
+		// signature above already proves possession of the key.
+		if dev, ok := e.web.store.DeviceByPubkey(f.SPKI); ok {
+			return dev, true
 		}
 		// Only spend the shared enrollment budget on capabilities
 		// that actually exist (mirrors the HTTP enrollment check);
@@ -456,7 +501,15 @@ type e2eeOp struct {
 	RequestID string `json:"requestId"`
 }
 
+// reauth revalidates BOTH enrollment and the live exposure
+// window (enabled + wall-clock deadline). Exposure expiry must
+// be complete on already-open channels: an authenticated socket
+// that outlives its window (sleep/wake, wall jump before
+// teardown) must not fetch state, subscribe, or write.
 func (c *e2eeConn) reauth() (Device, bool) {
+	if c.e.web.exposureHook != nil && !c.e.web.exposureHook() {
+		return Device{}, false
+	}
 	return c.e.web.store.DeviceByID(c.deviceID)
 }
 
@@ -531,6 +584,9 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 		}
 		switch op.Op {
 		case "ping":
+			if _, ok := c.reauth(); !ok {
+				return
+			}
 			_ = c.writeJSON(ctx, map[string]any{"type": "pong"})
 		case "list":
 			c.opList(ctx, op.RID)
@@ -541,14 +597,20 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 		case "unsubscribe":
 			c.opUnsubscribe(op.SessionID)
 		case "paste":
+			// Bind the queued job to the exposure generation at
+			// admission: a job admitted under one window must
+			// never execute under a later policy (OFF->ON or
+			// read-only flips in between invalidate it).
+			gen := c.exposureGen()
 			select {
-			case c.opQueue <- func(jobCtx context.Context) { c.opPaste(jobCtx, op) }:
+			case c.opQueue <- func(jobCtx context.Context) { c.opPaste(jobCtx, op, gen) }:
 			default:
 				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
 			}
 		case "keys":
+			gen := c.exposureGen()
 			select {
-			case c.opQueue <- func(jobCtx context.Context) { c.opKeys(jobCtx, op) }:
+			case c.opQueue <- func(jobCtx context.Context) { c.opKeys(jobCtx, op, gen) }:
 			default:
 				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
 			}
@@ -575,28 +637,57 @@ func (c *e2eeConn) opList(ctx context.Context, rid string) {
 }
 
 func (c *e2eeConn) opSnapshot(ctx context.Context, op e2eeOp) {
-	// Hold the gate across capture+writes like handleSnapshot and
-	// listExec, so revocation/off linearize against in-flight reads.
+	// Hold the gate across re-auth + capture only, NEVER across
+	// the network write: a non-reading peer must not delay
+	// revocation (which needs the exclusive gate) behind a
+	// stalled socket. The write runs on a bounded context after
+	// the gate is released; the revocation watcher closes the
+	// socket under a revoked write.
 	c.e.web.authGate.RLock()
-	defer c.e.web.authGate.RUnlock()
 	_, ok := c.reauth()
+	var snap Snapshot
+	var err error
+	if ok {
+		snapCtx, cancel := context.WithTimeout(ctx, c.e.web.backend.Timeout())
+		snap, err = c.e.web.captureShared(snapCtx, op.SessionID)
+		cancel()
+	}
+	c.e.web.authGate.RUnlock()
 	if !ok {
 		c.writeOpError(ctx, op.RID, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	snapCtx, cancel := context.WithTimeout(ctx, c.e.web.backend.Timeout())
-	defer cancel()
-	snap, err := c.e.web.captureShared(snapCtx, op.SessionID)
 	if err != nil {
 		status, msg := c.e.web.sessionErrorStatus(err)
 		c.writeOpError(ctx, op.RID, status, msg)
 		return
 	}
 	snap.UpdatedAt = time.Now().UnixMilli()
-	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true, "snapshot": snap})
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_ = c.writeJSON(wctx, map[string]any{"type": "result", "rid": op.RID, "ok": true, "snapshot": snap})
 }
 
-func (c *e2eeConn) opPaste(ctx context.Context, op e2eeOp) {
+// exposureGen returns the current exposure generation (0 when
+// no gate hook is installed, i.e. local-only mode).
+func (c *e2eeConn) exposureGen() uint64 {
+	if c.e.web.exposureGenHook != nil {
+		return c.e.web.exposureGenHook()
+	}
+	return 0
+}
+
+// jobGenStale reports whether the exposure generation moved
+// since a write job was admitted to the op queue.
+func (c *e2eeConn) jobGenStale(gen uint64) bool {
+	return c.exposureGen() != gen
+}
+
+func (c *e2eeConn) opPaste(ctx context.Context, op e2eeOp, gen uint64) {
+	if c.jobGenStale(gen) {
+		c.writeOpError(ctx, op.RID, http.StatusConflict, "exposure changed; resend")
+		return
+	}
 	if status, msg := validatePasteText(op.Text); status != 0 {
 		c.writeOpError(ctx, op.RID, status, msg)
 		return
@@ -618,7 +709,11 @@ func (c *e2eeConn) opPaste(ctx context.Context, op e2eeOp) {
 	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
 }
 
-func (c *e2eeConn) opKeys(ctx context.Context, op e2eeOp) {
+func (c *e2eeConn) opKeys(ctx context.Context, op e2eeOp, gen uint64) {
+	if c.jobGenStale(gen) {
+		c.writeOpError(ctx, op.RID, http.StatusConflict, "exposure changed; resend")
+		return
+	}
 	if !ValidKey(op.Key) {
 		c.writeOpError(ctx, op.RID, http.StatusBadRequest, "invalid key")
 		return
@@ -664,7 +759,7 @@ func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan st
 	c.subMu.Unlock()
 
 	authCtx, cancel := context.WithTimeout(ctx, c.e.web.backend.Timeout())
-	_, err := c.e.web.authorizeMeta(authCtx, op.SessionID)
+	_, shareGen, err := c.e.web.authorizeMetaGen(authCtx, op.SessionID)
 	cancel()
 	if err != nil {
 		status, msg := c.e.web.sessionErrorStatus(err)
@@ -697,6 +792,12 @@ func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan st
 				return
 			case ev := <-ch:
 				if !c.sessionLive() {
+					return
+				}
+				// Unshare (or unshare+re-share) since subscribe
+				// ends this subscription: no event captured
+				// under the old grant may be delivered after.
+				if !c.e.web.store.ShareGenLive(op.SessionID, shareGen) {
 					return
 				}
 				// Writes use the connection context, never the

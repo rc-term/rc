@@ -585,6 +585,18 @@ func parseVerifierURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// normalizedOrigin renders scheme://host[:port] with the host
+// lowercased, trailing dot removed and a default port dropped, so
+// equivalent origins compare equal regardless of spelling.
+func normalizedOrigin(u *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	origin := u.Scheme + "://" + host
+	if p := u.Port(); p != "" && !((u.Scheme == "https" && p == "443") || (u.Scheme == "http" && p == "80")) {
+		origin += ":" + p
+	}
+	return origin
+}
+
 // verifierOrigin returns scheme://host[:port] of the configured
 // verifier URL (the only Origin the E2EE listener accepts).
 func verifierOrigin(cfg Config) (string, error) {
@@ -593,6 +605,28 @@ func verifierOrigin(cfg Config) (string, error) {
 		return "", err
 	}
 	return u.Scheme + "://" + u.Host, nil
+}
+
+// verifierSharesRelayOrigin reports whether the configured
+// verifier and public (relay) URLs resolve to the same normalized
+// origin — the configuration ValidateConfig rejects.
+func verifierSharesRelayOrigin(cfg Config) bool {
+	vu, verr := parseVerifierURL(cfg.VerifierURL)
+	if verr != nil {
+		return false
+	}
+	pu, perr := parsePublicURL(cfg.PublicURL)
+	if perr != nil {
+		return false
+	}
+	return normalizedOrigin(vu) == normalizedOrigin(pu)
+}
+
+// isOfficialVerifierHost reports whether u is served from the
+// official rc-term.github.io verifier origin.
+func isOfficialVerifierHost(u *url.URL) bool {
+	h := strings.TrimSuffix(hostFromURL(u), ".")
+	return h == "rc-term.github.io"
 }
 
 // isGitHubPagesHost reports whether u is a *.github.io host
@@ -699,6 +733,19 @@ func ValidateConfig(cfg Config) error {
 	}
 	if remote && cfg.MaxDevices != 1 {
 		return errors.New("remote listeners require max_devices=1 (single-owner mode); set \"max_devices\": 1 or remove the remote listener")
+	}
+	// The bootstrap verifier MUST live on a different origin than
+	// the relay: whoever serves the verifier origin can read the
+	// enrollment fragment and run code in the trusted origin, so
+	// pointing it at the tunnel origin collapses the documented
+	// trust separation (SECURITY.md). Compare normalized origins
+	// (scheme + host, default ports dropped, paths ignored).
+	if remote {
+		vu, verr := parseVerifierURL(cfg.VerifierURL)
+		pu, perr := parsePublicURL(cfg.PublicURL)
+		if verr == nil && perr == nil && normalizedOrigin(vu) == normalizedOrigin(pu) {
+			return errors.New("verifier_url must use a different origin than public_url: the independent bootstrap verifier must never share an origin with the untrusted relay")
+		}
 	}
 	u, err := parsePublicURL(cfg.PublicURL)
 	if err != nil {

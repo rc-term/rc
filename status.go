@@ -13,21 +13,22 @@ import (
 // reads as stopped, and E2EE reads VERIFIED only after an actual
 // authenticated handshake was observed.
 type statusView struct {
-	RemoteState  string // OFF | ON | DEGRADED
-	TunnelState  string // Connected | Starting | Stopped | Not configured | External (owner-run)
-	E2EEState    string // Verified <ago> | Not verified yet | —
-	DeviceState  string // "<name> · n/1 paired" | "none paired"
-	ClientState  string // Connected | —
-	ExpiresIn    string // remaining exposure, "" when off
-	ReadOnly     bool
-	RemoteCount  int // sessions with a remote client attached
-	RunningCount int
+	RemoteState    string // OFF | ON | DEGRADED
+	TunnelState    string // Connected | Starting | Stopped | Not configured | External (owner-run)
+	E2EEState      string // Verified <ago> | Not verified yet | —
+	DeviceState    string // "<name> · n/1 paired" | "none paired"
+	ClientState    string // Connected | —
+	ExpiresIn      string // remaining exposure, "" when off
+	ReadOnly       bool   // effective mode while exposed
+	PolicyReadOnly bool   // retained read-only policy for the next enable
+	RemoteCount    int    // sessions with a remote client attached
+	RunningCount   int
 }
 
 // humanStatus derives the display model from one /admin/status
 // snapshot taken at now.
 func humanStatus(st AdminStatus, now time.Time) statusView {
-	v := statusView{RunningCount: len(st.Sessions), ReadOnly: st.ReadOnly}
+	v := statusView{RunningCount: len(st.Sessions), ReadOnly: st.ReadOnly, PolicyReadOnly: st.ExposeReadOnly}
 	for _, s := range st.Sessions {
 		if s.Remote {
 			v.RemoteCount++
@@ -153,11 +154,17 @@ func (v statusView) summaryLine() string {
 	switch v.RemoteState {
 	case "ON":
 		parts = append(parts, "remote ON")
+		if v.ReadOnly {
+			parts = append(parts, "read-only")
+		}
 		if v.ExpiresIn != "" {
 			parts = append(parts, "expires in "+v.ExpiresIn)
 		}
 	case "DEGRADED":
 		parts = append(parts, "remote DEGRADED (check tunnel)")
+		if v.ReadOnly {
+			parts = append(parts, "read-only")
+		}
 	default:
 		parts = append(parts, "remote OFF")
 	}

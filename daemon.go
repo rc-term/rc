@@ -49,6 +49,11 @@ type Daemon struct {
 	exposeTimer *time.Timer
 	exposeUntil time.Time
 	exposeGen   uint64
+	// exposeCancel is closed on every exposure transition (guarded
+	// by mu) so a tunnel-readiness wait holding tunnelOpMu can
+	// abort promptly when off/expiry lands instead of delaying
+	// the very shutdown that is waiting for the mutex.
+	exposeCancel chan struct{}
 	// Managed cloudflared child (tunnel_mode=managed), guarded by
 	// mu; nil unless exposure is on with a managing tunnel.
 	// tunnelOpMu serializes start/stop transitions (lock order:
@@ -150,14 +155,15 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		// past its wall deadline, or not currently enabled: a write
 		// queued across the end of a read-only window must not slip
 		// through on the flag being cleared as exposure turns off.
+		// One locked snapshot: never a torn mix of two windows.
 		if d.exposeGate == nil {
 			return false
 		}
-		st := d.exposeGate.state()
-		if !st.enabled.Load() || st.readOnly.Load() {
+		enabled, readOnly, dl, _ := d.exposeGate.state().policy()
+		if !enabled || readOnly {
 			return true
 		}
-		if dl := st.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+		if dl != 0 && time.Now().UnixNano() > dl {
 			return true
 		}
 		return false
@@ -166,14 +172,21 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		if d.exposeGate == nil {
 			return true // local-only mode: no gate to outlive
 		}
-		st := d.exposeGate.state()
-		if !st.enabled.Load() {
+		enabled, _, dl, _ := d.exposeGate.state().policy()
+		if !enabled {
 			return false
 		}
-		if dl := st.wallDeadline.Load(); dl != 0 && time.Now().UnixNano() > dl {
+		if dl != 0 && time.Now().UnixNano() > dl {
 			return false
 		}
 		return true
+	}
+	d.web.exposureGenHook = func() uint64 {
+		if d.exposeGate == nil {
+			return 0
+		}
+		_, _, _, gen := d.exposeGate.state().policy()
+		return gen
 	}
 	return d, nil
 }
@@ -244,6 +257,17 @@ func (s *gateState) changedChanLocked() chan struct{} {
 		s.changed = make(chan struct{})
 	}
 	return s.changed
+}
+
+// policy returns one consistent (enabled, readOnly, wallDeadline,
+// gen) snapshot under mu. Authorization hooks must never read the
+// atomics separately: a transition interleaved between reads could
+// admit a write under a torn (enabled, !readOnly) pair that no
+// single exposure window ever published.
+func (s *gateState) policy() (enabled, readOnly bool, wallDeadline int64, gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.enabled.Load(), s.readOnly.Load(), s.wallDeadline.Load(), s.gen.Load()
 }
 
 // broadcastLocked wakes every Accept waiter; caller holds mu.
@@ -590,6 +614,10 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 		return fmt.Errorf("expose ttl %s exceeds maximum %s", ttl, maxExposeTTL)
 	}
 	if !enabled {
+		// Abort any in-flight startup BEFORE taking tunnelOpMu:
+		// the readiness wait holds it, and OFF must not queue
+		// behind up to the full readiness timeout.
+		d.cancelExposureStartup(0)
 		d.tunnelOpMu.Lock()
 		defer d.tunnelOpMu.Unlock()
 		d.mu.Lock()
@@ -673,6 +701,7 @@ func (d *Daemon) disableIfGen(gen uint64) {
 	if d.exposeGate == nil {
 		return
 	}
+	d.cancelExposureStartup(gen)
 	d.tunnelOpMu.Lock()
 	defer d.tunnelOpMu.Unlock()
 	d.mu.Lock()
@@ -696,6 +725,7 @@ func (d *Daemon) disableIfGen(gen uint64) {
 // between the gate flip and the revoke (admin requests run
 // concurrently; the gate drop stays first and unconditional).
 func (d *Daemon) emergencyOff() (int, int, error) {
+	d.cancelExposureStartup(0)
 	d.tunnelOpMu.Lock()
 	defer d.tunnelOpMu.Unlock()
 	d.mu.Lock()
@@ -713,11 +743,39 @@ func (d *Daemon) emergencyOff() (int, int, error) {
 	return devices, shares, err
 }
 
+// rotateExposureCancelLocked closes the previous startup-cancel
+// channel and installs a fresh one for the new generation. Caller
+// holds d.mu.
+func (d *Daemon) rotateExposureCancelLocked() {
+	if d.exposeCancel != nil {
+		close(d.exposeCancel)
+	}
+	d.exposeCancel = make(chan struct{})
+}
+
+// cancelExposureStartup aborts any in-flight tunnel-readiness wait
+// WITHOUT taking tunnelOpMu, so off/expiry can interrupt a startup
+// that currently holds it. gen == 0 cancels unconditionally; a
+// nonzero gen cancels only while it is still the current exposure
+// generation (a stale TTL timer must not abort a newer startup).
+func (d *Daemon) cancelExposureStartup(gen uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if gen != 0 && d.exposeGen != gen {
+		return
+	}
+	if d.exposeCancel != nil {
+		close(d.exposeCancel)
+		d.exposeCancel = nil
+	}
+}
+
 // setExposureLocked performs the exposure transition; caller holds
 // d.mu and has validated ttl bounds.
 func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly bool) {
 	d.exposeGen++
 	gen := d.exposeGen
+	d.rotateExposureCancelLocked()
 	if d.exposeTimer != nil {
 		d.exposeTimer.Stop()
 		d.exposeTimer = nil
@@ -768,7 +826,17 @@ func (d *Daemon) setExposureLocked(enabled bool, ttl time.Duration, readOnly boo
 	// behind inputLocks re-check readOnly()/enabled under authGate
 	// and are refused; writers already executing were admitted
 	// under the old window and drain here before we return.
-	d.exposeGate.state().applyExposure(enabled, gen, deadline, enabled && readOnly)
+	//
+	// The read-only POLICY is retained across disable: the gate
+	// stores the last explicitly requested mode while off, so a
+	// later bare enable (dashboard O, which omits read_only)
+	// restores exactly that policy instead of silently becoming
+	// writable. Explicit enables always pass their requested mode.
+	policyRO := readOnly
+	if !enabled {
+		_, policyRO, _, _ = d.exposeGate.state().policy()
+	}
+	d.exposeGate.state().applyExposure(enabled, gen, deadline, policyRO)
 	if !enabled && d.web != nil {
 		// Outstanding PoP challenges belong to the window that just
 		// ended; queued writes re-check authorization under the gate
@@ -1045,6 +1113,7 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		// on a stopped daemon.
 		d.stopping = true
 		d.exposeGen++
+		d.rotateExposureCancelLocked()
 		if d.adminSrv != nil {
 			adminSrv = d.adminSrv
 		}

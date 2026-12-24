@@ -101,6 +101,15 @@ type Store struct {
 	dirty       bool
 	lastPersist time.Time
 	maxDevices  int // 0 = unlimited; enforced at enrollment (single-owner mode: 1)
+	// Share generations (memory-only): every add/remove of a
+	// session bumps its generation, tombstones retained. Work
+	// authorized under generation N (capture, paste, subscription
+	// events) revalidates N at use time, so an unshare that
+	// returns can never be followed by a capture or input that
+	// was authorized before it — even across unshare+re-share of
+	// the same session, which yields a different generation.
+	shareGenCounter uint64
+	shareGens       map[string]uint64
 }
 
 var errDeviceLimit = errors.New("device limit reached")
@@ -165,6 +174,7 @@ func NewStore(path string, deviceTTL time.Duration) (*Store, error) {
 	s := &Store{
 		path:        path,
 		enrollments: make(map[[32]byte]enrollment),
+		shareGens:   make(map[string]uint64),
 		deviceTTL:   deviceTTL,
 		now:         time.Now,
 		state:       persistedState{Version: stateVersion},
@@ -422,11 +432,29 @@ func validateDeviceName(name string) (string, error) {
 func (s *Store) CreateEnrollment() (string, string, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.createEnrollmentLocked(false)
+}
+
+// CreateReplacementEnrollment atomically clears every pending
+// enrollment and issues a fresh one under a single store lock
+// hold, so no older link can be redeemed between the clear and
+// the create (pair --replace linearization). The newest link
+// always wins; a concurrent pairing's link is invalidated.
+func (s *Store) CreateReplacementEnrollment() (string, string, time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createEnrollmentLocked(true)
+}
+
+func (s *Store) createEnrollmentLocked(clearExisting bool) (string, string, time.Time, error) {
 	now := s.now()
 	for h, e := range s.enrollments {
 		if !now.Before(e.expires) {
 			delete(s.enrollments, h)
 		}
+	}
+	if clearExisting {
+		s.enrollments = make(map[[32]byte]enrollment)
 	}
 	if len(s.enrollments) >= maxPendingEnroll {
 		return "", "", time.Time{}, errors.New("too many pending pairings; wait for an existing code to expire")
@@ -649,6 +677,29 @@ func (s *Store) DeviceByID(id string) (Device, bool) {
 	return Device{}, false
 }
 
+// DeviceByPubkey resolves a live device by its enrolled P-256
+// public key (base64url SPKI). Used for enrollment-retry
+// idempotence: a phone that lost the handshake "ready" frame can
+// redeem its already-consumed enrollment again with the same key
+// and recover the same device instead of being stranded at the
+// cap. Possession is still proven by the flight-3 signature.
+func (s *Store) DeviceByPubkey(pubkeyB64u string) (Device, bool) {
+	if pubkeyB64u == "" || len(pubkeyB64u) > 256 {
+		return Device{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.state.Devices {
+		if d.PublicKey == pubkeyB64u {
+			if !s.now().Before(d.ExpiresAt) {
+				return Device{}, false
+			}
+			return d, true
+		}
+	}
+	return Device{}, false
+}
+
 // BundleVersions reports the current published bundle version and the
 // enforced minimum (0 until the first publish).
 func (s *Store) BundleVersions() (current, minimum uint32) {
@@ -831,10 +882,15 @@ func (s *Store) Off() (devices int, shares int, err error) {
 	}
 	old := clonePersistedState(s.state)
 	oldDirty := s.dirty
+	genSnap, genCounter := s.snapshotShareGensLocked()
+	for _, sh := range old.Shares {
+		s.bumpShareGenLocked(sh.SessionID)
+	}
 	s.state.Devices = []Device{}
 	s.state.Shares = []Share{}
 	s.dirty = true
 	if err := s.commitMutation(old, oldDirty); err != nil {
+		s.restoreShareGensLocked(genSnap, genCounter)
 		return 0, 0, err
 	}
 	// Clear enrollments under the same lock hold, after the commit:
@@ -867,10 +923,13 @@ func (s *Store) AddShare(meta backendSession) (Share, bool, error) {
 	}
 	old := clonePersistedState(s.state)
 	oldDirty := s.dirty
+	genSnap, genCounter := s.snapshotShareGensLocked()
 	// Drop stale records with the same name or id before pinning the new identity.
 	filtered := s.state.Shares[:0]
+	dropped := make(map[string]struct{})
 	for _, existing := range s.state.Shares {
 		if existing.SessionID == meta.ID || existing.Name == meta.Name {
+			dropped[existing.SessionID] = struct{}{}
 			continue
 		}
 		filtered = append(filtered, existing)
@@ -884,11 +943,87 @@ func (s *Store) AddShare(meta backendSession) (Share, bool, error) {
 		AddedAt:       s.now(),
 	}
 	s.state.Shares = append(filtered, share)
+	// New share identity (and every dropped stale one) gets a
+	// fresh generation: work authorized under the old records
+	// can never validate against this share.
+	s.bumpShareGenLocked(meta.ID)
+	for sid := range dropped {
+		if sid != meta.ID {
+			s.bumpShareGenLocked(sid)
+		}
+	}
 	s.dirty = true
 	if err := s.commitMutation(old, oldDirty); err != nil {
+		s.restoreShareGensLocked(genSnap, genCounter)
 		return Share{}, false, err
 	}
 	return share, true, nil
+}
+
+// bumpShareGenLocked assigns sid a fresh generation. Caller
+// holds s.mu. The map lazily initializes so Store values built
+// without NewStore (tests) stay safe.
+func (s *Store) bumpShareGenLocked(sid string) {
+	if s.shareGens == nil {
+		s.shareGens = make(map[string]uint64)
+	}
+	s.shareGenCounter++
+	s.shareGens[sid] = s.shareGenCounter
+}
+
+// snapshotShareGensLocked copies the generation state for
+// rollback when a mutation's persistence fails. Caller holds s.mu.
+func (s *Store) snapshotShareGensLocked() (map[string]uint64, uint64) {
+	cp := make(map[string]uint64, len(s.shareGens))
+	for k, v := range s.shareGens {
+		cp[k] = v
+	}
+	return cp, s.shareGenCounter
+}
+
+func (s *Store) restoreShareGensLocked(cp map[string]uint64, counter uint64) {
+	s.shareGens = cp
+	s.shareGenCounter = counter
+}
+
+// MatchShareGen is MatchShare plus the session's current share
+// generation, for callers that must revalidate authorization at
+// use time (capture/paste/subscribe). Shares loaded from disk
+// report generation 0 until the first add/remove bumps them.
+func (s *Store) MatchShareGen(meta backendSession) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sh := range s.state.Shares {
+		if sh.SessionID != meta.ID || sh.Name != meta.Name || sh.Created != meta.Created {
+			continue
+		}
+		if meta.KeeperPID > 0 && sh.KeeperPID == meta.KeeperPID && sh.KeeperStarted == meta.KeeperStarted {
+			return s.shareGens[meta.ID], true
+		}
+	}
+	return 0, false
+}
+
+// ShareGenLive reports whether sid is still shared under exactly
+// generation gen. Generation 0 (disk-loaded shares) degrades to
+// a plain existence check.
+func (s *Store) ShareGenLive(sid string, gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exists := false
+	for _, sh := range s.state.Shares {
+		if sh.SessionID == sid {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return false
+	}
+	if gen == 0 {
+		return true
+	}
+	return s.shareGens[sid] == gen
 }
 
 func (s *Store) MatchShare(meta backendSession) bool {
@@ -936,9 +1071,16 @@ func (s *Store) RemoveShare(query string) (int, error) {
 	}
 	old := clonePersistedState(s.state)
 	oldDirty := s.dirty
+	genSnap, genCounter := s.snapshotShareGensLocked()
+	for _, sh := range s.state.Shares {
+		if sh.SessionID == query || sh.Name == query {
+			s.bumpShareGenLocked(sh.SessionID)
+		}
+	}
 	s.state.Shares = filtered
 	s.dirty = true
 	if err := s.commitMutation(old, oldDirty); err != nil {
+		s.restoreShareGensLocked(genSnap, genCounter)
 		return 0, err
 	}
 	return removed, nil

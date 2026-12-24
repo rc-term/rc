@@ -71,15 +71,75 @@
   }
   // pinPutAll writes every entry in ONE readwrite transaction so a
   // torn (bundleVersion, bundleSha) pair can never be persisted:
-  // an abort rolls back all keys together.
+  // an abort rolls back all keys together. The compare runs
+  // INSIDE the same transaction: current pins are re-read first,
+  // and a write that would lower the bundle version, swap the
+  // hash at the same version, or replace the pinned Mac identity
+  // is refused (err.rcPinConflict) — a slow stale tab finishing
+  // after a newer one can never roll the pins back.
   function pinPutAll(db, entries) {
     return new Promise(function (resolve, reject) {
       var tx = db.transaction('kv', 'readwrite');
       var store = tx.objectStore('kv');
-      for (var k of Object.keys(entries)) { store.put(entries[k], k); }
-      tx.oncomplete = function () { resolve(); };
-      tx.onerror = function () { reject(tx.error); };
-      tx.onabort = function () { reject(tx.error); };
+      var settled = false;
+      function fail(e) { if (!settled) { settled = true; reject(e); } }
+      function conflict() {
+        var e = new Error('stale pin');
+        e.rcPinConflict = true;
+        fail(e);
+      }
+      tx.oncomplete = function () { if (!settled) { settled = true; resolve(); } };
+      tx.onerror = function () { fail(tx.error); };
+      tx.onabort = function () { fail(tx.error); };
+      var cur = {};
+      var keys = ['macPub', 'bundleVersion', 'bundleSha'];
+      function getNext(i) {
+        if (i >= keys.length) {
+          if (cur.macPub && entries.macPub && cur.macPub !== entries.macPub) { conflict(); return; }
+          var curVer = cur.bundleVersion || 0;
+          if ((entries.bundleVersion || 0) < curVer) { conflict(); return; }
+          if ((entries.bundleVersion || 0) === curVer && cur.bundleSha && entries.bundleSha && cur.bundleSha !== entries.bundleSha) { conflict(); return; }
+          for (var k of Object.keys(entries)) { store.put(entries[k], k); }
+          return;
+        }
+        var req = store.get(keys[i]);
+        req.onsuccess = function () { cur[keys[i]] = req.result || null; getNext(i + 1); };
+        req.onerror = function () { fail(req.error); };
+      }
+      getNext(0);
+    });
+  }
+  // macFingerprint matches the Mac terminal display exactly:
+  // first 8 bytes of SHA-256(public key), lowercase hex grouped
+  // in 4s joined by '-'.
+  async function macFingerprint(raw) {
+    var d = new Uint8Array(await crypto.subtle.digest('SHA-256', raw));
+    var h = hex(d.slice(0, 8));
+    var parts = [];
+    for (var i = 0; i < h.length; i += 4) parts.push(h.slice(i, i + 4));
+    return parts.join('-');
+  }
+  // First-pin / relay-change confirmation. A fresh browser must
+  // never import code selected entirely by an incoming link: the
+  // user compares the fingerprint with the Mac terminal (rc pair
+  // prints the same value) and taps Trust explicitly. All text
+  // goes through textContent — link data is never HTML.
+  function confirmFirstPin(fp, relay) {
+    return new Promise(function (resolve) {
+      if (!out) { resolve(false); return; }
+      out.textContent = '';
+      var t = document.createElement('div');
+      t.textContent = 'Trust this Mac? Compare this code with your Mac terminal (rc pair shows the same value) — they must match:';
+      var f = document.createElement('div');
+      f.textContent = fp;
+      var r = document.createElement('div');
+      r.textContent = 'Relay: ' + relay;
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'Trust this Mac and continue';
+      b.addEventListener('click', function () { resolve(true); }, { once: true });
+      out.appendChild(t); out.appendChild(f); out.appendChild(r); out.appendChild(b);
+      try { b.focus(); } catch (_) {}
     });
   }
   function parseFragment() {
@@ -130,14 +190,22 @@
       return;
     }
     var macPubB64u = fragMac || storedMac;
-    // A URL fragment is unauthenticated input: once a relay is
-    // pinned, a differing fragment relay is ignored entirely
-    // (even on enroll links, where role/cap/secret are equally
-    // unverified until the Mac answers Flight 3) and the pin is
-    // never overwritten from boot.js. Changing relay requires
-    // clearing site data and re-pairing, like replacing the Mac.
-    var relay = (storedRelay && fragRelay && fragRelayNorm !== storedRelayNorm)
-      ? storedRelay : (fragRelay || storedRelay);
+    // A URL fragment is unauthenticated input. Relay moves are
+    // honored ONLY on enrollment links (fresh QR from rc pair)
+    // naming the SAME pinned Mac, and only after the explicit
+    // confirmation below; a non-enrollment link can never
+    // repoint a pinned device (refused above).
+    var relayChanged = !!(storedRelay && fragRelay && fragRelayNorm !== storedRelayNorm);
+    var relay = (relayChanged && enroll) ? fragRelay : (fragRelay || storedRelay);
+    // First-ever pin: only an enrollment link (QR from rc pair)
+    // may establish trust, and only after fingerprint
+    // confirmation. A bare link on a fresh browser profile gets
+    // nothing — no import of link-selected code, ever.
+    var needConfirm = !storedMac || relayChanged;
+    if (!storedMac && !enroll) {
+      fail('No Mac is paired with this browser yet, and this link is not a pairing link. On your Mac run: rc pair --qr — then scan the QR code with this phone.');
+      return;
+    }
     if (!macPubB64u || !relay) {
       fail(enroll
         ? 'Enrollment link is incomplete. Scan the QR code shown by rc pair on your Mac.'
@@ -167,6 +235,13 @@
     }
     if (!manRes.ok) {
       fail('Your Mac did not serve a bundle manifest (HTTP ' + manRes.status + '). Is rc running with E2EE enabled?');
+      return;
+    }
+    // Bound the body BEFORE reading it: a hostile relay must not
+    // be able to exhaust phone memory with an oversized stream.
+    var manLen = parseInt(manRes.headers.get('content-length') || '0', 10);
+    if (manLen > 65536) {
+      fail('The bundle manifest has an unexpected size. Refusing to load.');
       return;
     }
     var man;
@@ -229,6 +304,11 @@
       fail('Your Mac did not serve the app bundle (HTTP ' + appRes.status + ').');
       return;
     }
+    var appLen = parseInt(appRes.headers.get('content-length') || '0', 10);
+    if (appLen > 2097152) {
+      fail('The app bundle has an unexpected size. Refusing to load.');
+      return;
+    }
     var appBuf = await appRes.arrayBuffer();
     if (appBuf.byteLength === 0 || appBuf.byteLength > 2097152) {
       fail('The app bundle has an unexpected size. Refusing to load.');
@@ -239,8 +319,28 @@
       fail('App bundle hash mismatch. Refusing to load.');
       return;
     }
+    // First pin (or relay change): explicit user confirmation
+    // against the Mac-terminal fingerprint BEFORE anything is
+    // pinned or imported. The signature above proves the bundle
+    // matches the LINK's key — this step proves the link's key
+    // is the Mac the user intended.
+    if (needConfirm) {
+      var fp = await macFingerprint(macPubRaw);
+      if (!(await confirmFirstPin(fp, relay))) {
+        fail('Not trusted. If this was unexpected, ignore the link. To pair, scan the QR code shown by rc pair on your Mac.');
+        return;
+      }
+    }
+    // Recheck expiry immediately before pinning/executing: the
+    // app download above may have taken arbitrarily long.
+    if (man.expiresUnix <= Math.floor(Date.now() / 1000)) {
+      fail('The bundle manifest has expired. Check that your Mac clock is correct, then reopen rc.');
+      return;
+    }
     // Verification passed: persist pin + floor before importing, so a
     // later rollback or identity swap is rejected on the next load.
+    // Persistence failure REFUSES the load: running unpinned (or
+    // enrolling without durable pins) is never acceptable.
     try {
       await pinPutAll(db, {
         macPub: macPubB64u,
@@ -249,7 +349,14 @@
         bundleVersion: man.version,
         bundleSha: man.sha256,
       });
-    } catch (_) { /* storage unavailable: still load this once, unpinned */ }
+    } catch (e) {
+      if (e && e.rcPinConflict) {
+        fail('A newer trusted app was already pinned by another tab. Closing this tab and reopening rc uses it.');
+      } else {
+        fail('rc could not save its trust pins on this device (storage unavailable or full). Refusing to load unpinned — free space or disable private browsing, then reopen rc.');
+      }
+      return;
+    }
     window.__RC_CONFIG__ = {
       relay: relay,
       macEdPub: macPubB64u,

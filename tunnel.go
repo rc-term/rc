@@ -439,6 +439,13 @@ func (d *Daemon) watchTunnel(mt *managedTunnel) {
 // and runs in the background. Readiness is re-verified under
 // d.mu against the caller's generation before reporting success.
 func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
+	// Capture this generation's startup-cancel channel: off,
+	// expiry or shutdown closes it (without tunnelOpMu) so a
+	// startup holding tunnelOpMu aborts promptly instead of
+	// delaying its own cancellation until the readiness timeout.
+	d.mu.Lock()
+	cancelCh := d.exposeCancel
+	d.mu.Unlock()
 	deadline := time.Now().Add(tunnelReadyTimeout)
 	started := time.Now()
 	for {
@@ -472,10 +479,16 @@ func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
 			select {
 			case <-d.ctx.Done():
 				return fmt.Errorf("daemon shutting down during tunnel startup")
+			case <-cancelCh:
+				return fmt.Errorf("exposure superseded during tunnel startup")
 			case <-time.After(tunnelProbeEvery):
 			}
 		} else {
-			time.Sleep(tunnelProbeEvery)
+			select {
+			case <-cancelCh:
+				return fmt.Errorf("exposure superseded during tunnel startup")
+			case <-time.After(tunnelProbeEvery):
+			}
 		}
 	}
 }

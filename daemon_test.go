@@ -1204,8 +1204,15 @@ func TestSetExposureDefaultAndMaxTTL(t *testing.T) {
 	if err := d.setExposure(false, 0, false); err != nil {
 		t.Fatal(err)
 	}
-	if d.exposeGate.state().readOnly.Load() {
-		t.Fatal("read-only bit survived exposure off")
+	// Exposure is off (writes denied via !enabled), but the
+	// read-only POLICY is retained for the next bare enable —
+	// clearing it here was the H07 silent-upgrade bug.
+	enabled, policyRO, _, _ := d.exposeGate.state().policy()
+	if enabled {
+		t.Fatal("exposure still enabled after off")
+	}
+	if !policyRO {
+		t.Fatal("read-only policy not retained across exposure off")
 	}
 }
 

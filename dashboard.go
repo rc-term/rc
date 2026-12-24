@@ -250,6 +250,11 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 		line("                    Start with [O] (starts daemon) or: rc install")
 	} else {
 		remote := v.RemoteState
+		if v.ReadOnly {
+			remote += " (read-only)"
+		} else if !st.Exposed && v.PolicyReadOnly {
+			remote += " (next ON: read-only)"
+		}
 		if v.ExpiresIn != "" {
 			remote += " (auto-off in " + v.ExpiresIn + ")"
 		}
@@ -540,6 +545,14 @@ func (d *dashboard) pairScreen(daemonOK bool) string {
 	return "pairing link shown (expires " + resp.ExpiresAt.Local().Format("15:04") + ")"
 }
 
+// toggleRemote is the dashboard On/Off key. It MUST mean exactly
+// what the CLI means: OFF is the revoking `rc off` operation
+// (/admin/off — devices, shares and pending enrollments cleared),
+// never a silent pause that keeps grants alive; ON omits
+// read_only so it restores the retained policy instead of
+// silently upgrading a read-only window to writable. Intent is
+// derived from a FRESH status fetch, never a stale render
+// snapshot, and aborts when one cannot be obtained.
 func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 	d.setMessage("working…")
 	if d.out != nil {
@@ -549,32 +562,43 @@ func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 		if err := ensureDaemonStarted(d.paths, io.Discard); err != nil {
 			return err.Error()
 		}
-		daemonOK = true
-		st, _ = fetchDashStatus(d.paths)
 	}
+	fresh, ok := fetchDashStatus(d.paths)
+	if !ok {
+		return "daemon status unavailable — try [O] again"
+	}
+	st = fresh
 	client, err := newAdminClient(d.paths)
 	if err != nil {
 		return err.Error()
 	}
-	enable := !st.Exposed
+	if st.Exposed {
+		var off AdminOffResponse
+		if err := client.do("POST", "/admin/off", struct{}{}, &off); err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("remote OFF — access revoked (%d device(s), %d share(s)); sessions keep running", off.Devices, off.Shares)
+	}
 	var resp struct {
 		Exposed      bool   `json:"exposed"`
 		ExposedUntil string `json:"exposed_until,omitempty"`
+		ReadOnly     bool   `json:"read_only,omitempty"`
 	}
 	if err := client.do("POST", "/admin/expose", struct {
 		Enabled    bool  `json:"enabled"`
 		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
-	}{Enabled: enable}, &resp); err != nil {
+	}{Enabled: true}, &resp); err != nil {
 		return err.Error()
 	}
-	if enable && resp.Exposed {
-		if until := parseStatusTime(resp.ExposedUntil); !until.IsZero() {
-			return "remote ON — auto-off in " + formatRemaining(until, time.Now())
+	if resp.Exposed {
+		mode := "remote ON"
+		if resp.ReadOnly {
+			mode = "remote ON (read-only)"
 		}
-		return "remote ON"
-	}
-	if !enable {
-		return "remote OFF — sessions keep running locally"
+		if until := parseStatusTime(resp.ExposedUntil); !until.IsZero() {
+			return mode + " — auto-off in " + formatRemaining(until, time.Now())
+		}
+		return mode
 	}
 	return "remote did not turn on (see rc doctor)"
 }

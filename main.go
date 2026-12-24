@@ -1067,11 +1067,16 @@ func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {
 		Devices      int    `json:"devices"`
 		DeviceName   string `json:"device_name,omitempty"`
 	}
+	// The CLI always states its read-only choice explicitly
+	// (pointer, never omitted): a bare `rc on` means writable,
+	// `rc on --read-only` means monitoring-only. Omitting the
+	// field would retain the previous policy instead.
+	readOnlyPtr := &readOnly
 	if err := client.do(http.MethodPost, "/admin/expose", struct {
 		Enabled    bool  `json:"enabled"`
 		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
-		ReadOnly   bool  `json:"read_only,omitempty"`
-	}{Enabled: enabled, TTLSeconds: ttlSeconds, ReadOnly: readOnly}, &resp); err != nil {
+		ReadOnly   *bool `json:"read_only,omitempty"`
+	}{Enabled: enabled, TTLSeconds: ttlSeconds, ReadOnly: readOnlyPtr}, &resp); err != nil {
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
 	}

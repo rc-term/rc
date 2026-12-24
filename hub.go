@@ -16,6 +16,12 @@ type Snapshot struct {
 	Text           string `json:"text"`
 	Truncated      bool   `json:"truncated"`
 	UpdatedAt      int64  `json:"updatedAt"`
+	// shareGen is the store share generation this capture was
+	// authorized under (0 = unenforced, e.g. test pollers).
+	// Publishers and subscribers revalidate it at use time so
+	// captures authorized before an unshare cannot be delivered
+	// after that unshare returned.
+	shareGen uint64
 }
 
 type snapshotEvent struct {
@@ -55,6 +61,9 @@ type hub struct {
 	interval time.Duration
 	timeout  time.Duration
 	poll     func(context.Context, string) (Snapshot, error)
+	// shareLive, when set, revalidates a captured snapshot's
+	// share generation before publication.
+	shareLive func(sessionID string, gen uint64) bool
 }
 
 func newHub(interval, timeout time.Duration, poll func(context.Context, string) (Snapshot, error)) *hub {
@@ -177,6 +186,11 @@ func (h *hub) tick() {
 		snap, err := h.poll(ctx, id)
 		cancel()
 
+		// An unshare landing between capture and publication
+		// invalidates the capture: publish Unavailable instead.
+		if err == nil && h.shareLive != nil && snap.shareGen != 0 && !h.shareLive(id, snap.shareGen) {
+			err = errForbidden
+		}
 		ev := snapshotEvent{}
 		if err != nil {
 			ev.Unavailable = true

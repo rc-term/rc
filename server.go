@@ -100,8 +100,13 @@ type WebServer struct {
 	popChallenges map[string]popChallengeEntry
 	readOnlyHook  func() bool
 	exposureHook  func() bool
-	activityMu    sync.Mutex
-	activity      map[string]sessionActivity
+	// exposureGenHook returns the current exposure generation (0
+	// when no gate exists); E2EE write jobs bind to the generation
+	// at admission so a queued job cannot execute under a later,
+	// different exposure policy.
+	exposureGenHook func() uint64
+	activityMu      sync.Mutex
+	activity        map[string]sessionActivity
 }
 
 type sessionActivity struct {
@@ -201,6 +206,9 @@ func NewWebServer(opt WebOptions) (*WebServer, error) {
 		activity:      make(map[string]sessionActivity),
 	}
 	s.hub = newHub(poll, opt.Backend.Timeout(), s.captureShared)
+	s.hub.shareLive = func(sessionID string, gen uint64) bool {
+		return s.store.ShareGenLive(sessionID, gen)
+	}
 	return s, nil
 }
 
@@ -793,21 +801,33 @@ func (s *WebServer) handleEnroll(w http.ResponseWriter, r *http.Request, capabil
 }
 
 func (s *WebServer) authorizeMeta(ctx context.Context, id string) (backendSession, error) {
+	meta, _, err := s.authorizeMetaGen(ctx, id)
+	return meta, err
+}
+
+// authorizeMetaGen is authorizeMeta plus the share generation
+// the authorization was granted under. Callers revalidate that
+// generation at the moment of use (after capture, before write,
+// per subscription event) so an unshare returned before the use
+// always wins, including across unshare+re-share of the same
+// session (which mints a new generation).
+func (s *WebServer) authorizeMetaGen(ctx context.Context, id string) (backendSession, uint64, error) {
 	if !validBackendSessionID(id) {
-		return backendSession{}, errInvalidID
+		return backendSession{}, 0, errInvalidID
 	}
 	meta, err := s.backend.Meta(ctx, id)
 	if err != nil {
-		return backendSession{}, err
+		return backendSession{}, 0, err
 	}
-	if !s.store.MatchShare(meta) {
-		return backendSession{}, errForbidden
+	gen, ok := s.store.MatchShareGen(meta)
+	if !ok {
+		return backendSession{}, 0, errForbidden
 	}
-	return meta, nil
+	return meta, gen, nil
 }
 
 func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, error) {
-	meta, err := s.authorizeMeta(ctx, id)
+	meta, gen, err := s.authorizeMetaGen(ctx, id)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -815,8 +835,15 @@ func (s *WebServer) captureShared(ctx context.Context, id string) (Snapshot, err
 	if err != nil {
 		return Snapshot{}, err
 	}
+	// Revalidate AFTER capture: content captured after an
+	// unshare returned must never be served under the earlier
+	// authorization.
+	if !s.store.ShareGenLive(id, gen) {
+		return Snapshot{}, errForbidden
+	}
 	snap.SessionID = id
 	snap.SessionName = meta.Name
+	snap.shareGen = gen
 	s.noteSeq(id, meta.OutputSeq)
 	return snap, nil
 }
@@ -1060,7 +1087,7 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*s.backend.Timeout())
 	defer cancel()
-	meta, err := s.authorizeMeta(ctx, id)
+	meta, shareGen, err := s.authorizeMetaGen(ctx, id)
 	if err != nil {
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
@@ -1070,6 +1097,12 @@ func (s *WebServer) pasteExec(ctx context.Context, deviceID string, reauth func(
 	}
 	if strings.ContainsRune(text, '\n') && !meta.BracketedPaste {
 		return http.StatusConflict, "target has not enabled bracketed paste; multiline paste refused", false
+	}
+	// Final linearization point: an unshare that returned before
+	// this recheck refuses the write; one landing after it waits
+	// for the auth gate this exec holds across the backend call.
+	if !s.store.ShareGenLive(id, shareGen) {
+		return http.StatusForbidden, "session not shared", false
 	}
 	if err := s.backend.PasteText(ctx, id, text); err != nil {
 		// Uncertain delivery: keep the dedupe reservation
@@ -1145,9 +1178,11 @@ func (s *WebServer) keysExec(ctx context.Context, deviceID string, reauth func()
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*s.backend.Timeout())
 	defer cancel()
-	if _, err := s.authorizeMeta(ctx, id); err != nil {
+	if _, shareGen, err := s.authorizeMetaGen(ctx, id); err != nil {
 		status, msg := s.sessionErrorStatus(err)
 		return status, msg, false
+	} else if !s.store.ShareGenLive(id, shareGen) {
+		return http.StatusForbidden, "session not shared", false
 	}
 	if s.readOnly() {
 		return http.StatusForbidden, "read-only mode", false
@@ -1195,7 +1230,7 @@ func (s *WebServer) handleKeys(w http.ResponseWriter, r *http.Request, id string
 
 func (s *WebServer) handleEvents(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.backend.Timeout())
-	_, err := s.authorizeMeta(ctx, id)
+	_, shareGen, err := s.authorizeMetaGen(ctx, id)
 	cancel()
 	if err != nil {
 		s.writeSessionError(w, err)
@@ -1279,8 +1314,9 @@ func (s *WebServer) handleEvents(w http.ResponseWriter, r *http.Request, id stri
 		case ev := <-ch:
 			// Re-check authorization/revocation immediately before consuming a
 			// queued event so a revoked or expired stream cannot emit a final
-			// snapshot.
-			if stopped() {
+			// snapshot. An unshare since subscribe ends the stream
+			// the same way.
+			if stopped() || !s.store.ShareGenLive(id, shareGen) {
 				return
 			}
 			if ev.Unavailable {

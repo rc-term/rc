@@ -454,6 +454,13 @@ def main():
 
         chrome_proc, ws = start_chrome(chrome_bin, tmp)
         ws.call("Page.navigate", {"url": pair_url})
+        # First pin requires the explicit fingerprint confirmation
+        # (H11): click Trust once the boot page asks for it.
+        trust = wait_for(ws, "(() => { const b = document.querySelector('button');"
+                             " return !!b && b.textContent.includes('Trust this Mac'); })()", 20)
+        check("e2e2ee: first-pin fingerprint confirmation offered", bool(trust))
+        if trust:
+            ws.evaluate("(() => { const b = document.querySelector('button'); b.click(); return true; })()")
         got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
                            " return el && el.textContent.includes('fixture'); })()", 40)
         if not got:

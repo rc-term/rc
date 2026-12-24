@@ -205,12 +205,18 @@ func verifyLevelA(paths Paths) ([]verifyCheck, bool) {
 	case cfg == nil:
 		add("Configuration present", verifyFail, "no config — run: rc setup")
 	case cfg.VerifierURL == "":
-		add("Official verifier origin configured", verifyFail, "verifier_url empty — run: rc setup")
+		add("Verifier origin configured", verifyFail, "verifier_url empty — run: rc setup")
 	default:
-		if _, err := parseVerifierURL(cfg.VerifierURL); err != nil {
-			add("Official verifier origin configured", verifyFail, err.Error())
-		} else {
+		vu, err := parseVerifierURL(cfg.VerifierURL)
+		switch {
+		case err != nil:
+			add("Verifier origin configured", verifyFail, err.Error())
+		case verifierSharesRelayOrigin(*cfg):
+			add("Verifier origin configured", verifyFail, "verifier_url shares an origin with public_url (the untrusted relay) — the bootstrap must be served from an independent origin")
+		case isOfficialVerifierHost(vu):
 			add("Official verifier origin configured", verifyPass, cfg.VerifierURL)
+		default:
+			add("Verifier origin configured", verifyPass, "custom operator-trusted verifier: "+cfg.VerifierURL)
 		}
 	}
 

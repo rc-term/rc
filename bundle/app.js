@@ -344,9 +344,15 @@
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
+    // Resolve on transaction COMPLETE, not request success:
+    // onsuccess fires before commit, so a tab close/abort there
+    // could lose a record the caller believes is durable.
     await new Promise((resolve, reject) => {
-      const req = db.transaction('keys', 'readwrite').objectStore('keys').put(record, 'device');
-      req.onsuccess = () => resolve();
+      const tx = db.transaction('keys', 'readwrite');
+      const req = tx.objectStore('keys').put(record, 'device');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
       req.onerror = () => reject(req.error);
     });
   }
@@ -387,6 +393,10 @@
     let phase = 'hs';
     let deadErr = null;
     const failWaiters = (e) => { deadErr = e; while (waiters.length) waiters.shift().reject(e); };
+    // Whole-handshake deadline: the open-socket timer bounds only
+    // ws.onopen. A peer that stalls flight 2/3 forever must not
+    // pin this handshake (or its buffered inbox) indefinitely.
+    const hsTimer = setTimeout(() => { failWaiters(e2eeTransportError()); try { ws.close(); } catch (_) {} }, 30000);
     const nextMsg = () => new Promise((resolve, reject) => {
       if (deadErr) { reject(deadErr); return; }
       if (inbox.length) resolve(inbox.shift());
@@ -453,7 +463,12 @@
       const buf = new Uint8Array(ev.data);
       if (phase !== 'live') {
         if (waiters.length) waiters.shift().resolve(buf);
-        else inbox.push(buf);
+        else if (inbox.length >= 8) {
+          // Handshake phase legitimately buffers flight2+ready
+          // only; an unbounded inbox is a memory-exhaustion path.
+          failWaiters(e2eeTransportError());
+          try { ws.close(); } catch (_) {}
+        } else inbox.push(buf);
         return;
       }
       // Serialize receives: decrypt+deliver strictly in arrival
@@ -530,19 +545,36 @@
       const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, record.privateKey, pre));
       await conn.sendFrame({ deviceId: devID, bundleVersion: cfg.bundleVersion, sig: b64uEncode(sig) });
     } else if (cfg.enroll && cfg.enroll.cap && cfg.enroll.secret) {
-      const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+      // Reuse a previously staged keypair when present (a retry
+      // after a lost "ready"): the Mac-side redemption is
+      // idempotent per pubkey, but only for the SAME key.
+      let kp = null;
+      if (record && record.privateKey && record.publicKey) {
+        kp = record;
+      } else {
+        kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+      }
+      // Always reset deviceID: an enrollment (fresh QR or retry)
+      // assigns a NEW id at ready — reusing a stale revoked
+      // record's id here would silently keep the dead identity.
+      // Retry-after-lost-ready has deviceID '' in storage anyway,
+      // and the Mac returns the same id for the same pubkey.
+      record = { privateKey: kp.privateKey, publicKey: kp.publicKey, deviceID: '' };
+      // Durable save BEFORE redeeming the enrollment: if this
+      // throws we have consumed nothing and a retry is safe.
+      // cfg.enroll is cleared only after ready + durable save,
+      // so a lost ready never strands the phone at the device cap.
+      await saveDeviceRecord(record);
       const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
-      const capBytes = __E2EE_ENC__.encode(cfg.enroll.cap);
+      const enroll = cfg.enroll;
+      const capBytes = __E2EE_ENC__.encode(enroll.cap);
       const pre = e2eeCat(__E2EE_ENC__.encode('rc-nn-enroll-v1\0'), hFinal, e2eeU32(cfg.bundleVersion),
         e2eeU16(capBytes.length), capBytes, await e2eeSha256(spki));
       const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, pre));
-      const enroll = cfg.enroll;
-      cfg.enroll = null;
       await conn.sendFrame({
         enroll: true, cap: enroll.cap, secret: enroll.secret, name: 'iPhone',
         spki: b64uEncode(spki), bundleVersion: cfg.bundleVersion, sig: b64uEncode(sig),
       });
-      record = { privateKey: kp.privateKey, publicKey: kp.publicKey, deviceID: '' };
     } else {
       throw e2eeAuthError();
     }
@@ -553,11 +585,18 @@
     const readyPt = await e2eeOpen(conn.recvCS.k, new Uint8Array(0), await nextMsg().catch(() => { throw e2eeAuthError(); }), conn.recvCS.n);
     conn.recvCS.n++;
     phase = 'live';
+    clearTimeout(hsTimer);
     const ready = JSON.parse(__E2EE_DEC__.decode(readyPt));
     if (!ready || ready.type !== 'ready' || typeof ready.deviceId !== 'string') throw e2eeAuthError();
     if (record && !record.deviceID) {
       record.deviceID = ready.deviceId;
-      try { await saveDeviceRecord(record); } catch (_) { /* keep in-memory key for this load */ }
+      // Durable before success is reported or the enrollment is
+      // dropped: a failed save fails the handshake (retry will
+      // present the same staged key; the Mac redeems it
+      // idempotently) instead of silently keeping an in-memory
+      // key that a reload would lose.
+      await saveDeviceRecord(record);
+      cfg.enroll = null;
     } else if (record) {
       devID = record.deviceID;
     }

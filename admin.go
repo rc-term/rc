@@ -17,24 +17,29 @@ import (
 )
 
 type AdminStatus struct {
-	Version        string    `json:"version"`
-	PID            int       `json:"pid"`
-	StartedAt      time.Time `json:"started_at"`
-	Listen         string    `json:"listen"`
-	RequirePoP     bool      `json:"require_pop,omitempty"`
-	E2EEListen     string    `json:"e2ee_listen,omitempty"`
-	VerifierURL    string    `json:"verifier_url,omitempty"`
-	BundleVersion  uint32    `json:"bundle_version,omitempty"`
-	Exposed        bool      `json:"exposed"`
-	ExposedUntil   string    `json:"exposed_until,omitempty"`
-	ReadOnly       bool      `json:"read_only,omitempty"`
-	TunnelMode     string    `json:"tunnel_mode,omitempty"`
-	TunnelRunning  bool      `json:"tunnel_running,omitempty"`
-	PublicURL      string    `json:"public_url"`
-	SharedSessions int       `json:"shared_sessions"`
-	Devices        int       `json:"devices"`
-	DeviceName     string    `json:"device_name,omitempty"`
-	ExpiredDevices int       `json:"expired_devices,omitempty"`
+	Version       string    `json:"version"`
+	PID           int       `json:"pid"`
+	StartedAt     time.Time `json:"started_at"`
+	Listen        string    `json:"listen"`
+	RequirePoP    bool      `json:"require_pop,omitempty"`
+	E2EEListen    string    `json:"e2ee_listen,omitempty"`
+	VerifierURL   string    `json:"verifier_url,omitempty"`
+	BundleVersion uint32    `json:"bundle_version,omitempty"`
+	Exposed       bool      `json:"exposed"`
+	ExposedUntil  string    `json:"exposed_until,omitempty"`
+	ReadOnly      bool      `json:"read_only,omitempty"`
+	// ExposeReadOnly is the retained read-only policy for the next
+	// enable (meaningful while OFF; ReadOnly above is the effective
+	// mode while ON). A bare enable omitting read_only restores
+	// this policy instead of silently becoming writable.
+	ExposeReadOnly bool   `json:"expose_read_only,omitempty"`
+	TunnelMode     string `json:"tunnel_mode,omitempty"`
+	TunnelRunning  bool   `json:"tunnel_running,omitempty"`
+	PublicURL      string `json:"public_url"`
+	SharedSessions int    `json:"shared_sessions"`
+	Devices        int    `json:"devices"`
+	DeviceName     string `json:"device_name,omitempty"`
+	ExpiredDevices int    `json:"expired_devices,omitempty"`
 	// UX status model (additive): per-session attach state, live
 	// E2EE client count/last handshake, managed-tunnel readiness.
 	Sessions          []AdminSessionStatus `json:"sessions,omitempty"`
@@ -172,6 +177,7 @@ func (d *Daemon) status() AdminStatus {
 		Exposed:           exposed,
 		ExposedUntil:      until,
 		ReadOnly:          exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
+		ExposeReadOnly:    d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
 		TunnelMode:        d.cfg.TunnelMode,
 		TunnelRunning:     d.tunnelRunning(),
 		PublicURL:         d.cfg.PublicURL,
@@ -399,6 +405,17 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusBadRequest, "session required"})
 				return
 			}
+			// Serialize with authorized work: paste/keys/capture
+			// hold authGate.RLock across their checks and backend
+			// calls, so taking the write lock here means an
+			// unshare return never precedes input/captures that
+			// were authorized before it. (Hub/E2EE forward paths
+			// additionally revalidate the share generation at
+			// publish/use time.)
+			if d.web != nil {
+				d.web.authGate.Lock()
+				defer d.web.authGate.Unlock()
+			}
 			n, err := d.store.RemoveShare(req.Session)
 			if err != nil {
 				writeAdminError(w, err)
@@ -466,16 +483,21 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusConflict, fmt.Sprintf("device limit reached (max_devices=%d); revoke a device first (rc revoke) or pair with --replace", d.cfg.MaxDevices)})
 				return
 			}
-			if req.Replace {
-				// The replacement link must be the only live one:
-				// an earlier pending enrollment (refused at the
-				// device cap without being consumed) could
-				// otherwise seize the freed slot ahead of it.
-				d.store.ClearPendingEnrollments()
-			}
 			// Create the enrollment first: a replace must never revoke a
-			// device and then fail to issue a link.
-			capability, secret, exp, err := d.store.CreateEnrollment()
+			// device and then fail to issue a link. With --replace the
+			// clear+create is ONE store-lock hold: the replacement
+			// link is the only live one from that instant, and no
+			// older pending link (refused at the cap without being
+			// consumed) can slip between clear and create to seize
+			// the freed slot.
+			var capability, secret string
+			var exp time.Time
+			var err error
+			if req.Replace {
+				capability, secret, exp, err = d.store.CreateReplacementEnrollment()
+			} else {
+				capability, secret, exp, err = d.store.CreateEnrollment()
+			}
 			if err != nil {
 				writeAdminError(w, &adminError{http.StatusConflict, err.Error()})
 				return
@@ -595,7 +617,12 @@ func (d *Daemon) adminHandler() http.Handler {
 			var req struct {
 				Enabled    bool  `json:"enabled"`
 				TTLSeconds int64 `json:"ttl_seconds,omitempty"`
-				ReadOnly   bool  `json:"read_only,omitempty"`
+				// ReadOnly is a pointer: absent retains the gate's
+				// stored policy; an explicit value (CLI rc on /
+				// rc on --read-only) sets it. This keeps a bare
+				// dashboard enable from silently upgrading a
+				// read-only window to writable.
+				ReadOnly *bool `json:"read_only,omitempty"`
 			}
 			if err := decodeAdminBody(r, &req); err != nil {
 				writeAdminError(w, err)
@@ -605,12 +632,20 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusConflict, "no remote listener is configured (e2ee_listen)"})
 				return
 			}
+			readOnly := false
+			{
+				_, policyRO, _, _ := d.exposeGate.state().policy()
+				readOnly = policyRO
+			}
+			if req.ReadOnly != nil {
+				readOnly = *req.ReadOnly
+			}
 			if req.TTLSeconds < 0 || req.TTLSeconds > int64(maxExposeTTL/time.Second) {
 				writeAdminError(w, &adminError{http.StatusBadRequest, "ttl_seconds out of range"})
 				return
 			}
 			ttl := time.Duration(req.TTLSeconds) * time.Second
-			if err := d.setExposure(req.Enabled, ttl, req.ReadOnly); err != nil {
+			if err := d.setExposure(req.Enabled, ttl, readOnly); err != nil {
 				writeAdminError(w, &adminError{http.StatusBadRequest, err.Error()})
 				return
 			}
