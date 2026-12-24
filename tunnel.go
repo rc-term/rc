@@ -480,12 +480,23 @@ func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
 			case <-d.ctx.Done():
 				return fmt.Errorf("daemon shutting down during tunnel startup")
 			case <-cancelCh:
+				// The death watchdog also cancels (via
+				// disableIfGen): name the real cause when
+				// the connector is gone, superseded only
+				// when a newer exposure/Off legitimately
+				// replaced this startup.
+				if !mt.alive() {
+					return fmt.Errorf("cloudflared exited during startup (see daemon log)")
+				}
 				return fmt.Errorf("exposure superseded during tunnel startup")
 			case <-time.After(tunnelProbeEvery):
 			}
 		} else {
 			select {
 			case <-cancelCh:
+				if !mt.alive() {
+					return fmt.Errorf("cloudflared exited during startup (see daemon log)")
+				}
 				return fmt.Errorf("exposure superseded during tunnel startup")
 			case <-time.After(tunnelProbeEvery):
 			}

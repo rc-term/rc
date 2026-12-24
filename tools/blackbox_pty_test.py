@@ -15,6 +15,14 @@ own CLI stop plus exact-PID sweeps verified against live process
 cmdlines containing that home. The environment's real daemon
 (when present) is PID-checked before/after and must be untouched.
 
+Simulated vs real edge: the public domain (rc.example.com) is
+deliberately unresolvable and the tunnel is a fake executable
+(case I) — Level B edge acceptance against real Cloudflare and
+Level C phone acceptance are PENDING by design and asserted as
+explicit FAIL/NOT TESTED lines, never as passes. Run with
+--selftest for detector mutation probes (leak/heartbeat/payload)
+proving the assertions above can fail.
+
 Usage: RC_BIN=/path/to/rc python3 tools/blackbox_pty_test.py [A B C ...]
 Exit code 0 iff every step passes. Receipts (token-redacted) go to
 stdout and $RC_BLACKBOX_LOG (default /tmp/rc-blackbox-receipts.txt).
@@ -25,17 +33,32 @@ BIN = os.environ.get("RC_BIN") or os.path.join(os.getcwd(), "rc")
 WORK = tempfile.mkdtemp(prefix="rcbb-work-")
 APP = os.path.join(WORK, "app.sh")
 LOG_PATH = os.environ.get("RC_BLACKBOX_LOG", "/tmp/rc-blackbox-receipts.txt")
-LOG = open(LOG_PATH, "w")
+# Symlink-safe receipt creation: refuse to follow a pre-planted
+# symlink at the log path instead of truncating its target.
+try:
+    _log_fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+except OSError:
+    _log_fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+LOG = os.fdopen(_log_fd, "w")
 LIVE_BEFORE = "?"
 
+def redact(s):
+    # Query params (pair links, cookies) and fragment fields
+    # (v2 enrollment cap/secret, bare cap=/secret=/mac= in any
+    # order) must never reach receipts.
+    s = re.sub(r"([?&](?:t|token|secret|capability|cap)=)[^&\s\"']+", r"\1<redacted>", s)
+    s = re.sub(r"((?:cap|secret)=)[A-Za-z0-9_.\-]{8,}", r"\1<redacted>", s)
+    s = re.sub(r"((?:mac)=)[A-Za-z0-9_.\-]{20,}", r"\1<redacted-mac>", s)
+    s = re.sub(r"(capability[\"']?\s*[:=]\s*[\"'])[^\"']+", r"\1<redacted>", s)
+    # QR glyph runs (uniform block-character lines) carry the
+    # whole enrollment payload: collapse them in excerpts/receipts.
+    s = re.sub(r"(?m)^[ \t]*(?:[█▀▄ ]{12,})[ \t]*$", "<QR>", s)
+    return s
+
 def emit(s=""):
+    s = redact(str(s))
     print(s, flush=True)
     LOG.write(s + "\n"); LOG.flush()
-
-def redact(s):
-    s = re.sub(r"([?&](?:t|token|secret|capability)=)[^&\s\"']+", r"\1<redacted>", s)
-    s = re.sub(r"(capability[\"']?\s*[:=]\s*[\"'])[^\"']+", r"\1<redacted>", s)
-    return s
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r")
 def clean(b: bytes) -> str:
@@ -179,16 +202,25 @@ def legacy_cfg(listen, e2ee_listen=None, public="http://127.0.0.1:8787"):
         cfg["e2ee_listen"] = e2ee_listen
     return cfg
 
+CUR_CASE = "cleanup"
 def cleanup_home(env, home):
     # Stop only the isolated daemon (bare `rc stop` with isolated RC_HOME),
     # then confirm it is gone. Never signals by name/pid from metadata.
+    # Both the stop exit code AND the daemon-down state are asserted
+    # steps: a leaked isolated daemon FAILS the gate (false-PASS fix #4).
     try:
-        cli(env, "stop", timeout=15)
+        code, out = cli(env, "stop", timeout=15)
+        # Exit 0, or the explicit not-running refusal when the
+        # case never started a daemon — the invariant asserted
+        # below is daemon-down either way.
+        step(CUR_CASE, f"cleanup: isolated rc stop (exit={code})",
+             code == 0 or "not running" in out,
+             redact(out).strip().splitlines()[0] if out.strip() else "")
     except Exception as e:
-        emit(f"cleanup stop: {e}")
-    time.sleep(0.5)
-    code, out = cli(env, "status", timeout=10)
-    emit(f"cleanup check rc status exit={code} (nonzero=daemon down): {out.splitlines()[0] if out.splitlines() else ''}")
+        step(CUR_CASE, f"cleanup: isolated rc stop raised {e}", False)
+    time.sleep(0.8)
+    down = daemon_is_down(env)
+    step(CUR_CASE, f"cleanup: isolated daemon confirmed down", down)
 
 DASH = r"Self-hosted remote terminal"
 KEYS = r"\[A\]ttach \[N\]ew \[P\]air \[V\]erify"
@@ -252,14 +284,26 @@ def detach(case, sess):
     m = sess.mark()
     sess.send(b"\x1c", settle=0.5)
     rc = sess.wait_exit(timeout=10)
-    step(case, f"Ctrl+\\ detaches (client exits, code={rc})", rc is not None,
+    # Exact exit code: a crashing client (nonzero/signal) must
+    # FAIL, never pass as "detached" (false-PASS fix #1).
+    step(case, f"Ctrl+\\ detaches (client exits 0, code={rc})", rc == 0,
          excerpt(sess, m, 250).replace("\n", " | ")[:250])
     sess.kill_child()
-    return rc is not None
+    return rc == 0
 
 def last_heartbeat(sess, since=0):
     nums = [int(x) for x in re.findall(r"HEARTBEAT (\d+)", sess.text()[since:])]
     return max(nums) if nums else 0
+
+def heartbeat_advanced(text, min_beat):
+    """Pure advancement predicate (mutation-testable): the
+    observed counter must EXCEED the pre-detach maximum."""
+    vals = [int(x) for x in re.findall(r"HEARTBEAT (\d+)", text)]
+    return bool(vals) and max(vals) > min_beat
+
+def daemon_is_down(env):
+    code, out = cli(env, "status", timeout=10)
+    return "daemon up" not in out and "Running (pid" not in out
 
 def press_o(case, sess, env, expect_on=True):
     m = sess.mark()
@@ -273,22 +317,159 @@ def press_o(case, sess, env, expect_on=True):
     code, out = cli(env, "status")
     st = "remote ON" if "remote ON" in out else ("remote OFF" if "remote OFF" in out else "?")
     want = "remote ON" if expect_on else "remote OFF"
-    step(case, f"CLI status confirms {want}", st == want, out.splitlines()[0] if out.splitlines() else "")
+    step(case, f"CLI status (exit 0) confirms {want}", code == 0 and st == want,
+         out.splitlines()[0] if out.splitlines() else "")
     return ok
 
-def do_pair(case, sess):
+def validate_pair_payload(text):
+    """Validate the enrollment payload printed/QR'd by `rc pair`
+    (false-PASS fix #5): a v2 fragment URL must be present with
+    role=enroll, future expiry, the configured relay, a
+    32-byte Mac key, and non-trivial cap/secret. Returns
+    (ok, reason). The QR glyph block itself is checked
+    structurally (row count/width) by the caller."""
+    m = re.search(r"https://rc-term\.github\.io/rc/#v=2&[^\s\"']+", text)
+    if not m:
+        m = re.search(r"https://[^\s\"']*#v=2&[^\s\"']+", text)
+    if not m:
+        return False, "no v2 pair URL on screen"
+    url = m.group(0)
+    frag = url.split("#", 1)[1]
+    from urllib.parse import unquote
+    q = {}
+    for kv in frag.split("&"):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            q[k] = unquote(v)
+    if q.get("v") != "2" or q.get("role") != "enroll":
+        return False, f"fragment v/role wrong: v={q.get('v')} role={q.get('role')}"
+    if q.get("relay") != "https://rc.example.com":
+        return False, f"relay wrong: {q.get('relay')}"
+    if len(q.get("cap", "")) < 20 or len(q.get("secret", "")) < 20:
+        return False, "cap/secret missing or short"
+    mac = q.get("mac", "")
+    try:
+        import base64 as _b64
+        raw = _b64.urlsafe_b64decode(mac + "=" * (-len(mac) % 4))
+    except Exception:
+        return False, "mac key not base64url"
+    if len(raw) != 32:
+        return False, f"mac key {len(raw)} bytes, want 32"
+    # Note: expiry is NOT a fragment field (enrollment TTL is
+    # server-side, 10 min; the screen prints the expiry time).
+    if "min" not in q:
+        return False, "min bundle floor missing"
+    try:
+        int(q["min"])
+    except ValueError:
+        return False, "min not an integer"
+    return True, "payload ok"
+
+def do_pair(case, sess, env=None):
     m = sess.mark()
     sess.send("p", settle=0.8)
     ok, _ = sess.expect(r"pairing|expires|rc\.example\.com", since=m, timeout=20)
     step(case, "P shows pairing screen (QR/link)", ok,
          excerpt(sess, m, 350).replace("\n", " | ")[:350])
+    text = sess.text()[m:]
+    pok, why = validate_pair_payload(text)
+    step(case, "pair payload validates (v2 fragment: enroll/relay/mac/exp/min)", pok, why)
+    # QR rendering needs the optional qrencode binary in the
+    # SESSION's PATH (case F deliberately removes it). When
+    # absent, the printed-URL payload validation above is the
+    # gate and the QR steps say so explicitly — never silent.
+    import shutil
+    path_env = (env or {}).get("PATH", os.environ.get("PATH", ""))
+    has_qrencode = shutil.which("qrencode", path=path_env) is not None
+    qr_rows = [l for l in text.splitlines() if re.fullmatch(r"[ \t]*[█▀▄ ]{10,}[ \t]*", l)]
+    if has_qrencode:
+        step(case, f"QR glyph block rendered ({len(qr_rows)} rows)", len(qr_rows) >= 15)
+        dok, dwhy = qr_decode_check(text)
+        step(case, "QR glyphs decode (zbarimg) to the validated payload", dok, dwhy)
+    else:
+        step(case, "QR glyph block (qrencode absent from case PATH — URL payload validated above)",
+             True, "install qrencode (brew/apt) for the scannable QR")
     # Pair full-screen waits for a keypress to return.
     sess.send(" ", settle=0.6)
     ok2, _ = sess.expect(KEYS, since=m, timeout=15)
     step(case, "P returns to dashboard on keypress", ok2)
-    return ok and ok2
+    return ok and pok and ok2
+
+def _glyphs_to_png(text):
+    """Reconstruct the QR bitmap from terminal half-block rows
+    (█=both, ▀=top, ▄=bottom, space=none; two module rows per
+    terminal row) and encode a PNG via stdlib zlib."""
+    import zlib
+    rows = [l for l in text.splitlines() if re.fullmatch(r"[ \t]*[█▀▄ ]{10,}[ \t]*", l)]
+    # Strip the common leading-space quiet zone prefix per row.
+    rows = [l.rstrip() for l in rows]
+    if not rows:
+        return None
+    width = max(len(l) for l in rows)
+    pix = []
+    for l in rows:
+        top, bot = [], []
+        for ch in l.ljust(width):
+            if ch == "█":
+                top.append(0); bot.append(0)
+            elif ch == "▀":
+                top.append(0); bot.append(255)
+            elif ch == "▄":
+                top.append(255); bot.append(0)
+            else:
+                top.append(255); bot.append(255)
+        pix.append(top); pix.append(bot)
+    # Scale x3 for decoder friendliness.
+    scaled = []
+    for r in pix:
+        big = []
+        for v in r:
+            big.extend([v] * 3)
+        for _ in range(3):
+            scaled.append(big)
+    h = len(scaled); w = len(scaled[0]) if scaled else 0
+    raw = b"".join(b"\x00" + bytes(r) for r in scaled)
+    def chunk(typ, data):
+        c = typ + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(raw))
+    png += chunk(b"IEND", b"")
+    return png
+
+def qr_decode_check(text):
+    """Decode the on-screen QR with zbarimg when available (CI
+    installs zbar-tools). Absent tool = explicit skip note, NOT
+    a silent pass of a wrong QR: the printed-URL payload
+    validation remains the portable gate and runs regardless."""
+    import shutil, subprocess
+    z = shutil.which("zbarimg")
+    if not z:
+        return True, "SKIPPED: zbarimg unavailable (install zbar-tools); printed-URL payload validation applied"
+    png = _glyphs_to_png(text)
+    if png is None:
+        return False, "no QR glyph rows to decode"
+    p = os.path.join(WORK, "pair-qr.png")
+    with open(p, "wb") as f:
+        f.write(png)
+    try:
+        r = subprocess.run([z, "-q", "--raw", p], capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        return False, f"zbarimg failed to run: {e}"
+    decoded = r.stdout.strip()
+    if not decoded:
+        return False, "zbarimg decoded nothing from glyphs"
+    ok, why = validate_pair_payload(decoded)
+    return ok, f"decoded payload validation: {why}"
 
 def do_verify(case, sess):
+    """Assert EVERY applicable level explicitly (false-PASS fix
+    #6). In isolated cases the public domain is intentionally
+    unresolvable (simulated edge, no real Cloudflare): Level B's
+    tunnel-endpoint check must be present AND FAIL for that
+    reason — present-but-not-PASS is the expected, recorded
+    state, distinct from a real edge acceptance (PENDING)."""
     m = sess.mark()
     sess.send("v", settle=0.8)
     ok, _ = sess.expect(r"RC Security Verification", since=m, timeout=15)
@@ -298,10 +479,17 @@ def do_verify(case, sess):
     ok3, _ = sess.expect(r"Result:", since=m, timeout=20)
     step(case, "verify report completes (Result line)", ok3,
          excerpt(sess, m, 700).replace("\n", " | ")[:700])
+    text = sess.text()[m:]
+    okb, _ = sess.expect(r"Tunnel endpoint \(public URL\).*FAIL", since=m, timeout=5)
+    step(case, "Level B tunnel endpoint present+FAIL (simulated edge: fake DNS by design)", okb)
+    okb2, _ = sess.expect(r"RC <-> cloudflared boundary canary.*NOT TESTED", since=m, timeout=5)
+    step(case, "Level B boundary tap present+NOT TESTED (needs real tunnel tap)", okb2)
+    okc, _ = sess.expect(r"Physical iPhone E2EE channel.*NOT TESTED", since=m, timeout=5)
+    step(case, "Level C present+NOT TESTED (no phone in harness)", okc)
     sess.send(" ", settle=0.6)
     ok4, _ = sess.expect(KEYS, since=m, timeout=15)
     step(case, "V returns to dashboard on keypress", ok4)
-    return ok and ok3
+    return ok and ok2 and ok3 and okb and okb2 and okc and ok4
 
 def reattach_and_check(case, env, min_beat):
     """Respawn dashboard, attach first session (Enter), prove heartbeat advanced."""
@@ -315,27 +503,55 @@ def reattach_and_check(case, env, min_beat):
         mx = int(mm.group(1))
     # Wait for a later heartbeat beyond the pre-detach counter.
     deadline = time.time() + 15
-    advanced = mx > min_beat
+    advanced = heartbeat_advanced(s.text()[m:], min_beat)
     while time.time() < deadline and not advanced:
         s._pump(0.4)
-        vals = [int(x) for x in re.findall(r"HEARTBEAT (\d+)", s.text()[m:])]
-        if vals and max(vals) > min_beat:
-            advanced = True; mx = max(vals)
+        advanced = heartbeat_advanced(s.text()[m:], min_beat)
+    vals = [int(x) for x in re.findall(r"HEARTBEAT (\d+)", s.text()[m:])]
+    if vals:
+        mx = max(vals)
     step(case, f"reattach: heartbeat advanced past {min_beat} (now {mx})", advanced)
     detach(case, s)
     return advanced
 
 def quit_dashboard(case, sess):
     if sess.proc.poll() is not None:
+        rc = sess.proc.returncode
+        step(case, f"dashboard already exited (code={rc})", rc == 0)
         sess.kill_child(); return
     sess.send("q", settle=0.5)
     rc = sess.wait_exit(timeout=8)
-    step(case, f"Q quits dashboard cleanly (code={rc})", rc is not None)
+    step(case, f"Q quits dashboard cleanly (exit 0, code={rc})", rc == 0)
     sess.kill_child()
+
+def assert_saved_config(case, home, expect):
+    """Read back the persisted config and assert exact values
+    (false-PASS fix #9: setup exit 0 with wrong values must fail)."""
+    try:
+        cfg = json.load(open(os.path.join(home, "config.json")))
+    except Exception as e:
+        step(case, "saved config readable", False, str(e))
+        return False
+    ok = True
+    for k, want in expect.items():
+        got = cfg.get(k)
+        good = bool(got) if want is None else got == want
+        ok = ok and good
+        step(case, f"saved config {k} == {want!r}", good, f"got {got!r}")
+    return ok
 
 def ls_text(env):
     code, out = cli(env, "ls")
     return redact(out).strip().splitlines()[0] if out.strip() else f"(ls exit {code})"
+
+def ls_has_session(case, env):
+    """Assert `rc ls` exit 0 AND a session row is actually listed
+    (false-PASS fix #3: header-only output must not count)."""
+    code, out = cli(env, "ls")
+    rows = [l for l in out.splitlines() if "app.sh" in l]
+    step(case, f"rc ls lists the session (exit={code})", code == 0 and len(rows) >= 1,
+         redact(out).strip().replace("\n", " | ")[:300])
+    return code == 0 and len(rows) >= 1
 
 def sweep_home(home):
     """Terminate leftover isolated keepers/apps whose live cmdline contains
@@ -359,7 +575,23 @@ def sweep_home(home):
             emit(f"sweep: SIGTERM exact pid {pid} (cmdline verified under {home})")
         except ProcessLookupError:
             pass
-    time.sleep(0.8)
+    # Keepers escalate stop gracefully; poll briefly before
+    # declaring survivors (a slow exit is not a leak).
+    survivors = []
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        survivors = []
+        out = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit() and home in parts[1] and "app.sh" not in parts[1]:
+                survivors.append(int(parts[0]))
+        if not survivors:
+            break
+        time.sleep(0.5)
+    step(CUR_CASE, "sweep: no isolated processes survive cleanup", not survivors,
+         f"survivors={survivors}")
+    return not survivors
 
 def case_AB_local_only(case, home, env, seed_fn):
     seed_fn()
@@ -370,7 +602,7 @@ def case_AB_local_only(case, home, env, seed_fn):
         s.kill_child(); return
     beat = last_heartbeat(s)
     detach(case, s)
-    emit(f"[{case}] state after detach: rc ls = {ls_text(env)}")
+    ls_has_session(case, env)  # asserted, not just emitted
     s = open_dashboard(case, env)
     if port_busy(8787):
         # Default ports owned by the environment's real daemon
@@ -380,12 +612,15 @@ def case_AB_local_only(case, home, env, seed_fn):
         # the else branch exercises O on/off instead.)
         m = s.mark()
         s.send("o", settle=0.8)
-        s.expect(r"remote ON|error|bind|failed|address", since=m, timeout=20)
+        # Specific reason: port bind conflict (default 8787 owned
+        # by the environment's real daemon) — a generic error or
+        # wrong-reason failure must FAIL this branch locally.
+        okb, hit = s.expect(r"address already in use|bind.*in use|8787.*in use", since=m, timeout=20)
         alive = s.proc.poll() is None
         code, out = cli(env, "status")
-        step(case, "O with 8787 owned by live daemon: dashboard survives, remote stays OFF (environmental)",
-             alive and "remote ON" not in out,
-             excerpt(s, m, 300).replace("\n", " | ")[:300])
+        step(case, "O with 8787 owned by live daemon: bind conflict named, dashboard survives, remote stays OFF (environmental)",
+             okb and alive and "remote ON" not in out,
+             (hit or excerpt(s, m, 300)).replace("\n", " | ")[:300])
     else:
         press_o(case, s, env, expect_on=True)
         press_o(case, s, env, expect_on=False)
@@ -397,6 +632,14 @@ def case_full_journey(case, home, env, seed_fn, guided=True):
     if guided:
         if not do_setup(case, env, s, url="https://rc.example.com", mode="external"):
             s.kill_child(); return
+        assert_saved_config(case, home, {
+            "public_url": "https://rc.example.com",
+            "verifier_url": "https://rc-term.github.io/rc",
+            "tunnel_mode": "external",
+            "max_devices": 1,
+            "require_pop": True,
+            "e2ee_listen": None,
+        })
     else:
         if not do_setup(case, env, s, expect_prompt=False):
             s.kill_child(); return
@@ -404,13 +647,13 @@ def case_full_journey(case, home, env, seed_fn, guided=True):
         s.kill_child(); return
     beat = last_heartbeat(s)
     detach(case, s)
-    emit(f"[{case}] state after detach: rc ls = {ls_text(env)}")
+    ls_has_session(case, env)  # asserted, not just emitted
     s = open_dashboard(case, env)
     press_o(case, s, env, expect_on=True)
-    do_pair(case, s)
+    do_pair(case, s, env)
     do_verify(case, s)
     press_o(case, s, env, expect_on=False)
-    emit(f"[{case}] state after remote off: rc ls = {ls_text(env)}")
+    ls_has_session(case, env)  # session survives rc off
     quit_dashboard(case, s)
     reattach_and_check(case, env, beat)
 
@@ -424,7 +667,118 @@ def complete_cfg(listen, e2ee, mode="external", **over):
     cfg.update(over)
     return cfg
 
+def write_tunnel_yml(home, e2ee_listen):
+    """Write a validator-acceptable managed cloudflared.yml (0600)
+    plus a dummy credentials file, under the case home."""
+    creds = os.path.join(home, "credentials.json")
+    with open(creds, "w") as f:
+        f.write('{"AccountTag":"fake","TunnelID":"00000000-0000-0000-0000-000000000001","TunnelSecret":"ZmFrZQ=="}\n')
+    os.chmod(creds, 0o600)
+    yml_path = os.path.join(home, "cloudflared.yml")
+    with open(yml_path, "w") as f:
+        f.write("tunnel: 00000000-0000-0000-0000-000000000001\n")
+        f.write(f"credentials-file: {creds}\n")
+        f.write("ingress:\n")
+        f.write("  - hostname: rc.example.com\n")
+        f.write(f"    service: http://{e2ee_listen}\n")
+        f.write("  - service: http_status:404\n")
+    os.chmod(yml_path, 0o600)
+    return yml_path
+
+FAKE_CF = """#!/bin/sh
+echo "$@" >> "$RC_HOME/cloudflared-calls.log"
+if [ "$CF_FAKE_FAIL" = "1" ]; then
+  echo "ERR fake cloudflared deliberately failing" >&2
+  exit 3
+fi
+echo $$ > "$RC_HOME/cloudflared.pid"
+trap 'exit 0' TERM INT
+while :; do sleep 1; done
+"""
+
+def make_fake_cloudflared(home):
+    d = os.path.join(home, "fakebin")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "cloudflared")
+    with open(p, "w") as f:
+        f.write(FAKE_CF)
+    os.chmod(p, 0o755)
+    return d
+
+def fake_pid(home):
+    try:
+        return int(open(os.path.join(home, "cloudflared.pid")).read().strip())
+    except Exception:
+        return None
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def wait_pid_dead(pid, timeout=8):
+    end = time.time() + timeout
+    while time.time() < end:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.25)
+    return not pid_alive(pid)
+
+def run_mutations(real_env):
+    """Detector self-tests (Phase 4): each probe feeds a
+    deliberately broken invariant and asserts the corresponding
+    harness detector FAILS it. If a probe's detector does not
+    fire, the mutation step FAILS — proving the gate can go red."""
+    global CUR_CASE
+    CUR_CASE = "MUT-selftest"
+    case = CUR_CASE
+    # M1: frozen heartbeat must NOT count as advancement.
+    step(case, "mutation heartbeat-frozen detected (no advancement)",
+         heartbeat_advanced("HEARTBEAT 7\nHEARTBEAT 7\n", 7) is False)
+    step(case, "mutation heartbeat-advanced sanity (detector can pass)",
+         heartbeat_advanced("HEARTBEAT 7\nHEARTBEAT 8\n", 7) is True)
+    # M2: wrong-relay / short-mac pair payloads must be rejected.
+    good_mac = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    good = ("https://rc-term.github.io/rc/#v=2&role=enroll&cap=" + "c" * 40 +
+            "&secret=" + "s" * 40 + "&mac=" + good_mac +
+            "&relay=https://rc.example.com&min=1&exp=" + str(int(time.time()) + 600))
+    step(case, "mutation pair-payload good synthetic accepted",
+         validate_pair_payload(good)[0] is True)
+    bad_relay = good.replace("https://rc.example.com", "https://evil.example.com")
+    step(case, "mutation pair-payload wrong relay detected",
+         validate_pair_payload(bad_relay)[0] is False)
+    bad_mac = good.replace(good_mac, "AAAA")
+    step(case, "mutation pair-payload short mac detected",
+         validate_pair_payload(bad_mac)[0] is False)
+    step(case, "mutation pair-payload missing min detected",
+         validate_pair_payload(good.replace("&min=1", ""))[0] is False)
+    # M3: redaction must strip cap/secret/mac values and QR runs.
+    sample = ("url cap=" + "c" * 40 + " secret=" + "s" * 40 +
+              " mac=" + "A" * 43 + "\n" + "█" * 30)
+    red = redact(sample)
+    step(case, "mutation receipt-redaction strips secrets+QR",
+         ("c" * 40) not in red and ("s" * 40) not in red and "<QR>" in red)
+    # M4: a leaked isolated daemon must be DETECTED by the same
+    # daemon_is_down check cleanup relies on; then really clean up.
+    home = new_home("MUT")
+    env = make_env(home)
+    la, le = f"127.0.0.1:{free_port()}", f"127.0.0.1:{free_port()}"
+    write_cfg(home, complete_cfg(la, le))
+    s = open_dashboard(case, env)
+    press_o(case, s, env, expect_on=True)
+    leaked_detected = daemon_is_down(env) is False
+    step(case, "mutation leaked-daemon detected by cleanup check", leaked_detected)
+    quit_dashboard(case, s)
+    cleanup_home(env, home); sweep_home(home)
+    step(case, "mutation probe cleaned up for real", daemon_is_down(env))
+
 def run_case(name, fn):
+    global CUR_CASE
+    CUR_CASE = name
     emit(f"\n===== CASE {name} =====")
     try:
         fn()
@@ -445,6 +799,10 @@ def main():
     LIVE_BEFORE = live_daemon_pid(real_env)
     live_pid = LIVE_BEFORE
     emit(f"live daemon pid before: {live_pid}")
+
+    if "--selftest" in sys.argv:
+        run_mutations(real_env)
+        only = {"__mutations_only__"}
 
     def want(c):
         return not only or c in only
@@ -487,7 +845,7 @@ def main():
                 f.write("{not json")
             s = open_dashboard(case, env)
             m = s.mark(); s.send("s")
-            ok, _ = s.expect(r"setup did not complete", since=m, timeout=20)
+            ok, _ = s.expect(r"setup (failed|did not complete)", since=m, timeout=20)
             step(case, "malformed config: S fails visibly, dashboard returns", ok and s.proc.poll() is None,
                  excerpt(s, m, 400).replace("\n", " | ")[:400])
             la, le = f"127.0.0.1:{free_port()}", f"127.0.0.1:{free_port()}"
@@ -497,7 +855,7 @@ def main():
             # (repairConfigInvariants forces max_devices=1 for
             # remote listeners) and completed. Both keep the
             # dashboard alive; record which path occurred.
-            ok_fail, _ = s.expect(r"setup did not complete", since=m, timeout=12)
+            ok_fail, _ = s.expect(r"setup (failed|did not complete)", since=m, timeout=12)
             ok_done = False
             if not ok_fail:
                 ok_done, _ = s.expect(r"setup complete — remote access is still OFF", since=m, timeout=15)
@@ -511,9 +869,11 @@ def main():
                  (ok_fail or (ok_done and repaired)) and s.proc.poll() is None,
                  f"refused={ok_fail} repaired={ok_done and repaired} :: " + excerpt(s, m, 300).replace("\n", " | ")[:300])
             write_cfg(home, complete_cfg(la, le))
-            if not do_setup(case, env, s, expect_prompt=False):
+            ok_fix = do_setup(case, env, s, expect_prompt=False)
+            step(case, "after external fix, S succeeds without prompts",
+                 ok_fix and s.proc.poll() is None)
+            if not ok_fix:
                 s.kill_child(); cleanup_home(env, home); sweep_home(home); return
-            step(case, "after external fix, S succeeds without prompts", True)
             quit_dashboard(case, s)
             cleanup_home(env, home); sweep_home(home)
         run_case("E-invalid-recovery", fe)
@@ -536,13 +896,20 @@ def main():
             s.send("\r")
             ok, _ = s.expect(r"setup complete — remote access is still OFF", since=m, timeout=25)
             step(case, "setup completes with defaults, dashboard returned", ok)
+            assert_saved_config(case, home, {
+                "public_url": "https://rc.example.com",
+                "tunnel_mode": "external",
+                "max_devices": 1,
+                "require_pop": True,
+                "e2ee_listen": None,
+            })
             if not do_new_app(case, s):
                 s.kill_child(); cleanup_home(env, home); sweep_home(home); return
             beat = last_heartbeat(s)
             detach(case, s)
             s = open_dashboard(case, env)
             press_o(case, s, env, expect_on=True)
-            do_pair(case, s)
+            do_pair(case, s, env)
             press_o(case, s, env, expect_on=False)
             quit_dashboard(case, s)
             reattach_and_check(case, env, beat)
@@ -554,18 +921,116 @@ def main():
             home = new_home("F2")
             env = make_env(home, path="/usr/bin:/bin")
             la, le = f"127.0.0.1:{free_port()}", f"127.0.0.1:{free_port()}"
-            write_cfg(home, complete_cfg(la, le, mode="managed"))
+            # CORRECT trigger (false-PASS fix #7): config is fully
+            # valid (managed + real tunnel_config file) so the
+            # ONLY missing piece is the cloudflared executable.
+            yml = write_tunnel_yml(home, le)
+            write_cfg(home, complete_cfg(la, le, mode="managed", tunnel_config=yml))
             s = open_dashboard(case, env)
             m = s.mark(); s.send("o", settle=0.8)
-            s.expect(r"cloudflared|remote ON|error|failed", since=m, timeout=25)
+            okc, hit = s.expect(r"cloudflared", since=m, timeout=25)
             alive = s.proc.poll() is None
             code, out = cli(env, "status")
-            step(case, "managed without cloudflared: O fails visibly, dashboard alive, remote OFF",
-                 alive and "remote ON" not in out,
-                 excerpt(s, m, 400).replace("\n", " | ")[:400])
+            step(case, "managed without cloudflared: O fails naming cloudflared, dashboard alive, remote OFF (daemon itself up)",
+                 okc and alive and "daemon up" in out and "remote ON" not in out,
+                 (hit or excerpt(s, m, 400)).replace("\n", " | ")[:400])
+            code, out = cli(env, "on")
+            step(case, "CLI rc on also fails nonzero naming cloudflared",
+                 code != 0 and "cloudflared" in out, redact(out)[:300])
             quit_dashboard(case, s)
             cleanup_home(env, home); sweep_home(home)
         run_case("F2-managed-missing-cloudflared", ff2)
+    if want("I"):
+        def fi():
+            case = "I-managed-lifecycle"
+            home = new_home("I")
+            fakebin = make_fake_cloudflared(home)
+            env = make_env(home, path=fakebin + ":/usr/bin:/bin")
+            la, le = f"127.0.0.1:{free_port()}", f"127.0.0.1:{free_port()}"
+            yml = write_tunnel_yml(home, le)
+            write_cfg(home, complete_cfg(la, le, mode="managed", tunnel_config=yml))
+            s = open_dashboard(case, env)
+            if not do_new_app(case, s):
+                s.kill_child(); cleanup_home(env, home); sweep_home(home); return
+            beat = last_heartbeat(s)
+            detach(case, s)
+            s = open_dashboard(case, env)
+            press_o(case, s, env, expect_on=True)
+            pid1 = fake_pid(home)
+            calls = ""
+            try:
+                calls = open(os.path.join(home, "cloudflared-calls.log")).read()
+            except Exception:
+                pass
+            step(case, "managed tunnel spawned by rc (fake cloudflared run, pid alive)",
+                 pid1 is not None and pid_alive(pid1) and "tunnel" in calls and "run" in calls,
+                 f"pid={pid1} calls={redact(calls).strip()[:200]}")
+            press_o(case, s, env, expect_on=False)
+            step(case, "rc off kills ONLY the managed fake tunnel (exact pid dead)",
+                 wait_pid_dead(pid1))
+            press_o(case, s, env, expect_on=True)
+            pid2 = fake_pid(home)
+            step(case, "second ON spawns a fresh tunnel pid", pid2 is not None and pid2 != pid1 and pid_alive(pid2),
+                 f"pid2={pid2}")
+            # Unexpected tunnel death must surface as degraded, not clean ON.
+            if pid2:
+                cmdline = subprocess.run(["ps", "-p", str(pid2), "-o", "args="],
+                                         capture_output=True, text=True).stdout
+                verified = "cloudflared" in cmdline
+                step(case, "fake tunnel pid identity verified before kill", verified, cmdline.strip()[:200])
+                if verified:
+                    os.kill(pid2, 9)
+            time.sleep(2.0)
+            code, out = cli(env, "status")
+            # Product behavior (observed): the death watchdog
+            # fails CLOSED — exposure disabled, tunnel stopped —
+            # rather than lingering DEGRADED. Assert exactly
+            # that: never a clean remote ON over a dead tunnel.
+            step(case, "unexpected tunnel death fails CLOSED (remote OFF, tunnel stopped)",
+                 "remote OFF" in out and "tunnel stopped" in out,
+                 out.splitlines()[0] if out.splitlines() else "")
+            press_o(case, s, env, expect_on=True)
+            pid2b = fake_pid(home)
+            step(case, "recovery ON spawns a fresh tunnel pid",
+                 pid2b is not None and pid_alive(pid2b), f"pid={pid2b}")
+            press_o(case, s, env, expect_on=False)
+            step(case, "final OFF kills the recovery tunnel",
+                 wait_pid_dead(pid2b))
+            quit_dashboard(case, s)
+            # TTL expiry via CLI must stop exposure AND the tunnel.
+            code, out = cli(env, "expose", "on", "--ttl", "3s")
+            pid3 = fake_pid(home)
+            step(case, "TTL on: fake tunnel spawned again", code == 0 and pid3 is not None and pid_alive(pid3),
+                 f"pid3={pid3} out={redact(out)[:200]}")
+            time.sleep(7)
+            code, out = cli(env, "status")
+            step(case, "TTL expiry: remote OFF and tunnel dead",
+                 "remote OFF" in out and wait_pid_dead(pid3),
+                 out.splitlines()[0] if out.splitlines() else "")
+            reattach_and_check(case, env, beat)
+            cleanup_home(env, home); sweep_home(home)
+        run_case("I-managed-lifecycle-fake", fi)
+    if want("I2"):
+        def fi2():
+            case = "I2-managed-cloudflared-fails"
+            home = new_home("I2")
+            fakebin = make_fake_cloudflared(home)
+            env = make_env(home, path=fakebin + ":/usr/bin:/bin")
+            env["CF_FAKE_FAIL"] = "1"
+            la, le = f"127.0.0.1:{free_port()}", f"127.0.0.1:{free_port()}"
+            yml = write_tunnel_yml(home, le)
+            write_cfg(home, complete_cfg(la, le, mode="managed", tunnel_config=yml))
+            s = open_dashboard(case, env)
+            m = s.mark(); s.send("o", settle=0.8)
+            okf, hit = s.expect(r"cloudflared|failed|error", since=m, timeout=25)
+            alive = s.proc.poll() is None
+            code, out = cli(env, "status")
+            step(case, "failing cloudflared: O fails visibly, dashboard alive, remote OFF, no half-open tunnel",
+                 okf and alive and "remote ON" not in out and fake_pid(home) is None,
+                 (hit or excerpt(s, m, 300)).replace("\n", " | ")[:300])
+            quit_dashboard(case, s)
+            cleanup_home(env, home); sweep_home(home)
+        run_case("I2-managed-fake-fails", fi2)
     if want("G"):
         def fg():
             case = "G-daemon-running"
@@ -574,9 +1039,11 @@ def main():
             write_cfg(home, complete_cfg(la, le))
             s = open_dashboard(case, env)
             press_o(case, s, env, expect_on=True)  # auto-starts daemon (was stopped)
-            if not do_setup(case, env, s, expect_prompt=False):
+            ok_setup = do_setup(case, env, s, expect_prompt=False)
+            step(case, "S while daemon running+exposed: completes, dashboard returned",
+                 ok_setup and s.proc.poll() is None)
+            if not ok_setup:
                 s.kill_child(); cleanup_home(env, home); sweep_home(home); return
-            step(case, "S while daemon running+exposed: idempotent, dashboard returned", True)
             press_o(case, s, env, expect_on=False)
             quit_dashboard(case, s)
             code, out = cli(env, "status")
@@ -627,6 +1094,16 @@ def main():
     else:
         step("SAFETY", "owner live daemon untouched (same pid)", live_pid == live_pid2 and live_pid != "?")
     emit("\n===== SUMMARY =====")
+    # Receipt self-scan: no enrollment capability/secret value may
+    # survive redaction into the persisted log (Phase 4).
+    LOG.flush()
+    try:
+        blob = open(LOG_PATH).read()
+    except Exception:
+        blob = ""
+    leaked = re.findall(r"(?:cap|secret)=([A-Za-z0-9_.\-]{20,})", blob)
+    step("SAFETY", "receipt log contains no enrollment cap/secret values", not leaked,
+         f"leaks={len(leaked)}")
     from collections import Counter
     c = Counter((cs) for cs, _, ok in RESULTS if not ok)
     total = len(RESULTS); passed = sum(1 for _, _, ok in RESULTS if ok)

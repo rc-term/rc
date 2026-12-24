@@ -987,7 +987,7 @@ func ensureDaemonStarted(paths Paths, stdout io.Writer) error {
 		// A daemon is already starting/running for this data dir:
 		// never kickstart or double-spawn, just wait for it.
 		if _, err := waitForDaemon(paths, 8*time.Second); err != nil {
-			return fmt.Errorf("daemon starting but not reachable: %w (see %s)", err, paths.Log)
+			return fmt.Errorf("daemon starting but not reachable: %w (see %s)%s", err, paths.Log, daemonLogTailHint(paths.Log))
 		}
 		return nil
 	}
@@ -1029,9 +1029,48 @@ func ensureDaemonStarted(paths Paths, stdout io.Writer) error {
 		go func() { _ = cmd.Wait() }()
 	}
 	if _, err := waitForDaemon(paths, 8*time.Second); err != nil {
-		return fmt.Errorf("daemon did not become reachable: %w (see %s)", err, paths.Log)
+		return fmt.Errorf("daemon did not become reachable: %w (see %s)%s", err, paths.Log, daemonLogTailHint(paths.Log))
 	}
 	return nil
+}
+
+// daemonLogTailHint returns the daemon log's last error-ish line
+// (sanitized, bounded) so startup failures — e.g. bind conflicts
+// on the default ports — name their cause instead of only
+// pointing at the log file.
+func daemonLogTailHint(logPath string) string {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return ""
+	}
+	off := st.Size() - 4096
+	if off < 0 {
+		off = 0
+	}
+	if _, err := f.Seek(off, 0); err != nil {
+		return ""
+	}
+	buf := make([]byte, st.Size()-off)
+	if _, err := io.ReadFull(f, buf); err != nil && len(buf) == 0 {
+		return ""
+	}
+	lines := strings.Split(string(buf), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := sanitizeTermText(strings.TrimSpace(lines[i]))
+		if line == "" {
+			continue
+		}
+		if len(line) > 200 {
+			line = line[:200]
+		}
+		return ": " + line
+	}
+	return ""
 }
 
 func cmdExpose(paths Paths, args []string, stdout, stderr io.Writer) int {

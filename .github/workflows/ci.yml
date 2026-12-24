@@ -67,6 +67,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install QR decoder (zbarimg) for pair-payload validation
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zbar-tools qrencode
       - name: Build rc
         run: CGO_ENABLED=0 go build -trimpath -buildvcs=false -o rc .
       - name: Black-box PTY onboarding harness (isolated RC_HOMEs)
