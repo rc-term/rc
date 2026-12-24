@@ -618,6 +618,9 @@ func TestE2EELiveSnapshot(t *testing.T) {
 	if got := conn1.framesOut.Load(); got != 0 {
 		t.Fatalf("framesOut after handshake=%d, want 0 (ready excluded)", got)
 	}
+	if _, lastHS, _, _, _ := iso.e2ee.liveSnapshot(); lastHS.IsZero() {
+		t.Fatal("lastHandshake zero after handshake")
+	}
 	if err := client.sendOp(map[string]any{"op": "ping", "rid": "lc1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -630,32 +633,74 @@ func TestE2EELiveSnapshot(t *testing.T) {
 	if clients, in, out, bidir := waitClients(1); clients != 1 || in < 1 || out < 1 || !bidir {
 		t.Fatalf("snapshot after ping/pong clients=%d in=%d out=%d bidir=%v, want 1/>=1/>=1/true", clients, in, out, bidir)
 	}
-	// Tampered frame: AEAD failure must not increment inbound,
-	// and the connection must deregister. sendTampered returns
-	// the read error when the server drops us — that is success.
-	if err := client.sendTampered(); err == nil {
-		t.Fatal("tampered frame was accepted (sendTampered saw no drop)")
-	}
-	client.close()
-	if got := conn1.framesIn.Load(); got != 1 {
-		t.Fatalf("framesIn after tamper=%d, want unchanged 1", got)
-	}
-	if clients, _, _, _ := waitClients(0); clients != 0 {
-		t.Fatalf("tampered conn still registered: clients=%d, want 0", clients)
-	}
-
-	// Fresh silent connection: no inherited counters, not
-	// bidirectional, and nothing stale remains after it leaves.
+	// Concurrent silent second connection: conn2 must inherit
+	// none of conn1's counters; closing conn1 must drop
+	// bidirectionality while conn2 stays connected (strict
+	// per-connection attribution, no cross-connection forgery).
 	c2, err := iso.dialAuthed()
 	if err != nil {
 		t.Fatal(err)
 	}
+	iso.e2ee.connsMu.Lock()
+	var conn2 *e2eeConn
+	for c := range iso.e2ee.conns {
+		if c != conn1 {
+			conn2 = c
+		}
+	}
+	iso.e2ee.connsMu.Unlock()
+	if conn2 == nil {
+		t.Fatal("second conn not registered")
+	}
+	if clients, in, out, bidir := waitClients(2); clients != 2 || in < 1 || out < 1 || !bidir {
+		t.Fatalf("concurrent snapshot clients=%d in=%d out=%d bidir=%v, want 2/>=1/>=1/true", clients, in, out, bidir)
+	}
+	if conn2.framesIn.Load() != 0 || conn2.framesOut.Load() != 0 {
+		t.Fatalf("silent conn2 counters in=%d out=%d, want 0/0", conn2.framesIn.Load(), conn2.framesOut.Load())
+	}
+	client.close()
 	if clients, in, out, bidir := waitClients(1); clients != 1 || in != 0 || out != 0 || bidir {
-		t.Fatalf("silent conn snapshot clients=%d in=%d out=%d bidir=%v, want 1/0/0/false", clients, in, out, bidir)
+		t.Fatalf("after conn1 close clients=%d in=%d out=%d bidir=%v, want 1/0/0/false", clients, in, out, bidir)
+	}
+
+	// Tampered frame on conn2: AEAD failure must not increment
+	// inbound, and the connection must deregister.
+	// sendTampered returns the read error when the server drops
+	// us — that is success.
+	if err := c2.sendTampered(); err == nil {
+		t.Fatal("tampered frame was accepted (sendTampered saw no drop)")
 	}
 	c2.close()
+	if got := conn2.framesIn.Load(); got != 0 {
+		t.Fatalf("conn2 framesIn after tamper=%d, want unchanged 0", got)
+	}
 	if clients, _, _, _ := waitClients(0); clients != 0 {
-		t.Fatalf("clients after close=%d, want 0", clients)
+		t.Fatalf("clients after tamper=%d, want 0", clients)
+	}
+}
+
+// Split directions across two connections must never combine
+// into bidirectionality (white-box snapshot semantics).
+func TestLiveSnapshotSplitAttribution(t *testing.T) {
+	e := &E2EEServer{}
+	a := &e2eeConn{}
+	a.framesIn.Store(1) // inbound only
+	b := &e2eeConn{}
+	b.framesOut.Store(1) // outbound only
+	e.registerConn(a)
+	e.registerConn(b)
+	clients, _, in, out, bidir := e.liveSnapshot()
+	if clients != 2 || in != 1 || out != 1 || bidir {
+		t.Fatalf("split snapshot clients=%d in=%d out=%d bidir=%v, want 2/1/1/false", clients, in, out, bidir)
+	}
+	b.framesIn.Store(1) // b now bidirectional on its own
+	if _, _, _, _, bidir := e.liveSnapshot(); !bidir {
+		t.Fatal("bidirectional not detected after conn b gained inbound")
+	}
+	e.unregisterConn(a)
+	e.unregisterConn(b)
+	if clients, _, _, _, bidir := e.liveSnapshot(); clients != 0 || bidir {
+		t.Fatalf("empty snapshot clients=%d bidir=%v, want 0/false", clients, bidir)
 	}
 }
 
@@ -682,6 +727,79 @@ func TestUnmaskClientFrames(t *testing.T) {
 	}
 	if got := unmaskClientFrames(rx[:len(rx)-3]); bytes.Contains(got, []byte(canary)) {
 		t.Fatal("truncated frame decoded the canary")
+	}
+}
+
+// Extended-length (126/127), unmasked, fragmented, and
+// truncated-masking paths of unmaskClientFrames. Live Level-A
+// canary frames (~188 bytes) exercise case 126 for real.
+func TestUnmaskClientFramesExtended(t *testing.T) {
+	canary := "rc-verify-canary-deadbeef"
+	hdr := []byte("GET /ws HTTP/1.1\r\nHost: rc.test\r\n\r\n")
+	mask := [4]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	mk := func(payload []byte, useMask bool, mode int, firstByte byte) []byte {
+		var frame []byte
+		frame = append(frame, firstByte)
+		m := byte(0)
+		if useMask {
+			m = 0x80
+		}
+		switch mode {
+		case 16:
+			frame = append(frame, m|126, byte(len(payload)>>8), byte(len(payload)))
+		case 64:
+			frame = append(frame, m|127, 0, 0, 0, 0, 0, 0, byte(len(payload)>>8), byte(len(payload)))
+		default:
+			frame = append(frame, m|byte(len(payload)))
+		}
+		if useMask {
+			frame = append(frame, mask[:]...)
+			for i, b := range payload {
+				frame = append(frame, b^mask[i%4])
+			}
+		} else {
+			frame = append(frame, payload...)
+		}
+		return frame
+	}
+	has := func(rx []byte) bool {
+		return bytes.Contains(unmaskClientFrames(rx), []byte(canary))
+	}
+	small := []byte(`{"op":"paste","text":"` + canary + `"}`)
+	long := []byte(`{"op":"paste","text":"` + canary + strings.Repeat("x", 200) + `"}`)
+
+	if !has(append(append([]byte{}, hdr...), mk(long, true, 16, 0x82)...)) {
+		t.Error("case 126 masked frame: canary not decoded")
+	}
+	if !has(append(append([]byte{}, hdr...), mk(small, true, 64, 0x82)...)) {
+		t.Error("case 127 masked frame: canary not decoded")
+	}
+	if !has(append(append([]byte{}, hdr...), mk(small, false, 0, 0x82)...)) {
+		t.Error("unmasked frame: canary not decoded")
+	}
+	// Fragmented: canary split across a FIN=0 data frame and a
+	// continuation frame must rejoin after unmasking.
+	split := len(small) / 2
+	frag := append(append([]byte{}, hdr...), mk(small[:split], true, 0, 0x02)...)
+	frag = append(frag, mk(small[split:], true, 0, 0x82)...)
+	if !has(frag) {
+		t.Error("fragmented frames: canary not rejoined")
+	}
+	// Huge declared length (0xffffffffffffffff): no panic, no decode.
+	huge := append(append([]byte{}, hdr...), 0x82, 0x80|127, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
+	huge = append(huge, mask[:]...)
+	huge = append(huge, []byte("short")...)
+	if has(huge) {
+		t.Error("huge-length frame decoded a canary")
+	}
+	// Truncated extended-length header and truncated mask key.
+	trunc16 := append(append([]byte{}, hdr...), 0x82, 0x80|126, 0x00)
+	if got := unmaskClientFrames(trunc16); len(got) != 0 {
+		t.Errorf("truncated 126 header decoded %q, want empty", got)
+	}
+	truncMask := append(append([]byte{}, hdr...), 0x82, 0x80|10, 0x01, 0x02)
+	if got := unmaskClientFrames(truncMask); len(got) != 0 {
+		t.Errorf("truncated mask decoded %q, want empty", got)
 	}
 }
 
@@ -717,6 +835,12 @@ func TestLevelCVerdictBranches(t *testing.T) {
 		{"inbound only", AdminStatus{E2EEClients: 1, E2EEFramesIn: 1}, verifyObserved},
 		{"bidirectional", AdminStatus{E2EEClients: 1, E2EEFramesIn: 1, E2EEFramesOut: 2, E2EEBidirectional: true}, verifyPass},
 		{"bidirectional multi-client", AdminStatus{E2EEClients: 2, E2EEFramesIn: 5, E2EEFramesOut: 5, E2EEBidirectional: true}, verifyPass},
+		// Mutation killer: summed directions without any single
+		// bidirectional connection must NOT pass. Reverting the
+		// gate to in>0 && out>0 fails this case.
+		{"split sums not bidirectional", AdminStatus{E2EEClients: 2, E2EEFramesIn: 1, E2EEFramesOut: 1, E2EEBidirectional: false}, verifyObserved},
+		{"zero clients defensive", AdminStatus{E2EEClients: 0, E2EEFramesIn: 3, E2EEFramesOut: 3, E2EEBidirectional: true}, verifyNotTested},
+		{"with handshake time", AdminStatus{E2EEClients: 1, E2EEFramesIn: 1, E2EEFramesOut: 1, E2EEBidirectional: true, LastE2EEHandshake: time.Now().UTC().Format(time.RFC3339)}, verifyPass},
 	}
 	for _, tc := range cases {
 		got := levelCVerdict(tc.st)
@@ -730,6 +854,13 @@ func TestLevelCVerdictBranches(t *testing.T) {
 	pass := levelCVerdict(AdminStatus{E2EEClients: 1, E2EEFramesIn: 1, E2EEFramesOut: 1, E2EEBidirectional: true})
 	if strings.Contains(pass.Detail, "both directions AEAD-verified") {
 		t.Fatalf("PASS detail overclaims outbound verification: %q", pass.Detail)
+	}
+	if !strings.Contains(pass.Detail, "inbound frames AEAD-verified") || !strings.Contains(pass.Detail, "outbound encrypted by daemon") {
+		t.Fatalf("PASS detail lacks honest bidirectional wording: %q", pass.Detail)
+	}
+	hs := levelCVerdict(AdminStatus{E2EEClients: 1, E2EEBidirectional: true, E2EEFramesIn: 1, E2EEFramesOut: 1, LastE2EEHandshake: time.Now().UTC().Format(time.RFC3339)})
+	if !strings.Contains(hs.Detail, "last handshake") {
+		t.Fatalf("handshake time missing from detail: %q", hs.Detail)
 	}
 }
 

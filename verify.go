@@ -1051,7 +1051,7 @@ func verifyEdgeRejectsUnknown(wsURL string, macPub ed25519.PublicKey) (string, s
 // has no server-ping verb, and none was added).
 func levelCVerdict(st AdminStatus) verifyCheck {
 	name := "Physical iPhone E2EE channel"
-	if st.E2EEClients == 0 {
+	if st.E2EEClients <= 0 {
 		return verifyCheck{Name: name, Status: verifyNotTested, Detail: "no phone connected — open " + firstNonEmpty(st.VerifierURL, "https://rc-term.github.io/rc/") + " on your iPhone and connect, then re-run rc verify"}
 	}
 	detail := fmt.Sprintf("%d authenticated client(s) connected", st.E2EEClients)
@@ -1059,14 +1059,14 @@ func levelCVerdict(st AdminStatus) verifyCheck {
 		detail += " (last handshake " + formatAgo(parseStatusTime(st.LastE2EEHandshake), time.Now()) + ")"
 	}
 	switch {
-	case st.E2EEBidirectional:
-		return verifyCheck{Name: name, Status: verifyPass, Detail: detail + "; inbound frames AEAD-verified, outbound encrypted by daemon on this connection since handshake (confirm display on phone)"}
+	case st.E2EEBidirectional && st.E2EEFramesIn > 0 && st.E2EEFramesOut > 0:
+		return verifyCheck{Name: name, Status: verifyPass, Detail: detail + "; inbound frames AEAD-verified, outbound encrypted by daemon on at least one live connection (confirm display on phone)"}
 	case st.E2EEFramesIn > 0:
-		return verifyCheck{Name: name, Status: verifyObserved, Detail: detail + "; inbound encrypted frames only, no server response on that connection yet — re-run rc verify"}
+		return verifyCheck{Name: name, Status: verifyObserved, Detail: detail + "; inbound encrypted frames only, no outbound encrypted response counted yet — re-run rc verify"}
 	case st.E2EEFramesOut > 0:
 		return verifyCheck{Name: name, Status: verifyObserved, Detail: detail + "; outbound encrypted frames only — interact in the app, then re-run rc verify"}
 	default:
-		return verifyCheck{Name: name, Status: verifyObserved, Detail: detail + "; connected, no post-handshake encrypted traffic yet — interact in the app, then re-run rc verify"}
+		return verifyCheck{Name: name, Status: verifyObserved, Detail: detail + "; connected, no post-ready encrypted traffic yet — interact in the app, then re-run rc verify"}
 	}
 }
 
