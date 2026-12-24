@@ -232,9 +232,26 @@ var (
 // keeper PID start-token still matches (PID-reuse safe). Stale or
 // malformed entries are skipped, never acted on.
 func discoverSessions(runDir string) []discoveredSession {
+	out, _ := discoverSessionsCore(runDir, false)
+	return out
+}
+
+// discoverSessionsStrict is discoverSessions for destructive
+// preflights (uninstall --purge): a missing runDir means zero
+// sessions, but any unreadable entry or invalid SID metadata is
+// an error — purge must fail closed rather than treat
+// undiscovered keepers as absent.
+func discoverSessionsStrict(runDir string) ([]discoveredSession, error) {
+	return discoverSessionsCore(runDir, true)
+}
+
+func discoverSessionsCore(runDir string, strict bool) ([]discoveredSession, error) {
 	entries, err := os.ReadDir(runDir)
 	if err != nil {
-		return nil
+		if strict && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read run dir: %w", err)
+		}
+		return nil, nil
 	}
 	var out []discoveredSession
 	for _, e := range entries {
@@ -245,6 +262,9 @@ func discoverSessions(runDir string) []discoveredSession {
 		dir := filepath.Join(runDir, name)
 		meta, ok := readVerifiedMeta(dir, name)
 		if !ok {
+			if strict {
+				return nil, fmt.Errorf("invalid or unverifiable session entry %s", name)
+			}
 			continue
 		}
 		out = append(out, discoveredSession{
@@ -253,7 +273,7 @@ func discoverSessions(runDir string) []discoveredSession {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Meta.Name < out[j].Meta.Name })
-	return out
+	return out, nil
 }
 
 func readVerifiedMeta(dir, sid string) (sessionMeta, bool) {

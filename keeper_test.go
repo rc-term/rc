@@ -503,15 +503,19 @@ func TestKeeperInputQueueFullRefused(t *testing.T) {
 
 // Regression (L7): RC_* variables never reach the managed child.
 func TestFilterKeeperEnvStripsRC(t *testing.T) {
-	got := filterKeeperEnv([]string{"RC_HOME=/secret", "RC_TOKEN=x", "TMUX=/tmp/x", "PATH=/bin", "TERM=xterm"})
-	for _, kv := range got {
-		if strings.HasPrefix(kv, "RC_") || strings.HasPrefix(kv, "TMUX") {
-			t.Fatalf("leaked into child env: %q", kv)
+	got := filterKeeperEnv([]string{"RC_HOME=/run/rc", "RC_BIN_DIR=/run/bin", "RC_TOKEN=x", "TMUX=/tmp/x", "PATH=/bin", "TERM=xterm"})
+	joined := strings.Join(got, "\n")
+	// Instance selectors are preserved so a nested rc stays in
+	// this instance instead of falling back to the default home.
+	for _, want := range []string{"RC_HOME=/run/rc", "RC_BIN_DIR=/run/bin", "PATH=/bin", "TERM=xterm"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("kept var %q missing: %v", want, got)
 		}
 	}
-	joined := strings.Join(got, "\n")
-	if !strings.Contains(joined, "PATH=/bin") || !strings.Contains(joined, "TERM=xterm") {
-		t.Fatalf("kept vars missing: %v", got)
+	for _, bad := range []string{"RC_TOKEN", "TMUX"} {
+		if strings.Contains(joined, bad+"=") {
+			t.Fatalf("leaked into child env: %q in %v", bad, got)
+		}
 	}
 }
 

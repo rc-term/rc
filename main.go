@@ -253,6 +253,10 @@ func cmdInstall(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: install takes no arguments\n")
 		return 2
 	}
+	if !isDefaultInstance(paths) {
+		fmt.Fprintf(stderr, "rc: install manages the default installation only (data dir %s is not the default ~/.rc); unset RC_HOME to install, or use 'rc on'/'rc run' for isolated instances\n", paths.DataDir)
+		return 1
+	}
 	if err := defaultLaunchd(paths).Install(); err != nil {
 		fmt.Fprintf(stderr, "rc: install failed: %v\n", err)
 		return 1
@@ -292,12 +296,23 @@ func cmdUninstall(paths Paths, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+	if !isDefaultInstance(paths) {
+		fmt.Fprintf(stderr, "rc: uninstall manages the default installation only (data dir %s is not the default ~/.rc); unset RC_HOME to uninstall, or delete the isolated data dir manually\n", paths.DataDir)
+		return 1
+	}
 	if purge {
 		// Purging deletes the data dir, which for keepers means
 		// their runtime sockets/metadata. Refuse while any verified
-		// keeper session exists (discoverSessions already rejects
-		// stale/reused-pid metadata via the start-token check).
-		if live := discoverSessions(paths.RunDir); len(live) > 0 {
+		// keeper session exists (discovery already rejects
+		// stale/reused-pid metadata via the start-token check),
+		// and fail closed when session state cannot be verified
+		// at all instead of treating undiscovered keepers as gone.
+		live, derr := discoverSessionsStrict(paths.RunDir)
+		if derr != nil {
+			fmt.Fprintf(stderr, "rc: refusing --purge: cannot verify keeper sessions (%v); stop keepers manually or remove the entry, then retry\n", derr)
+			return 1
+		}
+		if len(live) > 0 {
 			fmt.Fprintf(stderr, "rc: refusing --purge: %d keeper session(s) still exist; stop them first ('rc ls', then 'rc stop <name>')\n", len(live))
 			return 1
 		}
@@ -317,7 +332,14 @@ func cmdUninstall(paths Paths, args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdStart(paths Paths, stdout, stderr io.Writer) int {
-	if err := defaultLaunchd(paths).Start(); err != nil {
+	if !useLaunchdForDaemon(paths) {
+		// Isolated instance (or no launchd agent installed):
+		// start the daemon directly, never via the global label.
+		if err := ensureDaemonStarted(paths, stdout); err != nil {
+			fmt.Fprintf(stderr, "rc: start failed: %v\n", err)
+			return 1
+		}
+	} else if err := defaultLaunchd(paths).Start(); err != nil {
 		fmt.Fprintf(stderr, "rc: start failed: %v\n", err)
 		return 1
 	}
@@ -330,32 +352,32 @@ func cmdStart(paths Paths, stdout, stderr io.Writer) int {
 }
 
 // stopIsolatedDaemon stops the daemon of an isolated RC_HOME via
-// its own admin socket. The launchd label is global (it always
-// manages the DEFAULT ~/.rc daemon), so launchd stop/restart must
-// never run under an RC_HOME override — that would kill the live
-// production daemon. The PID comes from the isolated socket's own
-// /admin/status (private dir, same user), and our own PID is
-// refused outright.
+// its authenticated /admin/shutdown RPC: the daemon stops itself,
+// so no PID from a socket or record is ever signalled. The
+// launchd label is global (it always manages the DEFAULT ~/.rc
+// daemon), so launchd stop/restart must never run under an
+// RC_HOME override — that would kill the live production daemon.
 func stopIsolatedDaemon(paths Paths, requireRunning bool) error {
 	client, err := newAdminClient(paths)
 	if err != nil {
-		if requireRunning {
-			return fmt.Errorf("daemon not running for this data dir: %w", err)
+		// errDaemonNotRunning (socket absent) is the only
+		// benign absence; other construction errors fail closed.
+		if !requireRunning && errors.Is(err, errDaemonNotRunning) {
+			return nil
 		}
-		return nil
+		return fmt.Errorf("daemon not running for this data dir: %w", err)
 	}
-	var st AdminStatus
-	if err := client.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
-		if requireRunning {
-			return fmt.Errorf("daemon not running for this data dir: %w", err)
+	var resp struct {
+		Stopping bool `json:"stopping"`
+	}
+	if err := client.do(http.MethodPost, "/admin/shutdown", struct{}{}, &resp); err != nil {
+		if !requireRunning && strings.Contains(err.Error(), "daemon unreachable") {
+			return nil // died between connect and request: already gone
 		}
-		return nil
-	}
-	if st.PID <= 0 || st.PID == os.Getpid() {
-		return fmt.Errorf("refusing to signal pid %d reported by admin status", st.PID)
-	}
-	if err := syscall.Kill(st.PID, syscall.SIGTERM); err != nil {
-		return fmt.Errorf("stop daemon pid %d: %w", st.PID, err)
+		if strings.Contains(err.Error(), "version mismatch") || strings.Contains(err.Error(), "older rc build") {
+			return fmt.Errorf("daemon for this data dir runs an older rc build without a safe shutdown RPC: stop that daemon process manually (confirm its pid and data dir first), then re-run: %w", err)
+		}
+		return fmt.Errorf("stop daemon for this data dir: %w", err)
 	}
 	return waitForDaemonGone(paths, 6*time.Second)
 }
@@ -860,8 +882,36 @@ func cmdBundle(paths Paths, args []string, stdout, stderr io.Writer) int {
 // used to start the daemon: only for the default data dir (no
 // RC_HOME override), where the global plist actually manages
 // this instance's daemon.
+// canonicalDir resolves symlinks when the path exists, else
+// returns the absolute cleaned path.
+func canonicalDir(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+func canonicalDataDir(paths Paths) string {
+	return canonicalDir(paths.DataDir)
+}
+
+// isDefaultInstance reports whether paths.DataDir is the user's
+// default ~/.rc instance (RC_HOME unset or explicitly set to it,
+// symlink aliases resolved). Only the default instance may be
+// managed through the global launchd label / installation paths.
+func isDefaultInstance(paths Paths) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	return canonicalDataDir(paths) == canonicalDir(filepath.Join(home, ".rc"))
+}
+
 func useLaunchdForDaemon(paths Paths) bool {
-	if os.Getenv("RC_HOME") != "" {
+	if !isDefaultInstance(paths) {
 		return false
 	}
 	_, err := os.Stat(paths.Plist)

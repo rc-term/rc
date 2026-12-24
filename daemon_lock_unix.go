@@ -17,9 +17,18 @@ type daemonLock struct {
 
 func acquireDaemonLock(dataDir string) (*daemonLock, error) {
 	path := filepath.Join(dataDir, "daemon.lock")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	// O_NOFOLLOW: a planted symlink at the lock path must fail
+	// closed, never redirect flock/chmod onto a foreign file.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ELOOP}
 	}
 	if err := f.Chmod(0o600); err != nil {
 		f.Close()
@@ -55,7 +64,7 @@ func daemonLockHeld(dataDir string) (bool, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false, errors.New("unsafe daemon lock file")
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return false, err
 	}

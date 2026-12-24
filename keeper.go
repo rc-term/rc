@@ -362,10 +362,16 @@ func filterKeeperEnv(env []string) []string {
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(key, "RC_") {
-			// Never leak RC's own configuration (RC_HOME etc.)
-			// into the managed CLI: a nested rc there would
-			// silently target the wrong runtime directory.
-			continue
+			// Strip RC's own configuration overrides from the
+			// managed CLI environment — EXCEPT the instance
+			// selectors RC_HOME/RC_BIN_DIR. Dropping RC_HOME
+			// made a nested rc silently fall back to the
+			// DEFAULT ~/.rc instance (wrong-home writes);
+			// preserving the selectors keeps nested rc inside
+			// this managed CLI's own instance.
+			if key != "RC_HOME" && key != "RC_BIN_DIR" {
+				continue
+			}
 		}
 		switch key {
 		case "TMUX", "TMUX_PANE", "TMUX_TMPDIR":
@@ -1049,7 +1055,7 @@ func (k *keeper) shutdown() {
 		}
 		_ = os.Remove(filepath.Join(k.dir, socketFileName()))
 		close(k.exited)
-		_ = os.RemoveAll(k.dir)
+		removeOwnSessionDir(k.dir, k.meta.SID)
 	})
 }
 
@@ -1524,23 +1530,41 @@ func (k *keeper) writeMetaErr(force bool) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(k.dir, ".meta.tmp")
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// Unique temp file (O_EXCL, 0600): a fixed-name temp in the
+	// session dir could be pre-planted as a symlink to a foreign
+	// file that rename would then replace.
+	f, err := os.CreateTemp(k.dir, ".meta-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	if _, err := f.Write(data); err != nil {
 		f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
-	_ = f.Chmod(0o600)
 	_ = f.Sync()
 	f.Close()
 	if err := os.Rename(tmp, filepath.Join(k.dir, metaFileName())); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	k.metaLastWrite = now
 	return nil
+}
+
+// removeOwnSessionDir recursively removes dir only when it is
+// still the SID-named, non-symlink directory this process
+// created (fail closed on any substitution).
+func removeOwnSessionDir(dir, sid string) {
+	if sid == "" || filepath.Base(dir) != sid || !keeperSIDRe.MatchString(sid) {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	_ = os.RemoveAll(dir)
 }
 
 // ---- launcher (rc run side) ----
@@ -1577,7 +1601,7 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 		return discoveredSession{}, errors.New("could not allocate session id")
 	}
 	lc.SID = sid
-	cleanupDir := func() { _ = os.RemoveAll(dir) }
+	cleanupDir := func() { removeOwnSessionDir(dir, sid) }
 	launchPath := filepath.Join(dir, launchFileName())
 	f, err := os.OpenFile(launchPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {

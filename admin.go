@@ -430,6 +430,25 @@ func (d *Daemon) adminHandler() http.Handler {
 			}
 			d.logger.Printf("remote access off: revoked %d devices, cleared %d shares, direct exposure disabled", devices, shares)
 			writeJSON(w, http.StatusOK, AdminOffResponse{Devices: devices, Shares: shares})
+		case "/admin/shutdown":
+			// Instance-specific graceful shutdown over the
+			// private admin socket: the daemon stops ITSELF, so
+			// isolated `rc stop`/`rc restart` never signal a PID
+			// merely reported by a socket or record.
+			if r.Method != http.MethodPost {
+				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})
+				return
+			}
+			var req struct{}
+			if err := decodeAdminBody(r, &req); err != nil {
+				writeAdminError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"stopping": true})
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				_ = d.Stop(context.Background())
+			}()
 		case "/admin/pair":
 			if r.Method != http.MethodPost {
 				writeAdminError(w, &adminError{http.StatusMethodNotAllowed, "method not allowed"})

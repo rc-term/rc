@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -293,21 +295,40 @@ func TestCmdOffDaemonDownIdempotent(t *testing.T) {
 	}
 }
 
-// The launchd branch must never be selected under RC_HOME override.
+// Launchd is only ever selected for the canonical default
+// instance (data dir equal to the default for this HOME) with a
+// plist present. Any other RC_HOME — or any non-default dir —
+// must never select the global launchd label.
 func TestUseLaunchdForDaemonRC_HOME(t *testing.T) {
-	dir := shortTempDir(t)
-	plist := filepath.Join(dir, "dev.rc.daemon.plist")
+	home := shortTempDir(t)
+	dataDir := filepath.Join(home, ".rc")
+	plist := filepath.Join(home, "Library", "LaunchAgents", "dev.rc.daemon.plist")
+	if err := os.MkdirAll(filepath.Dir(plist), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(plist, []byte("<plist/>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	paths := Paths{Plist: plist, DataDir: dir}
-	t.Setenv("RC_HOME", dir)
+	t.Setenv("HOME", home)
+	// RC_HOME pointing elsewhere => real callers derive DataDir
+	// from it, so the non-default instance case has that DataDir.
+	paths := Paths{Plist: plist, DataDir: filepath.Join(home, "elsewhere")}
+	t.Setenv("RC_HOME", paths.DataDir)
 	if useLaunchdForDaemon(paths) {
-		t.Fatal("launchd selected under RC_HOME override (would kickstart the default daemon)")
+		t.Fatal("launchd selected for a non-default instance")
+	}
+	paths.DataDir = dataDir
+	t.Setenv("RC_HOME", dataDir)
+	if !useLaunchdForDaemon(paths) {
+		t.Fatal("launchd not selected for the canonical default instance with plist")
 	}
 	t.Setenv("RC_HOME", "")
 	if !useLaunchdForDaemon(paths) {
-		t.Fatal("launchd not selected for default dir with plist present")
+		t.Fatal("launchd not selected for the default instance without RC_HOME")
+	}
+	paths.DataDir = filepath.Join(home, "nowhere")
+	if useLaunchdForDaemon(paths) {
+		t.Fatal("launchd selected for a non-canonical data dir")
 	}
 }
 
@@ -1136,22 +1157,163 @@ func TestStopIsolatedDaemonNoDaemonModes(t *testing.T) {
 	}
 }
 
-// Regression: isolated `rc stop` must never stop the launchd
-// daemon (global label) and must refuse to signal our own pid
-// (in-process test daemon reports the test binary's pid).
-func TestDaemonStopIsolatedRefusesOwnPid(t *testing.T) {
-	e := newFakeTestEnv(t)
+// Fake admin socket for isolated-stop regression tests: status
+// reports an arbitrary (foreign) PID; shutdown may or may not
+// exist. Isolated stop must use the RPC and never signal PID.
+func serveFakeAdmin(t *testing.T, paths Paths, shutdownOK bool, statusPID int, hits *atomic.Int32) {
+	t.Helper()
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(paths.Socket, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RC-Version", Version)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"pid": statusPID, "version": Version})
+	})
+	mux.HandleFunc("/admin/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("X-RC-Version", Version)
+		w.Header().Set("Content-Type", "application/json")
+		if !shutdownOK {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "not found"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"stopping": true})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+}
+
+func startDummySleep(t *testing.T) *exec.Cmd {
+	t.Helper()
+	bin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep binary not available")
+	}
+	c := exec.Command(bin, "60")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = c.Process.Kill()
+		_ = c.Wait()
+	})
+	return c
+}
+
+// Isolated stop goes through /admin/shutdown RPC: a foreign PID
+// in status is never signalled, and the launchd label is never
+// touched under RC_HOME.
+func TestDaemonStopIsolatedUsesShutdownRPC(t *testing.T) {
+	dummy := startDummySleep(t)
 	paths := testDaemonPaths(t)
 	t.Setenv("RC_HOME", paths.DataDir)
-	_ = startTestDaemon(t, e, paths, testDaemonConfig(freeTCPPort(t)))
+	var hits atomic.Int32
+	serveFakeAdmin(t, paths, true, dummy.Process.Pid, &hits)
+	var out, errOut bytes.Buffer
+	if code := cmdDaemonStop(paths, &out, &errOut); code != 0 {
+		t.Fatalf("isolated stop code=%d err=%q out=%q", code, errOut.String(), out.String())
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("shutdown RPC hits=%d, want 1", hits.Load())
+	}
+	if !pidAlive(dummy.Process.Pid) {
+		t.Fatal("foreign pid from status was signalled by isolated stop")
+	}
+}
+
+// Without a shutdown endpoint (older build), isolated stop must
+// fail closed: error out and signal nothing.
+func TestDaemonStopIsolatedNoShutdownEndpointFailsClosed(t *testing.T) {
+	dummy := startDummySleep(t)
+	paths := testDaemonPaths(t)
+	t.Setenv("RC_HOME", paths.DataDir)
+	var hits atomic.Int32
+	serveFakeAdmin(t, paths, false, dummy.Process.Pid, &hits)
 	var out, errOut bytes.Buffer
 	if code := cmdDaemonStop(paths, &out, &errOut); code != 1 {
-		t.Fatalf("isolated stop code=%d, want 1 (refusal) out=%q err=%q", code, out.String(), errOut.String())
+		t.Fatalf("isolated stop code=%d, want 1 out=%q err=%q", code, out.String(), errOut.String())
 	}
-	if !strings.Contains(errOut.String(), "refusing to signal") {
-		t.Fatalf("err=%q, want refusal", errOut.String())
+	if !pidAlive(dummy.Process.Pid) {
+		t.Fatal("foreign pid was signalled despite missing shutdown endpoint")
 	}
-	if _, ok := fetchDashStatus(paths); !ok {
-		t.Fatal("daemon must still be reachable after refused stop")
+}
+
+// Install/uninstall under an isolated RC_HOME must refuse before
+// writing anything: they manage only the default installation.
+func TestInstallUninstallRefuseIsolatedInstance(t *testing.T) {
+	paths := testDaemonPaths(t)
+	paths.BinDir = filepath.Join(paths.DataDir, "bin")
+	paths.Plist = filepath.Join(paths.DataDir, "dev.rc.daemon.plist")
+	t.Setenv("RC_HOME", paths.DataDir)
+	var out, errOut bytes.Buffer
+	if code := cmdInstall(paths, nil, &out, &errOut); code != 1 {
+		t.Fatalf("isolated install code=%d, want 1 out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(paths.BinDir, "rc")); !os.IsNotExist(err) {
+		t.Fatal("isolated install wrote a binary")
+	}
+	if code := cmdUninstall(paths, nil, &out, &errOut); code != 1 {
+		t.Fatalf("isolated uninstall code=%d, want 1 out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+// A symlinked daemon.lock must fail closed and never be followed.
+func TestAcquireDaemonLockRejectsSymlink(t *testing.T) {
+	dir := shortTempDir(t)
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dir, "daemon.lock")); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquireDaemonLock(dir)
+	if err == nil {
+		lock.Close()
+		t.Fatal("symlinked lock path accepted")
+	}
+	b, _ := os.ReadFile(victim)
+	if string(b) != "keep" {
+		t.Fatalf("victim file modified: %q", b)
+	}
+}
+
+// Strict discovery (purge preflight) fails on invalid entries
+// instead of treating them as absent.
+func TestDiscoverSessionsStrictRejectsInvalidEntry(t *testing.T) {
+	runDir := shortTempDir(t)
+	sid, err := newSessionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(runDir, sid)
+	if err := os.Mkdir(entry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entry, metaFileName()), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := discoverSessionsStrict(runDir); err == nil {
+		t.Fatal("strict discovery accepted invalid entry")
+	}
+	if got := discoverSessions(runDir); len(got) != 0 {
+		t.Fatal("lenient discovery must still skip invalid entries")
+	}
+	if _, err := discoverSessionsStrict(shortTempDir(t)); err != nil {
+		t.Fatalf("empty run dir must be strict-clean: %v", err)
 	}
 }

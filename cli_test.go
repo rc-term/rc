@@ -566,8 +566,16 @@ func TestPairQRCodeMissing(t *testing.T) {
 // exists, since purging would delete its runtime socket/metadata
 // out from under a running child.
 func TestUninstallPurgeRefusedWithLiveKeeper(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
+	// Shape paths as the default instance ($HOME/.rc) so the
+	// purge preflight itself is exercised; isolated instances
+	// are refused earlier by cmdUninstall.
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".rc")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	paths := Paths{

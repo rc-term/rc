@@ -259,13 +259,8 @@ func TestTunnelOrphanCleanupOnDaemonStart(t *testing.T) {
 		t.Fatal("no start token for orphan")
 	}
 
-	paths := testDaemonPaths(t)
-	st := tunnelState{PID: orphanPID, Token: token, Bin: bin, Config: "x", StartedAt: 1}
-	b, _ := json.Marshal(st)
-	if err := os.WriteFile(filepath.Join(paths.DataDir, "tunnel.json"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
 	cfg.PublicURL = "https://rc.example.com"
 	cfg.TunnelMode = "managed"
@@ -275,11 +270,71 @@ func TestTunnelOrphanCleanupOnDaemonStart(t *testing.T) {
 	cfg.VerifierURL = "https://verify.example"
 	cfg.RequirePoP = true
 	cfg.MaxDevices = 1
+	// Orphan record belonging to THIS instance: home + config
+	// match the daemon that will start (ownership requirement).
+	st := tunnelState{PID: orphanPID, Token: token, Bin: bin, Config: cfg.TunnelConfig, StartedAt: 1, Home: canonicalDataDir(paths)}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(paths.DataDir, "tunnel.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	d := startTestDaemon(t, e, paths, cfg)
 	_ = d
 	waitFor(t, 5*time.Second, func() bool { return !pidAlive(orphanPID) }, "orphan tunnel reaped at daemon start")
 	if _, err := os.Stat(filepath.Join(paths.DataDir, "tunnel.json")); !os.IsNotExist(err) {
 		t.Fatal("orphan state file not removed")
+	}
+}
+
+// A tunnel record copied from another instance (home mismatch)
+// must never authorize signalling: the recorded process —
+// possibly another instance's live connector — stays untouched.
+func TestTunnelOrphanCopiedRecordNotSignalled(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	orphan := exec.Command(bin, "tunnel", "--config", filepath.Join(dir, "x.yml"), "run")
+	if err := orphan.Start(); err != nil {
+		t.Fatal(err)
+	}
+	orphanPID := orphan.Process.Pid
+	reaped := make(chan struct{})
+	go func() {
+		_ = orphan.Wait()
+		close(reaped)
+	}()
+	t.Cleanup(func() {
+		_ = orphan.Process.Kill()
+		select {
+		case <-reaped:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	token := pidStartToken(orphanPID)
+	if token == 0 {
+		t.Fatal("no start token for orphan")
+	}
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.TunnelMode = "managed"
+	cfg.CloudflaredPath = bin
+	cfg.TunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
+	cfg.E2EEListen = "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	cfg.VerifierURL = "https://verify.example"
+	cfg.RequirePoP = true
+	cfg.MaxDevices = 1
+	st := tunnelState{PID: orphanPID, Token: token, Bin: bin, Config: cfg.TunnelConfig, StartedAt: 1,
+		Home: canonicalDir(filepath.Join(paths.DataDir, "copied-from-elsewhere"))}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(paths.DataDir, "tunnel.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = startTestDaemon(t, e, paths, cfg)
+	time.Sleep(1200 * time.Millisecond)
+	if !pidAlive(orphanPID) {
+		t.Fatal("copied tunnel record authorized signalling a foreign-home pid")
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, "tunnel.json")); err != nil {
+		t.Fatal("copied record must be retained for manual inspection")
 	}
 }
 

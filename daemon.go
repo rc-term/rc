@@ -647,7 +647,7 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 				d.setExposureLocked(false, 0, false)
 			}
 			if d.tunnel == mt && mt.gen == gen {
-				dead = d.takeTunnelLocked()
+				dead = d.peekTunnelLocked()
 			}
 			d.mu.Unlock()
 			if dead != nil {
@@ -655,7 +655,9 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 				if d.ctx != nil && d.ctx.Err() != nil {
 					grace = 2 * time.Second
 				}
-				d.stopTunnel(dead, grace)
+				if serr := d.stopTunnel(dead, grace); serr != nil {
+					d.logger.Printf("tunnel rollback stop incomplete: %v", serr)
+				}
 			}
 			return rerr
 		}
@@ -679,10 +681,12 @@ func (d *Daemon) disableIfGen(gen uint64) {
 		return
 	}
 	d.setExposureLocked(false, 0, false)
-	mt := d.takeTunnelLocked()
+	mt := d.peekTunnelLocked()
 	d.mu.Unlock()
 	if mt != nil {
-		d.stopTunnel(mt, tunnelStopGrace)
+		if err := d.stopTunnel(mt, tunnelStopGrace); err != nil {
+			d.logger.Printf("tunnel stop on ttl expiry incomplete: %v", err)
+		}
 	}
 	d.logger.Printf("remote exposure auto-disabled (ttl expired)")
 }
@@ -698,11 +702,13 @@ func (d *Daemon) emergencyOff() (int, int, error) {
 	if d.exposeGate != nil {
 		d.setExposureLocked(false, 0, false)
 	}
-	mt := d.takeTunnelLocked()
+	mt := d.peekTunnelLocked()
 	devices, shares, err := d.web.Off()
 	d.mu.Unlock()
 	if mt != nil {
-		d.stopTunnel(mt, tunnelStopGrace)
+		if terr := d.stopTunnel(mt, tunnelStopGrace); terr != nil && err == nil {
+			err = terr
+		}
 	}
 	return devices, shares, err
 }
@@ -1062,10 +1068,12 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		}
 		d.tunnelOpMu.Lock()
 		d.mu.Lock()
-		mt := d.takeTunnelLocked()
+		mt := d.peekTunnelLocked()
 		d.mu.Unlock()
 		if mt != nil {
-			d.stopTunnel(mt, 2*time.Second)
+			if err := d.stopTunnel(mt, 2*time.Second); err != nil {
+				d.logger.Printf("tunnel stop during shutdown incomplete: %v", err)
+			}
 		}
 		d.tunnelOpMu.Unlock()
 

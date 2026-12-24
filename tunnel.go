@@ -41,6 +41,11 @@ type tunnelState struct {
 	Bin       string `json:"bin"`
 	Config    string `json:"config"`
 	StartedAt int64  `json:"started_at"`
+	// Home is the canonical data dir of the supervising daemon
+	// instance. Orphan cleanup requires it to match the current
+	// instance: a copied record (home/config mismatch) never
+	// authorizes signalling the recorded PID.
+	Home string `json:"home"`
 }
 
 type managedTunnel struct {
@@ -368,6 +373,7 @@ func (d *Daemon) writeTunnelStateLocked(mt *managedTunnel, bin string) error {
 		Bin:       bin,
 		Config:    d.cfg.TunnelConfig,
 		StartedAt: time.Now().UnixMilli(),
+		Home:      canonicalDataDir(d.paths),
 	}
 	b, err := json.Marshal(st)
 	if err != nil {
@@ -553,26 +559,45 @@ func (d *Daemon) probePublicURLAsync() {
 	d.logger.Printf("tunnel: public URL probe OK (manifest hash matches)")
 }
 
+// peekTunnelLocked returns the current tunnel handle without
+// clearing it; stopTunnel clears the handle only after the
+// process is verified dead.
+func (d *Daemon) peekTunnelLocked() *managedTunnel {
+	return d.tunnel
+}
+
+func (d *Daemon) clearTunnelHandle(mt *managedTunnel) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tunnel == mt {
+		d.tunnel = nil
+	}
+}
+
 // stopTunnel terminates exactly the recorded process after
 // verifying its start token, signalling through the os.Process
 // handle (synchronized with cmd.Wait). grace bounds the
 // SIGTERM→SIGKILL escalation. Safe without d.mu held; callers
-// serialize transitions through tunnelOpMu.
-func (d *Daemon) stopTunnel(mt *managedTunnel, grace time.Duration) {
+// serialize transitions through tunnelOpMu. Returns an error
+// (and retains the handle + state file) whenever the process
+// could not be verified stopped — callers must not report
+// success in that case.
+func (d *Daemon) stopTunnel(mt *managedTunnel, grace time.Duration) error {
 	d.tunnelReady.Store(false)
 	if mt == nil {
-		return
+		return nil
 	}
 	if !mt.alive() {
 		d.clearTunnelState(mt.pid, mt.token)
-		return
+		d.clearTunnelHandle(mt)
+		return nil
 	}
-	if mt.token == 0 || pidStartToken(mt.pid) != mt.token {
-		d.logger.Printf("tunnel: pid %d identity changed; not signalling", mt.pid)
-		d.clearTunnelState(mt.pid, mt.token)
-		return
+	supervised := mt.cmd != nil && mt.cmd.Process != nil
+	if !supervised && (mt.token == 0 || pidStartToken(mt.pid) != mt.token) {
+		d.logger.Printf("tunnel: pid %d identity unconfirmed (token mismatch); NOT signalling — process may still be running; stop it manually if it is rc-managed cloudflared", mt.pid)
+		return fmt.Errorf("managed tunnel pid %d identity unconfirmed; not signalled", mt.pid)
 	}
-	if mt.cmd != nil && mt.cmd.Process != nil {
+	if supervised {
 		_ = mt.cmd.Process.Signal(syscall.SIGTERM)
 	} else {
 		_ = syscall.Kill(mt.pid, syscall.SIGTERM)
@@ -580,8 +605,8 @@ func (d *Daemon) stopTunnel(mt *managedTunnel, grace time.Duration) {
 	select {
 	case <-mt.done:
 	case <-time.After(grace):
-		if pidStartToken(mt.pid) == mt.token {
-			if mt.cmd != nil && mt.cmd.Process != nil {
+		if supervised || pidStartToken(mt.pid) == mt.token {
+			if supervised {
 				_ = mt.cmd.Process.Signal(syscall.SIGKILL)
 			} else {
 				_ = syscall.Kill(mt.pid, syscall.SIGKILL)
@@ -594,10 +619,12 @@ func (d *Daemon) stopTunnel(mt *managedTunnel, grace time.Duration) {
 	}
 	if !mt.alive() {
 		d.clearTunnelState(mt.pid, mt.token)
-	} else {
-		d.logger.Printf("tunnel: pid %d still alive after stop escalation; state file retained for orphan cleanup", mt.pid)
+		d.clearTunnelHandle(mt)
+		d.logger.Printf("managed tunnel stopped (pid %d)", mt.pid)
+		return nil
 	}
-	d.logger.Printf("managed tunnel stopped (pid %d)", mt.pid)
+	d.logger.Printf("tunnel: pid %d still alive after stop escalation; state file retained for orphan cleanup", mt.pid)
+	return fmt.Errorf("managed tunnel pid %d still alive after stop escalation", mt.pid)
 }
 
 // tunnelRunning reports whether a managed tunnel child is alive.
@@ -720,6 +747,18 @@ func (d *Daemon) cleanupOrphanTunnel() {
 	exe, err := pidExecutablePath(st.PID)
 	if err != nil || !sameExecutablePath(exe, st.Bin) {
 		d.logger.Printf("tunnel: orphan pid %d identity unconfirmed (exe %q vs recorded %q); NOT signalling. If it is a leftover rc-managed cloudflared, stop it manually and delete %s", st.PID, exe, st.Bin, path)
+		return
+	}
+	// Instance ownership: PID+token+exe only prove the recorded
+	// process is the same one that started earlier — not that it
+	// is orphaned or belongs to THIS instance. A record copied
+	// from another home (backup/restore, second instance) must
+	// never authorize signalling: require the recorded home and
+	// tunnel config to match this daemon's, fail closed otherwise
+	// (legacy records without Home included).
+	if st.Home == "" || canonicalDir(st.Home) != canonicalDataDir(d.paths) ||
+		canonicalDir(st.Config) != canonicalDir(d.cfg.TunnelConfig) {
+		d.logger.Printf("tunnel: orphan record in %s does not belong to this instance (home/config mismatch); NOT signalling pid %d — if it is a leftover rc-managed cloudflared, stop it manually and delete the record", path, st.PID)
 		return
 	}
 	d.logger.Printf("tunnel: stopping orphaned cloudflared pid %d from a previous daemon", st.PID)
