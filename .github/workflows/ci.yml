@@ -1,10 +1,12 @@
 name: CI
 
 # Fast but safe: formatting/deps/vet/build/tests, the race detector,
-# and govulncheck run as parallel jobs so wall-clock stays low while
-# every regression tied to past critical/high findings (E2EE nonce
-# serialization, relay pinning, revocation linearization, keeper
-# isolation, tunnel lifecycle) is exercised by the full suite.
+# govulncheck, and the black-box PTY onboarding gate run as parallel
+# jobs so wall-clock stays low while every regression tied to past
+# critical/high findings (E2EE nonce serialization, relay pinning,
+# revocation linearization, keeper isolation, tunnel lifecycle, and
+# the dashboard/setup/attach/remote user journey in isolated
+# RC_HOMEs) is exercised by the full suite.
 
 on:
   push:
@@ -51,6 +53,24 @@ jobs:
           cache: true
       - name: Test with race detector
         run: go test -race -timeout 14m ./...
+
+  blackbox:
+    name: black-box PTY onboarding
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build rc
+        run: CGO_ENABLED=0 go build -trimpath -buildvcs=false -o rc .
+      - name: Black-box PTY onboarding harness (isolated RC_HOMEs)
+        run: RC_BIN=${{ github.workspace }}/rc python3 tools/blackbox_pty_test.py
 
   vuln:
     name: govulncheck

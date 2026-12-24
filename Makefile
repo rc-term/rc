@@ -4,7 +4,7 @@ BIN ?= rc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test race vet fmt fmt-check deps-check check coverage fuzz browser-test install uninstall start stop restart status doctor pair run clean
+.PHONY: help build test race vet fmt fmt-check deps-check check coverage fuzz browser-test blackbox-test install uninstall start stop restart status doctor pair run clean
 
 help: ## Show available targets
 	@printf 'rc — common commands\n\n'
@@ -58,6 +58,10 @@ fuzz: ## Bounded fuzz runs
 
 browser-test: ## Optional dev-only Chrome/CDP ANSI regression test (python3 stdlib + local Chrome; not part of check)
 	python3 tools/ansi_browser_test.py
+
+blackbox-test: ## Black-box PTY onboarding gate: dashboard/setup/attach/remote journey in isolated RC_HOMEs (CI job `blackbox`; ~5 min)
+	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -o rc .
+	RC_BIN=$(CURDIR)/rc python3 tools/blackbox_pty_test.py
 
 deps-check: ## Fail if the Go module set differs from the pinned allowlist
 	@actual=$$( { echo rc; grep -E 'v[0-9]+\.[0-9]+' go.mod | sed -E 's/^[[:space:]]*(require[[:space:]]+)?//; s/[[:space:]]*\/\/.*$$//' | awk '{print $$1, $$2}'; } | sort ); \

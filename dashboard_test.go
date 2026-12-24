@@ -1109,6 +1109,33 @@ func TestSetupResultSeedsDashboardMessage(t *testing.T) {
 	}
 }
 
+// Isolated stop/restart helpers with no daemon running: strict
+// mode errors, lenient (restart) mode is a no-op — and neither
+// path may fall through to the global launchd label even when a
+// plist exists (RC_HOME override always wins).
+func TestStopIsolatedDaemonNoDaemonModes(t *testing.T) {
+	paths := testDaemonPaths(t)
+	paths.Plist = filepath.Join(paths.DataDir, "dev.rc.daemon.plist")
+	t.Setenv("RC_HOME", paths.DataDir)
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Plist, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := stopIsolatedDaemon(paths, false); err != nil {
+		t.Fatalf("lenient stop with no daemon must be nil, got %v", err)
+	}
+	err := stopIsolatedDaemon(paths, true)
+	if err == nil || !strings.Contains(err.Error(), "daemon not running for this data dir") {
+		t.Fatalf("strict stop err=%v, want not-running error", err)
+	}
+	var out, errOut bytes.Buffer
+	if code := cmdDaemonStop(paths, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "daemon not running for this data dir") {
+		t.Fatalf("cmdDaemonStop code=%d err=%q out=%q, want isolated not-running refusal", code, errOut.String(), out.String())
+	}
+}
+
 // Regression: isolated `rc stop` must never stop the launchd
 // daemon (global label) and must refuse to signal our own pid
 // (in-process test daemon reports the test binary's pid).
