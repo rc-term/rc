@@ -1048,8 +1048,8 @@ func cmdRevoke(paths Paths, args []string, stdout, stderr io.Writer) int {
 // free. A live daemon with an unlinked socket still holds the
 // flock, so it reads as present (fail closed, never "already off").
 func daemonAbsent(paths Paths) bool {
-	if _, err := os.Lstat(paths.Socket); err == nil {
-		return false // socket file exists (maybe stale): probe decides
+	if _, err := os.Lstat(paths.Socket); !errors.Is(err, os.ErrNotExist) {
+		return false // socket file exists (maybe stale), or stat error: fail closed
 	}
 	held, err := daemonLockHeld(paths.DataDir)
 	if err != nil {

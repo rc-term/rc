@@ -40,11 +40,13 @@ type AdminStatus struct {
 	Sessions          []AdminSessionStatus `json:"sessions,omitempty"`
 	E2EEClients       int                  `json:"e2ee_clients,omitempty"`
 	LastE2EEHandshake string               `json:"last_e2ee_handshake,omitempty"`
-	// Authenticated E2EE frames since the last handshake
-	// (rc verify Level C bidirectional evidence).
-	E2EEFramesIn  int64 `json:"e2ee_frames_in,omitempty"`
-	E2EEFramesOut int64 `json:"e2ee_frames_out,omitempty"`
-	TunnelReady   bool  `json:"tunnel_ready,omitempty"`
+	// Post-handshake authenticated E2EE frames summed across
+	// live connections, and whether any single connection has
+	// carried frames in both directions (rc verify Level C).
+	E2EEFramesIn      int64 `json:"e2ee_frames_in,omitempty"`
+	E2EEFramesOut     int64 `json:"e2ee_frames_out,omitempty"`
+	E2EEBidirectional bool  `json:"e2ee_bidirectional,omitempty"`
+	TunnelReady       bool  `json:"tunnel_ready,omitempty"`
 }
 
 // AdminSessionStatus is one discovered session's human state for
@@ -117,6 +119,16 @@ func (d *Daemon) status() AdminStatus {
 		until = u.Format(time.RFC3339)
 	}
 	bundleVersion, _ := d.store.BundleVersions()
+	// One E2EE live snapshot for every field below: clients,
+	// handshake time, and frame counts must be mutually
+	// consistent (no torn reads across connect/disconnect).
+	snapClients := 0
+	var snapLastHS time.Time
+	var snapIn, snapOut int64
+	var snapBidir bool
+	if d.e2ee != nil {
+		snapClients, snapLastHS, snapIn, snapOut, snapBidir = d.e2ee.liveSnapshot()
+	}
 	// Per-session human state from discovery metadata plus the web
 	// hub's live subscriber set. Remote means an authenticated
 	// E2EE client is subscribed right now (hub subs only exist
@@ -128,7 +140,7 @@ func (d *Daemon) status() AdminStatus {
 	if d.backend != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if list, err := d.backend.List(ctx); err == nil {
-			e2eeLive := d.e2ee != nil && d.e2ee.authedCount() > 0
+			e2eeLive := snapClients > 0
 			for _, s := range list {
 				if len(sessions) >= 64 {
 					break
@@ -142,16 +154,12 @@ func (d *Daemon) status() AdminStatus {
 		}
 		cancel()
 	}
-	e2eeClients := 0
+	e2eeClients := snapClients
 	lastHandshake := ""
-	var framesIn, framesOut int64
-	if d.e2ee != nil {
-		e2eeClients = d.e2ee.authedCount()
-		if t := d.e2ee.lastHandshakeAt(); !t.IsZero() {
-			lastHandshake = t.Format(time.RFC3339)
-		}
-		framesIn, framesOut = d.e2ee.liveFrameDeltas()
+	if !snapLastHS.IsZero() {
+		lastHandshake = snapLastHS.Format(time.RFC3339)
 	}
+	framesIn, framesOut := snapIn, snapOut
 	return AdminStatus{
 		Version:           Version,
 		PID:               os.Getpid(),
@@ -176,6 +184,7 @@ func (d *Daemon) status() AdminStatus {
 		LastE2EEHandshake: lastHandshake,
 		E2EEFramesIn:      framesIn,
 		E2EEFramesOut:     framesOut,
+		E2EEBidirectional: snapBidir,
 		TunnelReady:       d.tunnelReady.Load() && d.tunnelRunning(),
 	}
 }

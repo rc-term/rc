@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -275,24 +276,20 @@ func TestDashboardKeyParser(t *testing.T) {
 	}
 }
 
-// rc off with no daemon running is an idempotent success.
+// rc off with no daemon running is an idempotent success:
+// a second invocation must also succeed and revoke nothing.
 func TestCmdOffDaemonDownIdempotent(t *testing.T) {
 	paths := testDaemonPaths(t)
-	// Store saves may debounce: wait until the device is on disk.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		rawState, _ := os.ReadFile(paths.State)
-		if strings.Contains(string(rawState), `"phone"`) || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
 	var out, errOut bytes.Buffer
-	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
-		t.Fatalf("cmdOff daemon-down code=%d out=%q err=%q", code, out.String(), errOut.String())
-	}
-	if !strings.Contains(out.String(), "remote access off") {
-		t.Fatalf("cmdOff output=%q", out.String())
+	for i := 0; i < 2; i++ {
+		out.Reset()
+		errOut.Reset()
+		if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
+			t.Fatalf("call %d: cmdOff daemon-down code=%d out=%q err=%q", i, code, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), "remote access off") {
+			t.Fatalf("call %d: cmdOff output=%q", i, out.String())
+		}
 	}
 }
 
@@ -401,6 +398,16 @@ func TestDaemonAbsentLockSemantics(t *testing.T) {
 	paths := Paths{DataDir: dir, Socket: filepath.Join(dir, "rc.sock")}
 	if !daemonAbsent(paths) {
 		t.Fatal("no socket + no lock must read absent")
+	}
+	// Stale socket file (daemon dead): not absent regardless of lock.
+	if err := os.WriteFile(paths.Socket, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if daemonAbsent(paths) {
+		t.Fatal("stale socket file must NOT read absent")
+	}
+	if err := os.Remove(paths.Socket); err != nil {
+		t.Fatal(err)
 	}
 	lock, err := acquireDaemonLock(dir)
 	if err != nil {
@@ -531,6 +538,15 @@ func TestVerifyEdgeManifest(t *testing.T) {
 	if ok, _ := verifyEdgeManifest(stale.URL, priv); ok {
 		t.Fatal("expired manifest accepted")
 	}
+	// Expired but correctly re-signed: must fail on expiry alone,
+	// proving the expiry check itself (not just signature failure).
+	man.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(bundleManifestCanonical(man.Version, man.ExpiresUnix, man.SHA256))))
+	expiredSigned, _ := json.Marshal(man)
+	staleSigned := serve(expiredSigned, pub.app)
+	defer staleSigned.Close()
+	if ok, detail := verifyEdgeManifest(staleSigned.URL, priv); ok {
+		t.Fatalf("re-signed expired manifest accepted: %s", detail)
+	}
 	tampered := serve(manBytes, append(append([]byte{}, pub.app...), 'x'))
 	defer tampered.Close()
 	if ok, _ := verifyEdgeManifest(tampered.URL, priv); ok {
@@ -561,26 +577,46 @@ func TestWireLeakLabels(t *testing.T) {
 	}
 }
 
-// Level C counters: flight-3 must not count as inbound traffic;
-// the ready frame counts outbound; a ping/pong pair counts both
-// ways; a fresh handshake resets the baseline.
-func TestE2EELiveFrameDeltas(t *testing.T) {
+// Level C snapshot: per-connection counters. Flight-3 must not
+// count inbound; the ready frame must not count outbound; a
+// ping/pong pair qualifies that one connection; a tampered
+// frame neither increments nor lingers; a second silent
+// connection inherits nothing (no cross-connection attribution).
+func TestE2EELiveSnapshot(t *testing.T) {
 	iso, err := setupVerifyIsolated(Paths{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer iso.close()
+	waitClients := func(want int) (int, int64, int64, bool) {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			clients, _, in, out, bidir := iso.e2ee.liveSnapshot()
+			if clients == want || time.Now().After(deadline) {
+				return clients, in, out, bidir
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
 	client, err := iso.dialAuthed()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.close()
-	in, out := iso.e2ee.liveFrameDeltas()
-	if in != 0 {
-		t.Fatalf("inbound delta after handshake = %d, want 0", in)
+	iso.e2ee.connsMu.Lock()
+	var conn1 *e2eeConn
+	for c := range iso.e2ee.conns {
+		conn1 = c
 	}
-	if out < 1 {
-		t.Fatalf("outbound delta after ready = %d, want >=1", out)
+	iso.e2ee.connsMu.Unlock()
+	if conn1 == nil {
+		t.Fatal("conn not registered after handshake")
+	}
+	if got := conn1.framesIn.Load(); got != 0 {
+		t.Fatalf("framesIn after handshake=%d, want 0 (flight-3 excluded)", got)
+	}
+	if got := conn1.framesOut.Load(); got != 0 {
+		t.Fatalf("framesOut after handshake=%d, want 0 (ready excluded)", got)
 	}
 	if err := client.sendOp(map[string]any{"op": "ping", "rid": "lc1"}); err != nil {
 		t.Fatal(err)
@@ -588,21 +624,112 @@ func TestE2EELiveFrameDeltas(t *testing.T) {
 	if _, err := client.readOp(); err != nil {
 		t.Fatal(err)
 	}
-	in, out = iso.e2ee.liveFrameDeltas()
-	if in < 1 || out < 2 {
-		t.Fatalf("deltas after ping/pong in=%d out=%d, want in>=1 out>=2", in, out)
+	if conn1.framesIn.Load() < 1 || conn1.framesOut.Load() < 1 {
+		t.Fatalf("counters after ping/pong in=%d out=%d, want both >=1", conn1.framesIn.Load(), conn1.framesOut.Load())
 	}
+	if clients, in, out, bidir := waitClients(1); clients != 1 || in < 1 || out < 1 || !bidir {
+		t.Fatalf("snapshot after ping/pong clients=%d in=%d out=%d bidir=%v, want 1/>=1/>=1/true", clients, in, out, bidir)
+	}
+	// Tampered frame: AEAD failure must not increment inbound,
+	// and the connection must deregister. sendTampered returns
+	// the read error when the server drops us — that is success.
+	if err := client.sendTampered(); err == nil {
+		t.Fatal("tampered frame was accepted (sendTampered saw no drop)")
+	}
+	client.close()
+	if got := conn1.framesIn.Load(); got != 1 {
+		t.Fatalf("framesIn after tamper=%d, want unchanged 1", got)
+	}
+	if clients, _, _, _ := waitClients(0); clients != 0 {
+		t.Fatalf("tampered conn still registered: clients=%d, want 0", clients)
+	}
+
+	// Fresh silent connection: no inherited counters, not
+	// bidirectional, and nothing stale remains after it leaves.
 	c2, err := iso.dialAuthed()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c2.close()
-	in, out = iso.e2ee.liveFrameDeltas()
-	if in != 0 {
-		t.Fatalf("inbound delta after re-handshake = %d, want 0 (baseline reset)", in)
+	if clients, in, out, bidir := waitClients(1); clients != 1 || in != 0 || out != 0 || bidir {
+		t.Fatalf("silent conn snapshot clients=%d in=%d out=%d bidir=%v, want 1/0/0/false", clients, in, out, bidir)
 	}
-	if out < 1 {
-		t.Fatalf("outbound delta after re-handshake = %d, want >=1 (ready)", out)
+	c2.close()
+	if clients, _, _, _ := waitClients(0); clients != 0 {
+		t.Fatalf("clients after close=%d, want 0", clients)
+	}
+}
+
+// RFC6455 masking must not blind the inbound tap scan: raw rx
+// hides the canary, unmasked payloads expose it.
+func TestUnmaskClientFrames(t *testing.T) {
+	canary := "rc-verify-canary-deadbeef"
+	mask := [4]byte{0x11, 0x22, 0x33, 0x44}
+	payload := []byte(`{"op":"paste","text":"` + canary + `"}`)
+	frame := []byte{0x82, 0x80 | byte(len(payload))}
+	frame = append(frame, mask[:]...)
+	for i, b := range payload {
+		frame = append(frame, b^mask[i%4])
+	}
+	rx := append([]byte("GET /ws HTTP/1.1\r\nHost: rc.test\r\n\r\n"), frame...)
+	if leaks := wireLeakLabels(rx, canary); len(leaks) != 0 {
+		t.Fatalf("raw masked rx unexpectedly leaked %v (test premise broken)", leaks)
+	}
+	if leaks := wireLeakLabels(unmaskClientFrames(rx), canary); len(leaks) == 0 {
+		t.Fatal("unmasked rx did not expose canary; inbound detector would be vacuous")
+	}
+	if got := unmaskClientFrames([]byte("garbage without headers")); got != nil {
+		t.Fatalf("headerless rx decoded to %q, want nil", got)
+	}
+	if got := unmaskClientFrames(rx[:len(rx)-3]); bytes.Contains(got, []byte(canary)) {
+		t.Fatal("truncated frame decoded the canary")
+	}
+}
+
+func TestByteCaptureOverflow(t *testing.T) {
+	c := newByteCapture(4)
+	c.addRx([]byte("abcd"))
+	if c.overflowed() {
+		t.Fatal("overflow flagged at exactly capacity")
+	}
+	c.addRx([]byte("e"))
+	if !c.overflowed() {
+		t.Fatal("overflow not flagged past capacity")
+	}
+	if got := string(c.rxBytes()); got != "abcd" {
+		t.Fatalf("rx=%q, want abcd", got)
+	}
+	c.addTx([]byte("xy"))
+	if got := string(c.txBytes()); got != "xy" {
+		t.Fatalf("tx=%q, want xy (directions independent)", got)
+	}
+}
+
+// Every levelCVerdict branch, plus the no-overclaim wording rule.
+func TestLevelCVerdictBranches(t *testing.T) {
+	cases := []struct {
+		name string
+		st   AdminStatus
+		want string
+	}{
+		{"no clients", AdminStatus{}, verifyNotTested},
+		{"connected silent", AdminStatus{E2EEClients: 1}, verifyObserved},
+		{"outbound only", AdminStatus{E2EEClients: 1, E2EEFramesOut: 2}, verifyObserved},
+		{"inbound only", AdminStatus{E2EEClients: 1, E2EEFramesIn: 1}, verifyObserved},
+		{"bidirectional", AdminStatus{E2EEClients: 1, E2EEFramesIn: 1, E2EEFramesOut: 2, E2EEBidirectional: true}, verifyPass},
+		{"bidirectional multi-client", AdminStatus{E2EEClients: 2, E2EEFramesIn: 5, E2EEFramesOut: 5, E2EEBidirectional: true}, verifyPass},
+	}
+	for _, tc := range cases {
+		got := levelCVerdict(tc.st)
+		if got.Status != tc.want {
+			t.Errorf("%s: status=%s want %s (detail %q)", tc.name, got.Status, tc.want, got.Detail)
+		}
+		if got.Name != "Physical iPhone E2EE channel" {
+			t.Errorf("%s: name=%q", tc.name, got.Name)
+		}
+	}
+	pass := levelCVerdict(AdminStatus{E2EEClients: 1, E2EEFramesIn: 1, E2EEFramesOut: 1, E2EEBidirectional: true})
+	if strings.Contains(pass.Detail, "both directions AEAD-verified") {
+		t.Fatalf("PASS detail overclaims outbound verification: %q", pass.Detail)
 	}
 }
 
@@ -636,7 +763,16 @@ func TestVerifyOutputNoTerminalSecrets(t *testing.T) {
 	if _, err := loadOrCreateMacIdentity(paths.MacIdentity); err != nil {
 		t.Fatal(err)
 	}
-	_ = startTestDaemon(t, e, paths, cfg)
+	d := startTestDaemon(t, e, paths, cfg)
+	// Share the session too, so a future regression that prints
+	// shared-session content (not just backend snapshots) fails.
+	meta, err := e.fake.ResolveSelector(t.Context(), "secretwork")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.store.AddShare(meta); err != nil {
+		t.Fatal(err)
+	}
 
 	var out bytes.Buffer
 	summary, aPassed := runVerify(paths, &out)

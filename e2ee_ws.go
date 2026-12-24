@@ -43,14 +43,11 @@ type E2EEServer struct {
 	pending        chan struct{}
 	authed         chan struct{}
 	lastHandshake  atomic.Int64 // unix nano of last authenticated handshake
-	// Authenticated-frame counters for rc verify Level C:
-	// totals since process start, with baselines stamped at each
-	// handshake so liveFrameDeltas reports traffic on the live
-	// connection(s) since the last handshake.
-	framesIn      atomic.Int64
-	framesOut     atomic.Int64
-	framesInBase  atomic.Int64
-	framesOutBase atomic.Int64
+	// Registered post-authentication connections (enrollment
+	// re-checked) for live frame-counter snapshots, guarded by
+	// connsMu and bounded by the authed semaphore cap.
+	connsMu sync.Mutex
+	conns   map[*e2eeConn]struct{}
 	// readIdleDur overrides the keepalive ping interval when >0
 	// (tests); zero uses e2eeReadIdleTimeout.
 	readIdleDur time.Duration
@@ -59,20 +56,42 @@ type E2EEServer struct {
 // authedCount reports currently authenticated E2EE connections.
 func (e *E2EEServer) authedCount() int { return len(e.authed) }
 
-// liveFrameDeltas returns authenticated (post-handshake AEAD)
-// frames received and sent since the last completed handshake.
-// rc verify Level C uses it to prove the currently connected
-// enrolled device has exercised the channel in both directions.
-func (e *E2EEServer) liveFrameDeltas() (int64, int64) {
-	in := e.framesIn.Load() - e.framesInBase.Load()
-	out := e.framesOut.Load() - e.framesOutBase.Load()
-	if in < 0 {
-		in = 0
+func (e *E2EEServer) registerConn(c *e2eeConn) {
+	e.connsMu.Lock()
+	defer e.connsMu.Unlock()
+	if e.conns == nil {
+		e.conns = make(map[*e2eeConn]struct{})
 	}
-	if out < 0 {
-		out = 0
+	e.conns[c] = struct{}{}
+}
+
+func (e *E2EEServer) unregisterConn(c *e2eeConn) {
+	e.connsMu.Lock()
+	defer e.connsMu.Unlock()
+	delete(e.conns, c)
+}
+
+// liveSnapshot reports currently registered (fully authenticated,
+// enrollment re-checked) connections in one consistent pass:
+// count, last handshake time, post-ready authenticated frames
+// in/out summed across them, and whether any single connection
+// has carried frames in BOTH directions. Per-connection
+// attribution matters: summed counters across connections must
+// never manufacture bidirectionality. rc verify Level C and
+// Daemon.status consume this. The ready frame is excluded from
+// outbound counts (see writeFrameMode).
+func (e *E2EEServer) liveSnapshot() (clients int, lastHandshake time.Time, framesIn, framesOut int64, bidirectional bool) {
+	e.connsMu.Lock()
+	defer e.connsMu.Unlock()
+	for c := range e.conns {
+		in, out := c.framesIn.Load(), c.framesOut.Load()
+		framesIn += in
+		framesOut += out
+		if in > 0 && out > 0 {
+			bidirectional = true
+		}
 	}
-	return in, out
+	return len(e.conns), e.lastHandshakeAt(), framesIn, framesOut, bidirectional
 }
 
 // lastHandshakeAt returns the last successful authenticated
@@ -181,6 +200,11 @@ type e2eeConn struct {
 	writeMu  sync.Mutex
 	deviceID string
 
+	// Post-authentication AEAD frame counters for liveSnapshot.
+	// framesOut excludes the initial ready frame.
+	framesIn  atomic.Int64
+	framesOut atomic.Int64
+
 	opQueue chan func(context.Context)
 
 	subMu sync.Mutex
@@ -192,6 +216,14 @@ type e2eeSub struct {
 }
 
 func (c *e2eeConn) writeFrame(ctx context.Context, plain []byte) error {
+	return c.writeFrameMode(ctx, plain, true)
+}
+
+// writeFrameMode writes one encrypted frame. countOut records
+// the frame in the post-ready outbound counter; the ready frame
+// is written uncounted so counters only prove traffic beyond
+// handshake completion.
+func (c *e2eeConn) writeFrameMode(ctx context.Context, plain []byte, countOut bool) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	// Never consume a nonce for a frame that will not be sent:
@@ -211,7 +243,9 @@ func (c *e2eeConn) writeFrame(ctx context.Context, plain []byte) error {
 		c.ws.CloseNow()
 		return err
 	}
-	c.e.framesOut.Add(1)
+	if countOut {
+		c.framesOut.Add(1)
+	}
 	return nil
 }
 
@@ -235,7 +269,7 @@ func (c *e2eeConn) readFrame(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, errE2EEHandshake
 	}
-	c.e.framesIn.Add(1)
+	c.framesIn.Add(1)
 	return pt, nil
 }
 
@@ -338,8 +372,11 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.lastHandshake.Store(time.Now().UnixNano())
-	e.framesInBase.Store(e.framesIn.Load())
-	e.framesOutBase.Store(e.framesOut.Load())
+	// Register only now: enrollment re-checked above, so status
+	// snapshots never attribute a pre-registration connection's
+	// (nonexistent) counters or a revoked device's window.
+	e.registerConn(conn)
+	defer e.unregisterConn(conn)
 	defer e.web.revocations.unregister(regID)
 	watchDone := make(chan struct{})
 	defer close(watchDone)
@@ -353,7 +390,8 @@ func (e *E2EEServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if err := conn.writeJSON(ctx, map[string]any{"type": "ready", "deviceId": device.ID}); err != nil {
+	readyJSON, _ := json.Marshal(map[string]any{"type": "ready", "deviceId": device.ID})
+	if err := conn.writeFrameMode(ctx, readyJSON, false); err != nil {
 		return
 	}
 	conn.serveOps(ctx, revoked)
