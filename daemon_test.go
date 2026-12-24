@@ -1520,8 +1520,10 @@ func TestDisableIfGenGenerationGuard(t *testing.T) {
 	if d.exposeGate.Enabled() {
 		t.Fatal("current generation did not disable exposure")
 	}
-	if d.exposeGen != 8 {
-		t.Fatalf("exposeGen=%d want 8 after disable", d.exposeGen)
+	// Closure M23: the cancel bumps the generation (7→8) and
+	// the disable transition bumps again (8→9).
+	if d.exposeGen != 9 {
+		t.Fatalf("exposeGen=%d want 9 after disable", d.exposeGen)
 	}
 }
 

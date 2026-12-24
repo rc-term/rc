@@ -354,14 +354,16 @@ func TestLocalClientDetachWhileWedged(t *testing.T) {
 	}()
 	// Let the client set raw mode before flooding.
 	time.Sleep(300 * time.Millisecond)
-	// Flood well past the send-queue capacity (64 x 8 KiB):
-	// the keeper never acks (child never reads), so the queue
-	// wedges. A writer goroutine applies PTY backpressure.
+	// Flood far past every queue (closure M15 delta2 shape:
+	// >=108 small chunks wedged the detach in the previous
+	// design because sender pending hit capacity and the
+	// input-close was never observed). The child sleeps 30s,
+	// so a trapped client cannot exit within the assert window.
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)
-		chunk := bytes.Repeat([]byte("x"), 8192)
-		for i := 0; i < 90; i++ {
+		chunk := bytes.Repeat([]byte("x"), 256)
+		for i := 0; i < 1500; i++ {
 			if _, werr := pty.master.Write(chunk); werr != nil {
 				return
 			}

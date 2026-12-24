@@ -167,6 +167,13 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	var inputRefused atomic.Int64  // refusal status byte, 0 = none
 	var inputAbandoned atomic.Bool // detach drain gave up with input unsent (M15)
 	sendQueue := make(chan []byte, inputSendQueueCap)
+	// Closure M15 (delta2): dedicated input-closed signal, always
+	// selectable in the sender loop. The previous design learned
+	// about closure only via receiving from sendQueue, which is
+	// deselected once pending reaches capacity — with a wedged
+	// keeper the detach timer was then never armed and the user
+	// stayed trapped in raw mode indefinitely.
+	inputClosedCh := make(chan struct{})
 	go func() {
 		var pending [][]byte
 		var inFlight [][]byte
@@ -184,6 +191,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		// unsent input is abandoned (reported), never retried.
 		var detachTimer *time.Timer
 		var detachC <-chan time.Time
+		closedC := inputClosedCh
 		defer func() {
 			if detachTimer != nil {
 				detachTimer.Stop()
@@ -210,6 +218,16 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				queueC = sendQueue
 			}
 			select {
+			case <-closedC:
+				// Input side ended (detach/EOF). Arm the drain
+				// grace unconditionally — even with pending at
+				// capacity (closure M15 delta2).
+				closedC = nil
+				inputOpen = false
+				if detachTimer == nil {
+					detachTimer = time.NewTimer(detachDrainGrace)
+					detachC = detachTimer.C
+				}
 			case chunk, open := <-queueC:
 				if !open {
 					inputOpen = false
@@ -258,6 +276,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	var stdinEOF atomic.Bool
 	go func() {
 		defer close(sendQueue)
+		defer close(inputClosedCh)
 		type readRes struct {
 			data []byte
 			err  error
@@ -312,9 +331,16 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		// loop. Scanning (and therefore detach detection) never
 		// blocks behind a full send queue / wedged keeper: the
 		// Ctrl+\\ byte is always reached promptly. The backlog
-		// stays bounded because the reads channel (cap 4) and
-		// the reader goroutine apply backpressure to stdin.
+		// is hard-capped (closure M15 delta2): beyond the cap,
+		// forward payload is dropped while scanning continues —
+		// memory stays bounded against endless stdin flooding,
+		// and the sender reports abandonment at grace expiry.
 		var backlog [][]byte
+		pushBacklog := func(chunk []byte) {
+			if len(backlog) < inputSendQueueCap {
+				backlog = append(backlog, chunk)
+			}
+		}
 		flushBacklog := func() {
 			for len(backlog) > 0 {
 				select {
@@ -338,7 +364,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				if len(r.data) > 0 {
 					forward, detach := scanner.feed(r.data, termFile != nil)
 					if len(forward) > 0 {
-						backlog = append(backlog, forward)
+						pushBacklog(forward)
 					}
 					if detach {
 						flushBacklog()
@@ -357,7 +383,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			case <-flushC:
 				flushC = nil
 				if !scanner.inPaste && len(scanner.pending) > 0 {
-					backlog = append(backlog, scanner.flushPending())
+					pushBacklog(scanner.flushPending())
 				}
 			case <-done:
 				return

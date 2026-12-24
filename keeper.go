@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type keeper struct {
@@ -29,8 +31,12 @@ type keeper struct {
 	dirIno uint64
 	meta   sessionMeta
 	pty    *ptyPair
-	cmd    *exec.Cmd
-	vt     *VT
+	// ptyNonBlock records whether the master fd was set
+	// O_NONBLOCK (closure M07): drain/write paths then poll
+	// instead of blocking in read(2)/write(2).
+	ptyNonBlock bool
+	cmd         *exec.Cmd
+	vt          *VT
 
 	mu         sync.Mutex
 	conns      map[*kconn]struct{}
@@ -48,9 +54,18 @@ type keeper struct {
 	ringLen     int
 	ringWrapped bool
 	ringHold    []byte // incomplete escape tail held out of the ring across chunks
-	childExited bool
-	exitCodeVal int
-	outputSeq   atomic.Uint64 // incremented per drained output chunk
+	// ringDropKind/ringDropHold implement discard-until-terminator
+	// for an oversized (>4096B) unterminated string flushed out of
+	// ringHold (closure M14 delta2): following chunks of the SAME
+	// string must not re-enter the ring. Kind is the introducer
+	// byte ('[', ']', 'P', 'X', '^', '_'); 0 = not dropping.
+	// ringDropHold carries a possible split terminator prefix
+	// (trailing ESC or C2) into the next chunk.
+	ringDropKind byte
+	ringDropHold []byte
+	childExited  bool
+	exitCodeVal  int
+	outputSeq    atomic.Uint64 // incremented per drained output chunk
 
 	metaMu        sync.Mutex
 	metaLastWrite time.Time
@@ -227,6 +242,11 @@ func startKeeperProcess(dir string) (*keeper, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Closure M07: non-blocking master so input writes to a
+	// wedged child can stop between chunks on cancellation
+	// instead of blocking in write(2) indefinitely. Failure
+	// falls back to blocking semantics (ptyNonBlock=false).
+	ptyNonBlock := unix.SetNonblock(pair.fd, true) == nil
 	if err := setWinsizeFd(pair.slave, cols, rows); err != nil {
 		pair.master.Close()
 		return nil, fmt.Errorf("set initial winsize: %w", err)
@@ -272,7 +292,7 @@ func startKeeperProcess(dir string) (*keeper, error) {
 	}
 	kDirDev, kDirIno, _ := dirFileID(dir)
 	k := &keeper{
-		dir: dir, dirDev: kDirDev, dirIno: kDirIno, pty: pair, cmd: cmd, vt: NewVT(cols, rows),
+		dir: dir, dirDev: kDirDev, dirIno: kDirIno, pty: pair, ptyNonBlock: ptyNonBlock, cmd: cmd, vt: NewVT(cols, rows),
 		conns:    make(map[*kconn]struct{}),
 		listener: ln, exited: make(chan struct{}), drainDone: make(chan struct{}),
 		inputQueue: make(chan *inputItem, 32), inputDone: make(chan struct{}),
@@ -524,11 +544,11 @@ func (k *keeper) processInputItem(item *inputItem) {
 			return
 		}
 	}
-	// Blocks here (wedged child) without ever stalling the
-	// drain loop. A cancel arriving mid-write cannot interrupt
-	// the write itself; partial delivery is then reported
-	// uncertain by callers.
-	err := k.writePTYLocked(item.data)
+	// With a wedged child this waits in short poll slices
+	// (never stalling the drain loop) and stops between chunks
+	// on cancellation (closure M07); partial delivery is then
+	// reported uncertain by callers.
+	err := k.writePTYLocked(item)
 	if item.done != nil {
 		item.done <- err == nil
 	}
@@ -624,11 +644,54 @@ func (k *keeper) acceptLoop() {
 	}
 }
 
+// pollFd waits up to timeoutMs for events on fd. Returns the
+// revents mask (0 on timeout) or a poll error.
+func pollFd(fd int, events int16, timeoutMs int) (int16, error) {
+	fds := []unix.PollFd{{Fd: int32(fd), Events: events}}
+	for {
+		n, err := unix.Poll(fds, timeoutMs)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if n > 0 {
+			return fds[0].Revents, nil
+		}
+		return 0, nil
+	}
+}
+
 func (k *keeper) drainLoop() {
 	defer close(k.drainDone)
 	buf := make([]byte, 8192)
 	for {
-		n, err := k.pty.master.Read(buf)
+		if k.ptyNonBlock {
+			// Closure M07: poll before reading the
+			// non-blocking master; a closed master
+			// (shutdown) surfaces as poll/read error.
+			rev, perr := pollFd(k.pty.fd, unix.POLLIN, 100)
+			if perr != nil {
+				return
+			}
+			if rev == 0 {
+				continue
+			}
+		}
+		n, err := unix.Read(k.pty.fd, buf)
+		if err != nil && errors.Is(err, syscall.EAGAIN) {
+			continue
+		}
+		if err == nil && n == 0 {
+			// EOF: last slave fd closed (child exited).
+			// A blocking read surfaced this as an error;
+			// the poll+nonblock path returns (0, nil)
+			// forever (HUP stays readable) — without this
+			// exit, run() burned its full 3s drain wait
+			// (closure M07 delta2 regression).
+			return
+		}
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
@@ -849,7 +912,12 @@ func stripReplaySequences(data []byte) []byte {
 						break
 					}
 					if j+1 >= len(data) {
-						break
+						// Bare ESC as the final byte:
+						// unterminated OSC — drop it
+						// (closure M14 delta2: end=j+2
+						// here exceeded len(data) and
+						// panicked the keeper).
+						return out
 					}
 					aborted = true
 					break
@@ -931,20 +999,111 @@ func stripReplaySequences(data []byte) []byte {
 // into the child's stdin. ringMu must be held.
 func (k *keeper) ringAppendChunkLocked(chunk []byte) {
 	data := chunk
+	// Discard-until-terminator state from a previously flushed
+	// oversized string tail (closure M14 delta2): bytes of the
+	// same string in later chunks never enter the ring.
+	if k.ringDropKind != 0 {
+		if len(k.ringDropHold) > 0 {
+			data = append(append([]byte{}, k.ringDropHold...), chunk...)
+			k.ringDropHold = nil
+		}
+		rest, done, hold := consumeDropString(k.ringDropKind, data)
+		if !done {
+			k.ringDropHold = hold
+			return
+		}
+		k.ringDropKind = 0
+		data = rest
+	}
 	if len(k.ringHold) > 0 {
-		data = append(append([]byte{}, k.ringHold...), chunk...)
+		data = append(append([]byte{}, k.ringHold...), data...)
 		k.ringHold = nil
 	}
 	complete, tail := splitIncompleteEscape(data)
 	if len(tail) > 4096 {
 		// Pathological unterminated run: flush rather than hold
-		// unbounded state (bounded by the ring cap anyway).
+		// unbounded state, and remember the string kind so its
+		// continuation in later chunks is discarded until the
+		// terminator (closure M14 delta2 — previously the tail
+		// bytes leaked into replay verbatim).
+		k.ringDropKind = tailStringKind(tail)
 		complete, tail = data, nil
 	}
 	k.ringHold = append([]byte{}, tail...)
 	if len(complete) > 0 {
 		k.ringAppendLocked(stripReplaySequences(complete))
 	}
+}
+
+// tailStringKind returns the escape-sequence kind byte for an
+// unterminated tail starting at its introducer ('[', ']',
+// 'P', 'X', '^', '_'), or 0 for non-string tails.
+func tailStringKind(tail []byte) byte {
+	if len(tail) < 2 {
+		return 0
+	}
+	if tail[0] == 0x1b {
+		switch tail[1] {
+		case '[', ']', 'P', 'X', '^', '_':
+			return tail[1]
+		}
+		return 0
+	}
+	if tail[0] == 0xc2 {
+		switch tail[1] {
+		case 0x9b:
+			return '['
+		case 0x9d:
+			return ']'
+		case 0x90:
+			return 'P'
+		case 0x98:
+			return 'X'
+		case 0x9e:
+			return '^'
+		case 0x9f:
+			return '_'
+		}
+	}
+	return 0
+}
+
+// consumeDropString discards bytes belonging to an unterminated
+// string of the given kind. It returns the bytes after the
+// terminator (done=true; an aborting ESC is returned unconsumed
+// for rescanning), or done=false with hold set to a possible
+// split-terminator prefix (trailing ESC or C2) to prepend to the
+// next chunk. OSC strings terminate at BEL or ST; DCS/SOS/PM/APC
+// at ST only; CSI at its final byte (0x40-0x7e).
+func consumeDropString(kind byte, data []byte) (rest []byte, done bool, hold []byte) {
+	for i := 0; i < len(data); i++ {
+		if kind == ']' && data[i] == 0x07 {
+			return data[i+1:], true, nil
+		}
+		if data[i] == 0x1b {
+			if i+1 >= len(data) {
+				return nil, false, data[i:]
+			}
+			if data[i+1] == '\\' {
+				return data[i+2:], true, nil
+			}
+			// New escape aborts the string: rescan from it.
+			return data[i:], true, nil
+		}
+		if data[i] == 0xc2 {
+			if i+1 >= len(data) {
+				return nil, false, data[i:]
+			}
+			if data[i+1] == 0x9c {
+				return data[i+2:], true, nil
+			}
+			continue
+		}
+		if kind == '[' && data[i] >= 0x40 && data[i] <= 0x7e {
+			return data[i+1:], true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // splitIncompleteEscape splits data at the start of the first
@@ -1066,18 +1225,47 @@ func (k *keeper) fanoutOutput(chunk []byte) {
 	k.ringMu.Unlock()
 }
 
-// writePTYLocked writes all of data to the master; inputMu must be
-// held. Returns the first write error (partial delivery is
-// possible and reported as uncertain by callers).
-func (k *keeper) writePTYLocked(data []byte) error {
+var errInputCancelled = errors.New("pty write cancelled before completion")
+
+// writePTYLocked writes the item's data to the master; inputMu
+// must be held. With a non-blocking master (closure M07), a
+// wedged child yields EAGAIN: the write then waits for
+// writability in short poll slices and stops between chunks as
+// soon as the item is cancelled (conn death / waiter timeout),
+// instead of blocking in write(2) indefinitely. Partial
+// delivery is possible and reported as uncertain by callers.
+func (k *keeper) writePTYLocked(item *inputItem) error {
+	data := item.data
+	fd := k.pty.fd
 	for len(data) > 0 {
-		n, err := k.pty.master.Write(data)
+		// Raw unix.Write, not os.File.Write: the Go runtime
+		// poller can park a blocking os.File write on a PTY fd
+		// indefinitely, bypassing EAGAIN entirely (closure M07
+		// delta2 probe). Kernel EAGAIN is what makes the
+		// cancel-between-chunks loop below reachable.
+		n, err := unix.Write(fd, data)
 		if n > 0 {
 			data = data[n:]
 		}
-		if err != nil {
-			return err
+		if err == nil {
+			continue
 		}
+		if errors.Is(err, syscall.EAGAIN) && k.ptyNonBlock {
+			for {
+				if item.cancelled.Load() {
+					return errInputCancelled
+				}
+				rev, perr := pollFd(fd, unix.POLLOUT, 50)
+				if perr != nil {
+					return perr
+				}
+				if rev != 0 {
+					break
+				}
+			}
+			continue
+		}
+		return err
 	}
 	return nil
 }

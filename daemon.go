@@ -723,11 +723,17 @@ func (d *Daemon) disableIfGen(gen uint64) {
 	if d.exposeGate == nil {
 		return
 	}
-	d.cancelExposureStartup(gen)
+	cancelled, afterGen := d.cancelExposureStartup(gen)
+	if !cancelled {
+		return // stale TTL timer: a newer generation owns exposure
+	}
 	d.tunnelOpMu.Lock()
 	defer d.tunnelOpMu.Unlock()
 	d.mu.Lock()
-	if d.exposeGen != gen {
+	// Closure M23: the cancel itself bumped the generation, so
+	// the disable proceeds only if NOBODY transitioned since
+	// (exposeGen still equals the post-cancel value).
+	if d.exposeGen != afterGen {
 		d.mu.Unlock()
 		return
 	}
@@ -780,16 +786,24 @@ func (d *Daemon) rotateExposureCancelLocked() {
 // that currently holds it. gen == 0 cancels unconditionally; a
 // nonzero gen cancels only while it is still the current exposure
 // generation (a stale TTL timer must not abort a newer startup).
-func (d *Daemon) cancelExposureStartup(gen uint64) {
+// A successful cancel BUMPS exposeGen (closure M23): a waiter that
+// captures its channel only after this call must still observe the
+// invalidation via the generation check, never a nil channel +
+// unchanged gen false-success. Returns whether the current
+// generation was cancelled and the exposeGen value resulting from
+// the operation (post-bump when cancelled).
+func (d *Daemon) cancelExposureStartup(gen uint64) (bool, uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if gen != 0 && d.exposeGen != gen {
-		return
+		return false, d.exposeGen
 	}
+	d.exposeGen++
 	if d.exposeCancel != nil {
 		close(d.exposeCancel)
 		d.exposeCancel = nil
 	}
+	return true, d.exposeGen
 }
 
 // setExposureLocked performs the exposure transition; caller holds

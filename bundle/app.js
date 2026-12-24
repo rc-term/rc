@@ -360,7 +360,14 @@
       const getReq = store.get('device');
       getReq.onsuccess = () => {
         const cur = getReq.result;
-        if (cur && cur.privateKey && cur.publicKey && !cur.deviceID) {
+        // Adopt ANY existing keypair record (staged or already
+        // enrolled — closure M09 delta2): a slow tab finishing
+        // enrollment must never be clobbered by a late tab, and
+        // vice versa. Re-enrolling with the same key is
+        // idempotent server-side (DeviceByPubkey recovery), and
+        // a revoked record's key simply enrolls as a fresh
+        // device because the revoked entry no longer resolves.
+        if (cur && cur.privateKey && cur.publicKey) {
           adopted = cur;
         } else {
           store.put(record, 'device');
@@ -570,6 +577,7 @@
     let record = null;
     try { record = await loadDeviceKey(); } catch (_) { record = null; }
     let devID = '';
+    let enrolledNow = false;
     // An explicit QR enrollment (cfg.enroll) takes precedence over any
     // stored device record: after revocation the old record would auth
     // first, burn the live connection, and the one-shot enrollment
@@ -580,6 +588,7 @@
       const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, record.privateKey, pre));
       await conn.sendFrame({ deviceId: devID, bundleVersion: cfg.bundleVersion, sig: b64uEncode(sig) });
     } else if (cfg.enroll && cfg.enroll.cap && cfg.enroll.secret) {
+      enrolledNow = true;
       // Reuse a previously staged keypair when present (a retry
       // after a lost "ready"): the Mac-side redemption is
       // idempotent per pubkey, but only for the SAME key.
@@ -626,7 +635,11 @@
     clearTimeout(hsTimer);
     const ready = JSON.parse(__E2EE_DEC__.decode(readyPt));
     if (!ready || ready.type !== 'ready' || typeof ready.deviceId !== 'string') throw e2eeAuthError();
-    if (record && !record.deviceID) {
+    // Closure M09 delta2: an adopted already-enrolled record
+    // carries its OLD deviceID — enrollment completion must
+    // always store the server-issued id from ready (identity
+    // rotation on re-pair), never keep the stale one.
+    if (record && (enrolledNow || !record.deviceID)) {
       record.deviceID = ready.deviceId;
       // Durable before success is reported or the enrollment is
       // dropped: a failed save fails the handshake (retry will
@@ -634,7 +647,7 @@
       // idempotently) instead of silently keeping an in-memory
       // key that a reload would lose.
       await saveDeviceRecord(record);
-      cfg.enroll = null;
+      if (enrolledNow) cfg.enroll = null;
     } else if (record) {
       devID = record.deviceID;
     }

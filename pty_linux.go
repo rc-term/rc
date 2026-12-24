@@ -33,10 +33,12 @@ func openPTY() (*ptyPair, error) {
 	if err != nil {
 		return fail(fmt.Errorf("open slave %s: %w", name, err))
 	}
-	return &ptyPair{master: master, slave: slave, slavePath: name}, nil
+	return &ptyPair{master: master, slave: slave, slavePath: name, fd: int(master.Fd())}, nil
 }
 
 // Linux masters accept TIOCSWINSZ directly.
 func platformResize(p *ptyPair, cols, rows int) error {
-	return setWinsizeFd(p.master, cols, rows)
+	// Cached fd: calling master.Fd() here would reset the
+	// keeper's O_NONBLOCK mode (closure M07 delta2).
+	return setWinsizeFdInt(p.fd, cols, rows)
 }

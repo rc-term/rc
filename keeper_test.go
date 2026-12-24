@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func heartbeatScript(t *testing.T) string {
@@ -490,6 +493,69 @@ func drainInputItems(k *keeper) chan *inputItem {
 	return seen
 }
 
+// Closure M07 (delta2): a PTY write wedged behind a non-reading
+// child must stop between chunks when the item is cancelled,
+// instead of blocking in write(2) until the child reads/exits.
+func TestWritePTYCancelledMidWrite(t *testing.T) {
+	pair, err := openPTY()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair.master.Close()
+	defer pair.slave.Close()
+	if err := unix.SetNonblock(pair.fd, true); err != nil {
+		t.Skipf("nonblock unavailable: %v", err)
+	}
+	k := &keeper{pty: pair, ptyNonBlock: true}
+	// Real agent CLIs run their stdin raw; raw mode is where a
+	// wedged write actually blocks (canonical mode silently
+	// discards overflow input and writes always complete).
+	restore := makeRawTerminal(pair.slave)
+	defer restore()
+	item := &inputItem{data: bytes.Repeat([]byte("x"), 256<<10), done: make(chan bool, 1)}
+	resCh := make(chan error, 1)
+	go func() { resCh <- k.writePTYLocked(item) }()
+	// Let the write wedge against the unread slave, then cancel.
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-resCh:
+		t.Fatalf("test setup invalid: write finished early (err=%v) instead of wedging", err)
+	default:
+	}
+	item.cancelled.Store(true)
+	select {
+	case err := <-resCh:
+		if !errors.Is(err, errInputCancelled) {
+			t.Fatalf("wedged write err=%v, want errInputCancelled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("wedged PTY write did not stop within 3s of cancellation (M07)")
+	}
+	// Success path: a reading slave lets the full write complete.
+	pair2, err := openPTY()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair2.master.Close()
+	defer pair2.slave.Close()
+	if err := unix.SetNonblock(pair2.fd, true); err != nil {
+		t.Fatal(err)
+	}
+	k2 := &keeper{pty: pair2, ptyNonBlock: true}
+	item2 := &inputItem{data: bytes.Repeat([]byte("y"), 64<<10), done: make(chan bool, 1)}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, rerr := pair2.slave.Read(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+	if err := k2.writePTYLocked(item2); err != nil {
+		t.Fatalf("readable PTY write err=%v, want nil", err)
+	}
+}
+
 func TestKeeperInputQueueFullRefused(t *testing.T) {
 	k := &keeper{inputQueue: make(chan *inputItem, 32)}
 	for i := 0; i < 32; i++ {
@@ -771,6 +837,22 @@ func TestRingAppendHoldsSplitQueries(t *testing.T) {
 	}
 }
 
+// Closure M14 delta2 panic regression: a non-query OSC ending in
+// a bare ESC on an exact-capacity buffer must not panic
+// stripReplaySequences (end=j+2 exceeded len).
+func TestStripReplayBareEscAtEndNoPanic(t *testing.T) {
+	data := make([]byte, 4105)
+	copy(data, "\x1b]0;")
+	for i := 4; i < 4104; i++ {
+		data[i] = 'a'
+	}
+	data[4104] = 0x1b
+	got := stripReplaySequences(data) // must not panic
+	if bytes.Contains(got, []byte("aaaa")) {
+		t.Fatalf("unterminated OSC payload survived strip (len=%d)", len(got))
+	}
+}
+
 // Closure M14 (Astra's exact payload shape): a >4096-byte OSC 52
 // split across chunks must not leak into the ring via the
 // pathological-tail flush, and a UTF-8 APC string must strip.
@@ -791,9 +873,16 @@ func TestRingSplitLongOSC52AndUTF8APC(t *testing.T) {
 	if got := snap(); strings.Contains(got, "0000") {
 		t.Fatalf("long split OSC52 payload leaked into ring (len=%d)", len(got))
 	}
+	// Closure M14 delta2: the string is still unterminated after
+	// the oversized flush — following chunks of the SAME string
+	// must be discarded until the terminator, not enter the ring.
 	feed([]byte("MARK"))
-	if got := snap(); !strings.HasSuffix(got, "MARK") {
-		t.Fatalf("post-OSC text missing: ring suffix=%q", got[max(0, len(got)-16):])
+	if got := snap(); strings.Contains(got, "MARK") {
+		t.Fatalf("post-flush OSC52 continuation leaked into ring: %q", got[max(0, len(got)-40):])
+	}
+	feed([]byte("\x07THEEND"))
+	if got := snap(); !strings.HasSuffix(got, "THEEND") {
+		t.Fatalf("text after BEL terminator missing: ring suffix=%q", got[max(0, len(got)-16):])
 	}
 	// UTF-8 APC string (C2 9F ... C2 9C ST) strips entirely.
 	feed([]byte("\xc2\x9fMARKER\xc2\x9c"))

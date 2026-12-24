@@ -13,10 +13,13 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -355,6 +358,114 @@ func TestDeviceByPubkeyRetryRecovery(t *testing.T) {
 	}
 	if _, ok := st.DeviceByPubkey(spki); ok {
 		t.Fatal("revoked device still resolves by pubkey")
+	}
+}
+
+// Closure H08 (delta2): flight-3 enrollment is bound to the
+// exposure generation at entry. A generation turnover before
+// consume must fail without spending the capability; a turnover
+// after consume must revoke the just-created device.
+func TestFlight3EnrollGenerationBinding(t *testing.T) {
+	makeFlight := func(t *testing.T, st *Store, flipAt int64) (*E2EEServer, []byte) {
+		t.Helper()
+		devicePriv, spki := e2eeTestDeviceKey(t)
+		spkiRaw, err := base64.RawURLEncoding.DecodeString(spki)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spkiHash := sha256.Sum256(spkiRaw)
+		hFinal := sha256.Sum256([]byte("transcript-h08"))
+		capability, secret, _, err := st.CreateEnrollment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, s, err := ecdsa.Sign(rand.Reader, devicePriv, e2eeEnrollSigDigest(hFinal[:], 2, capability, spkiHash))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := make([]byte, 64)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:])
+		f := flight3Enroll{Enroll: true, Capability: capability, Secret: secret, DeviceName: "phone", SPKI: spki, BundleVersion: 2, Sig: base64.RawURLEncoding.EncodeToString(sig)}
+		plain, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int64
+		web := &WebServer{
+			store:        st,
+			limiter:      newRateLimiter(1024),
+			logger:       log.New(io.Discard, "", 0),
+			exposureHook: func() bool { return true },
+			exposureGenHook: func() uint64 {
+				if calls.Add(1) >= flipAt {
+					return 2
+				}
+				return 1
+			},
+		}
+		return &E2EEServer{web: web}, plain
+	}
+	newStore := func(t *testing.T) *Store {
+		t.Helper()
+		st, err := NewStore(filepath.Join(shortTempDir(t), "state.json"), time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.SetMaxDevices(1)
+		return st
+	}
+	// Turnover after consume (hook calls: 1=gen0, 2=pre-consume,
+	// 3=post-consume): enrollment rejected, device revoked.
+	st := newStore(t)
+	e, plain := makeFlight(t, st, 3)
+	hFinal := sha256.Sum256([]byte("transcript-h08"))
+	if _, ok := e.authenticateFlight3(plain, hFinal[:]); ok {
+		t.Fatal("enrollment committed across generation turnover (H08)")
+	}
+	if st.ActiveDeviceCount() != 0 {
+		t.Fatal("device persisted after generation-turnover rollback (H08)")
+	}
+	// Turnover before consume (flip at call 2): capability intact.
+	st2 := newStore(t)
+	e2, plain2 := makeFlight(t, st2, 2)
+	if _, ok := e2.authenticateFlight3(plain2, hFinal[:]); ok {
+		t.Fatal("enrollment committed after pre-consume turnover (H08)")
+	}
+	if st2.ActiveDeviceCount() != 0 {
+		t.Fatal("device created despite pre-consume turnover")
+	}
+	// Stable generation: enrollment succeeds.
+	st3 := newStore(t)
+	e3, plain3 := makeFlight(t, st3, 1<<62)
+	if _, ok := e3.authenticateFlight3(plain3, hFinal[:]); !ok {
+		t.Fatal("enrollment rejected under stable generation")
+	}
+	if st3.ActiveDeviceCount() != 1 {
+		t.Fatal("stable-generation enrollment did not persist device")
+	}
+}
+
+// Closure M23 regression: cancel lands BEFORE waitTunnelReady
+// captures its channel (the capture race). The cancel bumps the
+// generation, so the waiter must abort promptly on its first
+// iteration instead of selecting on a nil channel until timeout
+// or false-succeeding at the 1s probe.
+func TestWaitTunnelReadyCancelBeforeCapture(t *testing.T) {
+	d := &Daemon{exposeGen: 5, exposeCancel: make(chan struct{})}
+	mt := &managedTunnel{done: make(chan struct{})}
+	// OFF arrives before the waiter starts: cancel closes the
+	// channel, nils it, and bumps the generation to 6.
+	if ok, after := d.cancelExposureStartup(0); !ok || after != 6 {
+		t.Fatalf("cancel = (%v,%d), want (true,6)", ok, after)
+	}
+	start := time.Now()
+	err := d.waitTunnelReady(mt, 5)
+	if err == nil {
+		t.Fatal("waitTunnelReady false-succeeded for a cancelled generation")
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("waitTunnelReady took %v to observe pre-capture cancel, want prompt abort", time.Since(start))
 	}
 }
 

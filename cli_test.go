@@ -562,6 +562,58 @@ func TestPairQRCodeMissing(t *testing.T) {
 	}
 }
 
+// Closure M17 (delta2): `rc share --id <stale-sid>` and
+// `rc attach --id <stale-sid>` must fail when no session has
+// that SID — even if a live session is NAMED with that exact
+// SID-shaped string (decoy). Exact-ID addressing never falls
+// through to name matching.
+func TestExactIDNeverFallsThroughToName(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := Paths{DataDir: filepath.Join(home, ".rc"), RunDir: filepath.Join(home, ".rc", "run")}
+	realSID := "8d397f62fb6cfd913970ba1d"
+	decoyName := "deadbeef0123456789abcdef"
+	dir := filepath.Join(paths.RunDir, realSID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok := pidStartTokenRetry(os.Getpid())
+	if tok == 0 {
+		t.Skip("no start token for own pid on this platform")
+	}
+	meta := sessionMeta{
+		V: 1, SID: realSID, Name: decoyName, Command: "sleep",
+		KeeperPID: os.Getpid(), KeeperStarted: tok,
+		ChildPID: os.Getpid(), Created: 1, Proto: keeperProto,
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, metaFileName()), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Positive control: exact SID resolves.
+	if _, ok := findSessionByID(paths, realSID); !ok {
+		t.Fatal("findSessionByID missed the real SID")
+	}
+	// The decoy name must NOT resolve as an ID.
+	if _, ok := findSessionByID(paths, decoyName); ok {
+		t.Fatal("findSessionByID matched a session NAME")
+	}
+	var out, errOut bytes.Buffer
+	if code := cmdShare(paths, []string{"--id", decoyName}, &out, &errOut); code != 1 {
+		t.Fatalf("share --id decoy code=%d out=%q err=%q, want refusal", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := cmdAttach(paths, []string{"--id", decoyName}, &out, &errOut); code != 1 {
+		t.Fatalf("attach --id decoy code=%d out=%q err=%q, want refusal", code, out.String(), errOut.String())
+	}
+}
+
 // Regression: --purge refuses while a verified keeper session
 // exists, since purging would delete its runtime socket/metadata
 // out from under a running child.

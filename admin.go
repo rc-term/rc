@@ -267,6 +267,13 @@ func (d *Daemon) adminShare(ctx context.Context, sessionName string, pid int, ex
 	if err != nil {
 		return AdminShareResponse{}, err
 	}
+	// Closure H14 (delta2): never commit after the handler
+	// budget expired — the client may already have reported
+	// failure, and a late commit would make its answer a lie.
+	// The share is idempotent, so the client can simply retry.
+	if ctx.Err() != nil {
+		return AdminShareResponse{}, &adminError{http.StatusGatewayTimeout, "share outcome uncertain: handler budget exceeded before commit; retry or check rc status"}
+	}
 	share, added, err := d.store.AddShare(meta)
 	if err != nil {
 		return AdminShareResponse{}, err

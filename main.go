@@ -1612,13 +1612,22 @@ func resolveSessionForArg(paths Paths, selector string, pid int, stdout, stderr 
 	return resolveSessionArg(paths, selector, stdout, stderr)
 }
 
+// findSessionByID returns the discovered session with exactly
+// this SID (closure M17): no name, prefix or PID fallback, ever.
+func findSessionByID(paths Paths, exactID string) (discoveredSession, bool) {
+	for _, s := range discoverSessions(paths.RunDir) {
+		if s.Meta.SID == exactID {
+			return s, true
+		}
+	}
+	return discoveredSession{}, false
+}
+
 // resolveSessionArgID resolves an exact session ID only
 // (closure M17): no name, prefix or PID fallback, ever.
 func resolveSessionArgID(paths Paths, exactID string, stdout, stderr io.Writer) (discoveredSession, int) {
-	for _, s := range discoverSessions(paths.RunDir) {
-		if s.Meta.SID == exactID {
-			return s, 0
-		}
+	if sess, ok := findSessionByID(paths, exactID); ok {
+		return sess, 0
 	}
 	fmt.Fprintf(stderr, "rc: no such session id %q (see 'rc ls')\n", exactID)
 	return discoveredSession{}, 1
@@ -1744,7 +1753,23 @@ func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
 	// selector — still ID-first there.
 	var exactSess *discoveredSession
 	fallbackSelector := ""
-	if pid == 0 {
+	if pid == 0 && strictID {
+		// Closure M17 (delta2): --id resolves by exact SID ONLY.
+		// resolveLocalSelector would fall through to name
+		// matching and could share a decoy session NAMED with
+		// the stale SID string. Retry once for the startup
+		// race, then fail — never fall back.
+		sess, found := findSessionByID(paths, exactID)
+		if !found {
+			time.Sleep(300 * time.Millisecond)
+			sess, found = findSessionByID(paths, exactID)
+			if !found {
+				fmt.Fprintf(stderr, "rc: no such session id %q (see 'rc ls')\n", exactID)
+				return 1
+			}
+		}
+		exactSess = &sess
+	} else if pid == 0 {
 		if selector == "" {
 			sess, code := resolveSessionArg(paths, "", stdout, stderr)
 			if code != 0 {
@@ -2047,8 +2072,13 @@ func cmdRun(paths Paths, args []string, stdout, stderr io.Writer) int {
 	// outcome is always reported: a session that silently is
 	// not reachable from the phone is a trap, not a feature.
 	if serr := shareExactWithDaemon(paths, sess); serr != nil {
-		fmt.Fprintf(syncStderr, "rc: note: this session is local-only for now (not shared): %v\n", serr)
-		fmt.Fprintf(syncStderr, "      share it later with: rc share %s\n", sanitizeTermText(sess.Meta.Name))
+		if errors.Is(serr, context.DeadlineExceeded) {
+			fmt.Fprintf(syncStderr, "rc: note: %v\n", serr)
+			fmt.Fprintf(syncStderr, "      check with: rc status (rc share %s is idempotent and safe to retry)\n", sanitizeTermText(sess.Meta.Name))
+		} else {
+			fmt.Fprintf(syncStderr, "rc: note: this session is local-only for now (not shared): %v\n", serr)
+			fmt.Fprintf(syncStderr, "      share it later with: rc share %s\n", sanitizeTermText(sess.Meta.Name))
+		}
 	}
 	if detach {
 		fmt.Fprintf(stdout, "%s (%s)\n", sess.Meta.Name, sess.Meta.SID)
@@ -2120,7 +2150,15 @@ func shareExactWithDaemon(paths Paths, sess discoveredSession) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	var resp AdminShareResponse
-	return client.doContext(ctx, http.MethodPost, "/admin/share", shareExactRequest(sess), &resp)
+	err = client.doContext(ctx, http.MethodPost, "/admin/share", shareExactRequest(sess), &resp)
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		// Closure H14 (delta2): a client-side deadline must
+		// never be reported as a definite local-only outcome —
+		// the daemon may still commit. Surface uncertainty;
+		// sharing is idempotent so retrying is safe.
+		return fmt.Errorf("share outcome uncertain (deadline exceeded; daemon may have committed): %w", err)
+	}
+	return err
 }
 
 // findLiveSessionByName returns the live discovered session

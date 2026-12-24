@@ -53,7 +53,7 @@ func openPTY() (*ptyPair, error) {
 	if err != nil {
 		return fail(fmt.Errorf("open slave %s: %w", name, err))
 	}
-	return &ptyPair{master: master, slave: slave, slavePath: name}, nil
+	return &ptyPair{master: master, slave: slave, slavePath: name, fd: int(master.Fd())}, nil
 }
 
 // Darwin masters reject TIOCSWINSZ (ENOTTY); sizing happens on an

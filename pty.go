@@ -26,6 +26,14 @@ func ioctlPtr(fd uintptr, req uintptr, arg unsafe.Pointer) error {
 }
 
 func setWinsizeFd(f *os.File, cols, rows int) error {
+	return setWinsizeFdInt(int(f.Fd()), cols, rows)
+}
+
+// setWinsizeFdInt is setWinsizeFd by raw fd. Keeper paths use it
+// with the cached master fd so no os.File.Fd() call resets the
+// O_NONBLOCK flag the keeper installs (closure M07 delta2: Go's
+// os.File.Fd() re-asserts its recorded blocking mode).
+func setWinsizeFdInt(fd int, cols, rows int) error {
 	if cols < 1 {
 		cols = 1
 	}
@@ -39,7 +47,7 @@ func setWinsizeFd(f *os.File, cols, rows int) error {
 		rows = 1000
 	}
 	ws := winsize{Row: uint16(rows), Col: uint16(cols)}
-	return ioctlPtr(f.Fd(), syscall.TIOCSWINSZ, unsafe.Pointer(&ws))
+	return ioctlPtr(uintptr(fd), syscall.TIOCSWINSZ, unsafe.Pointer(&ws))
 }
 
 func getWinsizeFd(f *os.File) (int, int, error) {
@@ -58,6 +66,12 @@ type ptyPair struct {
 	master    *os.File
 	slave     *os.File // nil after closeSlave
 	slavePath string
+	// fd is the cached master descriptor, captured ONCE at open.
+	// Keeper hot paths must use it instead of master.Fd(): every
+	// os.File.Fd() call re-asserts Go's recorded file mode and
+	// silently clears an externally installed O_NONBLOCK
+	// (closure M07 delta2, measured on Darwin).
+	fd int
 }
 
 func (p *ptyPair) closeSlave() {
