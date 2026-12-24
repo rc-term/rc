@@ -244,6 +244,11 @@ func cmdDaemon(paths Paths, args []string, stdout, stderr io.Writer) int {
 	code := 0
 	select {
 	case <-ctx.Done():
+	case <-d.Done():
+		// Stop completed via the admin RPC (or another path
+		// that bypasses signals/Fatal): exit instead of
+		// leaking a zombie daemon. The Stop call below is
+		// idempotent (stopOnce) and returns immediately.
 	case err := <-d.Fatal():
 		if err != nil {
 			fmt.Fprintf(stderr, "rc: daemon error: %v\n", err)
@@ -847,6 +852,8 @@ func liveConfigDiffers(st AdminStatus, saved Config) bool {
 		st.VerifierURL != saved.VerifierURL ||
 		st.PublicURL != saved.PublicURL ||
 		st.TunnelMode != saved.TunnelMode ||
+		st.CloudflaredPath != saved.CloudflaredPath ||
+		st.TunnelConfig != saved.TunnelConfig ||
 		st.Listen != saved.Listen ||
 		st.RequirePoP != saved.RequirePoP
 }
@@ -962,6 +969,15 @@ func canonicalDataDir(paths Paths) string {
 // symlink aliases resolved). Only the default instance may be
 // managed through the global launchd label / installation paths.
 func isDefaultInstance(paths Paths) bool {
+	// Closure H02: an explicit RC_HOME — even one pointing at
+	// ~/.rc, and even with a relocated HOME — is an isolated
+	// instance. Identity by path equality alone lets a forged
+	// HOME select the GLOBAL launchd label for a non-default
+	// data dir. Only the ambient default (no RC_HOME in env)
+	// may manage the global installation.
+	if os.Getenv("RC_HOME") != "" {
+		return false
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return false
@@ -1596,46 +1612,75 @@ func resolveSessionForArg(paths Paths, selector string, pid int, stdout, stderr 
 	return resolveSessionArg(paths, selector, stdout, stderr)
 }
 
+// resolveSessionArgID resolves an exact session ID only
+// (closure M17): no name, prefix or PID fallback, ever.
+func resolveSessionArgID(paths Paths, exactID string, stdout, stderr io.Writer) (discoveredSession, int) {
+	for _, s := range discoverSessions(paths.RunDir) {
+		if s.Meta.SID == exactID {
+			return s, 0
+		}
+	}
+	fmt.Fprintf(stderr, "rc: no such session id %q (see 'rc ls')\n", exactID)
+	return discoveredSession{}, 1
+}
+
 func cmdDiscover(paths Paths, args []string, stdout, stderr io.Writer) int {
 	return cmdList(paths, args, stdout, stderr)
 }
 
 // parseSelectorArg parses [<session>] [--pid <pid>] shared by
 // attach/share/stop. Returns selector ("" = interactive) and pid.
-func parseSelectorArg(cmd string, args []string, stderr io.Writer) (string, int, bool) {
+func parseSelectorArg(cmd string, args []string, stderr io.Writer) (string, int, string, bool) {
 	selector := ""
 	pid := 0
+	exactID := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--pid":
 			if i+1 >= len(args) {
 				fmt.Fprintf(stderr, "rc: --pid requires a value\n")
-				return "", 0, false
+				return "", 0, "", false
 			}
 			i++
 			parsed, aerr := strconv.Atoi(args[i])
 			if aerr != nil || parsed <= 1 {
 				fmt.Fprintf(stderr, "rc: invalid pid %q\n", args[i])
-				return "", 0, false
+				return "", 0, "", false
 			}
 			pid = parsed
+		case "--id":
+			// Closure M17: exact session-ID addressing (used by
+			// the dashboard). Never falls back to name/prefix
+			// matching — a stale ID whose session exited must
+			// not resolve to a new session that happens to
+			// carry that string as its name.
+			if i+1 >= len(args) {
+				fmt.Fprintf(stderr, "rc: --id requires a value\n")
+				return "", 0, "", false
+			}
+			i++
+			if !keeperSIDRe.MatchString(args[i]) {
+				fmt.Fprintf(stderr, "rc: invalid session id %q\n", args[i])
+				return "", 0, "", false
+			}
+			exactID = args[i]
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				fmt.Fprintf(stderr, "rc: unknown %s option %q\n", cmd, args[i])
-				return "", 0, false
+				return "", 0, "", false
 			}
 			if selector != "" {
-				fmt.Fprintf(stderr, "rc: usage: rc %s [<session>] | rc %s --pid <pid>\n", cmd, cmd)
-				return "", 0, false
+				fmt.Fprintf(stderr, "rc: usage: rc %s [<session>] | rc %s --pid <pid> | rc %s --id <session-id>\n", cmd, cmd, cmd)
+				return "", 0, "", false
 			}
 			selector = args[i]
 		}
 	}
-	if selector != "" && pid != 0 {
-		fmt.Fprintf(stderr, "rc: usage: rc %s [<session>] | rc %s --pid <pid>\n", cmd, cmd)
-		return "", 0, false
+	if (selector != "" && pid != 0) || (exactID != "" && (selector != "" || pid != 0)) {
+		fmt.Fprintf(stderr, "rc: usage: rc %s [<session>] | rc %s --pid <pid> | rc %s --id <session-id>\n", cmd, cmd, cmd)
+		return "", 0, "", false
 	}
-	return selector, pid, true
+	return selector, pid, exactID, true
 }
 
 func localAttachFiles() (termFile, winsizeFile *os.File) {
@@ -1655,11 +1700,17 @@ func localAttachFiles() (termFile, winsizeFile *os.File) {
 
 // cmdAttach attaches the local terminal to a managed session.
 func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
-	selector, pid, ok := parseSelectorArg("attach", args, stderr)
+	selector, pid, exactID, ok := parseSelectorArg("attach", args, stderr)
 	if !ok {
 		return 2
 	}
-	sess, code := resolveSessionForArg(paths, selector, pid, stdout, stderr)
+	var sess discoveredSession
+	var code int
+	if exactID != "" {
+		sess, code = resolveSessionArgID(paths, exactID, stdout, stderr)
+	} else {
+		sess, code = resolveSessionForArg(paths, selector, pid, stdout, stderr)
+	}
 	if code != 0 {
 		return code
 	}
@@ -1671,10 +1722,17 @@ func cmdAttach(paths Paths, args []string, stdout, stderr io.Writer) int {
 // daemon resolves the selector authoritatively (name/sid/pid among
 // live keepers); interactive selection happens locally.
 func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
-	selector, pid, ok := parseSelectorArg("share", args, stderr)
+	selector, pid, exactID, ok := parseSelectorArg("share", args, stderr)
 	if !ok {
 		return 2
 	}
+	if exactID != "" {
+		selector = exactID
+	}
+	// Strict ID mode (closure M17): never fall back to daemon
+	// selector resolution, which could name-match a different
+	// session carrying this SID string as its name.
+	strictID := exactID != ""
 	// Resolve the selector LOCALLY to an exact session identity
 	// and share by that identity: posting the raw selector would
 	// let the daemon resolve it and could divert the share to a
@@ -1696,7 +1754,19 @@ func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
 		} else if sess, ok := resolveLocalSelector(paths.RunDir, selector); ok {
 			exactSess = &sess
 		} else {
-			fallbackSelector = selector
+			// Closure H14: discovery can race a keeper that
+			// just started (meta written, PID token not yet
+			// visible). Retry once after a brief pause before
+			// falling back to daemon-side selector resolution.
+			time.Sleep(300 * time.Millisecond)
+			if sess, ok := resolveLocalSelector(paths.RunDir, selector); ok {
+				exactSess = &sess
+			} else if strictID {
+				fmt.Fprintf(stderr, "rc: no such session id %q (see 'rc ls')\n", selector)
+				return 1
+			} else {
+				fallbackSelector = selector
+			}
 		}
 	}
 	client, err := newAdminClient(paths)
@@ -1732,11 +1802,17 @@ func cmdShare(paths Paths, args []string, stdout, stderr io.Writer) int {
 
 // cmdStop gracefully stops a managed session via its keeper.
 func cmdStop(paths Paths, args []string, stdout, stderr io.Writer) int {
-	selector, pid, ok := parseSelectorArg("stop", args, stderr)
+	selector, pid, exactID, ok := parseSelectorArg("stop", args, stderr)
 	if !ok {
 		return 2
 	}
-	sess, code := resolveSessionForArg(paths, selector, pid, stdout, stderr)
+	var sess discoveredSession
+	var code int
+	if exactID != "" {
+		sess, code = resolveSessionArgID(paths, exactID, stdout, stderr)
+	} else {
+		sess, code = resolveSessionForArg(paths, selector, pid, stdout, stderr)
+	}
 	if code != 0 {
 		return code
 	}
@@ -1744,13 +1820,20 @@ func cmdStop(paths Paths, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "rc: stop %s: %v\n", sess.Meta.Name, err)
 		return 1
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(sess.Dir); os.IsNotExist(err) {
 			fmt.Fprintf(stdout, "stopped %s (%s)\n", sess.Meta.Name, shortSID(sess.Meta.SID))
 			return 0
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	// Closure H14: the session dir is keeper-cleaned; if the
+	// keeper process itself is verifiably gone (PID + start
+	// token), the stop happened even if dir removal lagged.
+	if sess.Meta.KeeperPID > 0 && pidStartToken(sess.Meta.KeeperPID) == 0 && !pidAlive(sess.Meta.KeeperPID) {
+		fmt.Fprintf(stdout, "stopped %s (%s)\n", sess.Meta.Name, shortSID(sess.Meta.SID))
+		return 0
 	}
 	fmt.Fprintf(stderr, "rc: stop %s: keeper still shutting down\n", sess.Meta.Name)
 	return 1
@@ -2029,7 +2112,12 @@ func shareExactWithDaemon(paths Paths, sess discoveredSession) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	// Closure H14: the client budget must EXCEED the handler's
+	// 5s share budget — at 1.5s the client reported local-only
+	// while the daemon went on to commit the share, a visible
+	// false result. 6s covers handler time plus margin; an
+	// absent daemon still fails instantly at dial.
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	var resp AdminShareResponse
 	return client.doContext(ctx, http.MethodPost, "/admin/share", shareExactRequest(sess), &resp)

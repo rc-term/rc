@@ -276,11 +276,18 @@ func (s *Store) load() error {
 		seenSession[sh.SessionID] = true
 	}
 	s.state = st
+	// Assign a live generation to every loaded share (closure
+	// H09): generation 0 must never be issued by MatchShareGen
+	// in-process, or an unshare+re-share across a restart would
+	// validate against the plain-existence check.
+	for _, sh := range st.Shares {
+		s.bumpShareGenLocked(sh.SessionID)
+	}
 	return nil
 }
 
 func clonePersistedState(st persistedState) persistedState {
-	out := persistedState{Version: st.Version, BundleVersion: st.BundleVersion, MinBundleVersion: st.MinBundleVersion}
+	out := persistedState{Version: st.Version, BundleVersion: st.BundleVersion, MinBundleVersion: st.MinBundleVersion, BundleSHA: st.BundleSHA}
 	if st.Devices != nil {
 		out.Devices = append([]Device(nil), st.Devices...)
 	}

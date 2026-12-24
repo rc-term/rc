@@ -66,6 +66,7 @@ type Daemon struct {
 	httpAddr      string
 	stopOnce      sync.Once
 	stopErr       error
+	stopDone      chan struct{} // closed once when Stop completes
 	fatalCh       chan error
 	started       bool
 	ownsSocket    bool
@@ -127,15 +128,16 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Daemon{
-		paths:   paths,
-		cfg:     cfg,
-		backend: backend,
-		store:   store,
-		web:     web,
-		logger:  logger,
-		ctx:     ctx,
-		cancel:  cancel,
-		fatalCh: make(chan error, 4),
+		paths:    paths,
+		cfg:      cfg,
+		backend:  backend,
+		store:    store,
+		web:      web,
+		logger:   logger,
+		ctx:      ctx,
+		cancel:   cancel,
+		fatalCh:  make(chan error, 4),
+		stopDone: make(chan struct{}),
 	}
 	if cfg.E2EEListen != "" {
 		d.publisher = newBundlePublisher(macIdentity, store)
@@ -192,6 +194,12 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 }
 
 func (d *Daemon) Fatal() <-chan error { return d.fatalCh }
+
+// Done is closed when Stop completes, however Stop was initiated
+// (signal, /admin/shutdown RPC, test). The daemon main loop
+// selects on it so RPC stops exit the process instead of
+// leaking a socket-less zombie.
+func (d *Daemon) Done() <-chan struct{} { return d.stopDone }
 
 func (d *Daemon) HTTPAddr() string { return d.httpAddr }
 func (d *Daemon) Socket() string   { return d.paths.Socket }
@@ -600,7 +608,15 @@ const (
 // supersedes it, so a stale timer can never disable a newer exposure
 // window. Expiry closes live connections and underlying sockets
 // immediately (trackedConn termination in SetEnabled).
-func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) error {
+// boolPtr returns a pointer to b (explicit read-only choices).
+func boolPtr(b bool) *bool { return &b }
+
+// setExposure transitions exposure. readOnly nil means "retain
+// the gate's current read-only policy", resolved UNDER d.mu at
+// transition time — never by a caller-side pre-read that a
+// concurrent explicit enable can stale (closure H07). The CLI
+// always passes an explicit pointer; the dashboard passes nil.
+func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly *bool) error {
 	if d.exposeGate == nil {
 		return errors.New("no remote listener is configured (e2ee_listen)")
 	}
@@ -646,7 +662,13 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly bool) err
 		d.mu.Unlock()
 		return errors.New("daemon is shutting down")
 	}
-	d.setExposureLocked(true, ttl, readOnly)
+	ro := false
+	if readOnly != nil {
+		ro = *readOnly
+	} else {
+		_, ro, _, _ = d.exposeGate.state().policy()
+	}
+	d.setExposureLocked(true, ttl, ro)
 	gen := d.exposeGen
 	var mt *managedTunnel
 	if d.cfg.TunnelMode == "managed" {
@@ -1193,6 +1215,15 @@ func (d *Daemon) Stop(ctx context.Context) error {
 			if err != nil && d.stopErr == nil {
 				d.stopErr = err
 			}
+		}
+		// Wake the daemon main loop: an RPC-initiated Stop never
+		// arrives via signal/Fatal, and without this the process
+		// would sleep forever after releasing socket+lock,
+		// leaking a zombie daemon per isolated stop (closure
+		// review NEW-shutdown). Done is closed exactly once by
+		// stopOnce.
+		if d.stopDone != nil {
+			close(d.stopDone)
 		}
 	})
 	return d.stopErr

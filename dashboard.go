@@ -207,7 +207,9 @@ func runDashboardMsg(paths Paths, stdin io.Reader, stdout io.Writer, termFile *o
 		case <-sigCh:
 			return dashNone, "", 0
 		case <-ticker.C:
-			if len(d.pending) == 1 && d.pending[0] == 0x1b && time.Since(d.pendingAt) > 100*time.Millisecond {
+			if len(d.pending) == 1 && d.pending[0] == 0x1b && !d.pasting && time.Since(d.pendingAt) > 100*time.Millisecond {
+				// Closure M16: a lone ESC inside a bracketed
+				// paste is payload, not a mode cancel.
 				d.pending = nil
 				d.cancelModes()
 			}
@@ -299,6 +301,11 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 		badge = d.c("32;1", "REMOTE ON")
 	case "DEGRADED":
 		badge = d.c("31;1", "REMOTE DEGRADED")
+	}
+	if !daemonOK && d.daemonUnknown {
+		// Closure M12: daemon state unknown must never render
+		// an OFF badge — remote state is NOT confirmed OFF.
+		badge = d.c("31;1", "REMOTE ?")
 	}
 	sep := strings.Repeat("─", 52)
 	line(d.c("1", "RC") + "  Self-hosted remote terminal          " + badge)
@@ -484,6 +491,13 @@ func (d *dashboard) handleKeys(data []byte, st AdminStatus, daemonOK bool) (dash
 			// in prompt/confirm modes ESC cancels; in normal mode
 			// the combo is ignored whole, never leaked as a key
 			// (an accidental Alt+O must not toggle exposure).
+			// Inside a bracketed paste ESC is payload (closure
+			// M16): consume ESC+byte without cancelling modes
+			// or leaving paste mode — only ESC[201~ ends it.
+			if d.pasting {
+				i++
+				continue
+			}
 			d.cancelModes()
 			i++
 			continue
@@ -866,7 +880,9 @@ func cmdDashboard(paths Paths, stdout, stderr io.Writer) int {
 	env := os.Environ()
 	switch act {
 	case dashAttach:
-		argv = []string{exe, "attach", arg}
+		// Closure M17: attach by exact ID only — a stale SID
+		// must never fall through to name matching.
+		argv = []string{exe, "attach", "--id", arg}
 	case dashRun:
 		fields, ferr := splitPromptArgs(arg)
 		if ferr != nil || len(fields) == 0 {

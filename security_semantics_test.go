@@ -513,6 +513,31 @@ func TestDashboardPasteNeverDispatches(t *testing.T) {
 	}
 }
 
+// Closure M16: ESC+byte INSIDE a bracketed paste is payload.
+// It must neither cancel modes nor clear pasting — otherwise
+// the following pasted 'o' would dispatch toggleRemote.
+func TestDashboardPasteEscIsPayload(t *testing.T) {
+	st := AdminStatus{Sessions: []AdminSessionStatus{{ID: "id-one", Name: "one"}}}
+	d := &dashboard{paths: Paths{}}
+	act, _, _ := d.handleKeys([]byte("\x1b[200~\x1b\x6fo\x1b[201~"), st, false)
+	if act != dashNone {
+		t.Fatalf("pasted ESC+o dispatched action %v", act)
+	}
+	if d.pasting {
+		t.Fatal("paste end marker did not clear pasting state")
+	}
+	// ESC inside the paste must not cancel an armed confirm.
+	d.mode = dashConfirmRevoke
+	d.pendingRevokeID = "dev-1"
+	act, _, _ = d.handleKeys([]byte("\x1b[200~\x1by\x1b[201~"), st, false)
+	if act != dashNone {
+		t.Fatalf("pasted ESC+y dispatched action %v", act)
+	}
+	if d.mode != dashConfirmRevoke || d.pendingRevokeID != "dev-1" {
+		t.Fatal("pasted ESC disarmed the revoke confirmation")
+	}
+}
+
 // M17: prompt splitting honors quotes and rejects unclosed ones.
 func TestSplitPromptArgs(t *testing.T) {
 	cases := []struct {

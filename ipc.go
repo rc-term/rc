@@ -266,6 +266,15 @@ func discoverSessionsCore(runDir string, strict bool) ([]discoveredSession, erro
 		dir := filepath.Join(runDir, name)
 		meta, ok := readVerifiedMeta(dir, name)
 		if !ok {
+			// Closure H14: a briefly-invalid entry during keeper
+			// startup/cleanup (e.g. PID token not yet visible to
+			// ps) must not abort strict discovery. Retry once
+			// after a short pause; only a persistently invalid
+			// entry fails strict mode.
+			time.Sleep(120 * time.Millisecond)
+			meta, ok = readVerifiedMeta(dir, name)
+		}
+		if !ok {
 			if strict {
 				return nil, fmt.Errorf("invalid or unverifiable session entry %s", name)
 			}

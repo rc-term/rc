@@ -77,7 +77,7 @@
   // hash at the same version, or replace the pinned Mac identity
   // is refused (err.rcPinConflict) — a slow stale tab finishing
   // after a newer one can never roll the pins back.
-  function pinPutAll(db, entries) {
+  function pinPutAll(db, entries, expectedRelay) {
     return new Promise(function (resolve, reject) {
       var tx = db.transaction('kv', 'readwrite');
       var store = tx.objectStore('kv');
@@ -92,10 +92,16 @@
       tx.onerror = function () { fail(tx.error); };
       tx.onabort = function () { fail(tx.error); };
       var cur = {};
-      var keys = ['macPub', 'bundleVersion', 'bundleSha'];
+      var keys = ['macPub', 'bundleVersion', 'bundleSha', 'relay'];
       function getNext(i) {
         if (i >= keys.length) {
           if (cur.macPub && entries.macPub && cur.macPub !== entries.macPub) { conflict(); return; }
+          // Relay rollback guard (closure H12): this tab may
+          // advance the relay only from the value IT read at
+          // boot (expectedRelay). If another tab already moved
+          // the relay since, this tab is stale — refuse instead
+          // of resurrecting the old relay.
+          if (entries.relay !== undefined && (cur.relay || null) !== (expectedRelay || null)) { conflict(); return; }
           var curVer = cur.bundleVersion || 0;
           if ((entries.bundleVersion || 0) < curVer) { conflict(); return; }
           if ((entries.bundleVersion || 0) === curVer && cur.bundleSha && entries.bundleSha && cur.bundleSha !== entries.bundleSha) { conflict(); return; }
@@ -348,13 +354,19 @@
         minVersion: Math.max(floor, fragMin),
         bundleVersion: man.version,
         bundleSha: man.sha256,
-      });
+      }, storedRelay);
     } catch (e) {
       if (e && e.rcPinConflict) {
         fail('A newer trusted app was already pinned by another tab. Closing this tab and reopening rc uses it.');
       } else {
         fail('rc could not save its trust pins on this device (storage unavailable or full). Refusing to load unpinned — free space or disable private browsing, then reopen rc.');
       }
+      return;
+    }
+    // Final expiry recheck immediately before execution (the
+    // pin transaction itself may have taken arbitrarily long).
+    if (man.expiresUnix <= Math.floor(Date.now() / 1000)) {
+      fail('The bundle manifest has expired. Check that your Mac clock is correct, then reopen rc.');
       return;
     }
     window.__RC_CONFIG__ = {

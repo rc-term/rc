@@ -34,12 +34,17 @@ type AdminStatus struct {
 	// this policy instead of silently becoming writable.
 	ExposeReadOnly bool   `json:"expose_read_only,omitempty"`
 	TunnelMode     string `json:"tunnel_mode,omitempty"`
-	TunnelRunning  bool   `json:"tunnel_running,omitempty"`
-	PublicURL      string `json:"public_url"`
-	SharedSessions int    `json:"shared_sessions"`
-	Devices        int    `json:"devices"`
-	DeviceName     string `json:"device_name,omitempty"`
-	ExpiredDevices int    `json:"expired_devices,omitempty"`
+	// Managed-tunnel connector identity (closure H13): setup
+	// reconciliation must restart the daemon when these change,
+	// not only on listener changes.
+	CloudflaredPath string `json:"cloudflared_path,omitempty"`
+	TunnelConfig    string `json:"tunnel_config,omitempty"`
+	TunnelRunning   bool   `json:"tunnel_running,omitempty"`
+	PublicURL       string `json:"public_url"`
+	SharedSessions  int    `json:"shared_sessions"`
+	Devices         int    `json:"devices"`
+	DeviceName      string `json:"device_name,omitempty"`
+	ExpiredDevices  int    `json:"expired_devices,omitempty"`
 	// UX status model (additive): per-session attach state, live
 	// E2EE client count/last handshake, managed-tunnel readiness.
 	Sessions          []AdminSessionStatus `json:"sessions,omitempty"`
@@ -186,6 +191,8 @@ func (d *Daemon) status() AdminStatus {
 		ReadOnly:          exposed && d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
 		ExposeReadOnly:    d.exposeGate != nil && d.exposeGate.state().readOnly.Load(),
 		TunnelMode:        d.cfg.TunnelMode,
+		CloudflaredPath:   d.cfg.CloudflaredPath,
+		TunnelConfig:      d.cfg.TunnelConfig,
 		TunnelRunning:     d.tunnelRunning(),
 		PublicURL:         d.cfg.PublicURL,
 		SharedSessions:    shares,
@@ -639,20 +646,17 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, &adminError{http.StatusConflict, "no remote listener is configured (e2ee_listen)"})
 				return
 			}
-			readOnly := false
-			{
-				_, policyRO, _, _ := d.exposeGate.state().policy()
-				readOnly = policyRO
-			}
-			if req.ReadOnly != nil {
-				readOnly = *req.ReadOnly
-			}
+			// Pass the pointer through untouched: nil (bare
+			// enable) retains the gate policy resolved under
+			// d.mu inside setExposure — a handler-side pre-read
+			// here could stale-overwrite a concurrent explicit
+			// read-only enable (closure H07).
 			if req.TTLSeconds < 0 || req.TTLSeconds > int64(maxExposeTTL/time.Second) {
 				writeAdminError(w, &adminError{http.StatusBadRequest, "ttl_seconds out of range"})
 				return
 			}
 			ttl := time.Duration(req.TTLSeconds) * time.Second
-			if err := d.setExposure(req.Enabled, ttl, readOnly); err != nil {
+			if err := d.setExposure(req.Enabled, ttl, req.ReadOnly); err != nil {
 				writeAdminError(w, &adminError{http.StatusBadRequest, err.Error()})
 				return
 			}

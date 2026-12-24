@@ -334,6 +334,51 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 // Regression: a broken stdout (piped to head) ends the local
 // attach promptly as a clean local detach instead of consuming
 // frames until the session ends.
+// Closure M15: with a wedged child (keeper input queue full,
+// send queue full), Ctrl+\ must still detach the client within
+// the drain grace — detach scanning must never block behind
+// the send queue.
+func TestLocalClientDetachWhileWedged(t *testing.T) {
+	paths := testDaemonPaths(t)
+	_, sess := keeperBackendForTest(t, paths, "wedged", "/bin/sh", "-c", "exec sleep 30")
+	pty, err := openPTY()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pty.master.Close()
+	defer pty.slave.Close()
+	var stderrBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runLocalClient(sess.SocketPath, "wedged", pty.slave, pty.slave, nil, io.Discard, &stderrBuf)
+	}()
+	// Let the client set raw mode before flooding.
+	time.Sleep(300 * time.Millisecond)
+	// Flood well past the send-queue capacity (64 x 8 KiB):
+	// the keeper never acks (child never reads), so the queue
+	// wedges. A writer goroutine applies PTY backpressure.
+	wrote := make(chan struct{})
+	go func() {
+		defer close(wrote)
+		chunk := bytes.Repeat([]byte("x"), 8192)
+		for i := 0; i < 90; i++ {
+			if _, werr := pty.master.Write(chunk); werr != nil {
+				return
+			}
+		}
+		_, _ = pty.master.Write([]byte{0x1c}) // Ctrl+\
+	}()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("wedged detach code=%d, want 0 (stderr %q)", code, stderrBuf.String())
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("client did not detach within grace behind wedged keeper (M15)")
+	}
+	<-wrote
+}
+
 func TestLocalClientStdoutBrokenDetaches(t *testing.T) {
 	paths := testDaemonPaths(t)
 	b, sess := keeperBackendForTest(t, paths, "brokenout", "/bin/cat")

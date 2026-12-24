@@ -167,9 +167,7 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	var inputRefused atomic.Int64  // refusal status byte, 0 = none
 	var inputAbandoned atomic.Bool // detach drain gave up with input unsent (M15)
 	sendQueue := make(chan []byte, inputSendQueueCap)
-	senderDone := make(chan struct{})
 	go func() {
-		defer close(senderDone)
 		var pending [][]byte
 		var inFlight [][]byte
 		inputOpen := true
@@ -252,15 +250,6 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			}
 		}
 	}()
-	enqueueChunk := func(chunk []byte) bool {
-		cp := append([]byte{}, chunk...)
-		select {
-		case sendQueue <- cp:
-			return true
-		case <-senderDone:
-			return false
-		}
-	}
 
 	// Input goroutine: stdin -> chunk queue, Ctrl+\ detach aware.
 	// Reads run on their own goroutine so a lone ESC (held as a
@@ -318,17 +307,41 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 			}
 			flushC = flushTimer.C
 		}
+		// Closure M15: forwarded chunks go through a LOCAL
+		// backlog drained into sendQueue by the same select
+		// loop. Scanning (and therefore detach detection) never
+		// blocks behind a full send queue / wedged keeper: the
+		// Ctrl+\\ byte is always reached promptly. The backlog
+		// stays bounded because the reads channel (cap 4) and
+		// the reader goroutine apply backpressure to stdin.
+		var backlog [][]byte
+		flushBacklog := func() {
+			for len(backlog) > 0 {
+				select {
+				case sendQueue <- backlog[0]:
+					backlog = backlog[1:]
+				default:
+					return
+				}
+			}
+		}
 		for {
+			flushBacklog()
+			var spaceC chan []byte
+			var head []byte
+			if len(backlog) > 0 {
+				head = backlog[0]
+				spaceC = sendQueue
+			}
 			select {
 			case r := <-reads:
 				if len(r.data) > 0 {
 					forward, detach := scanner.feed(r.data, termFile != nil)
 					if len(forward) > 0 {
-						if !enqueueChunk(forward) {
-							return
-						}
+						backlog = append(backlog, forward)
 					}
 					if detach {
+						flushBacklog()
 						detached.Store(true)
 						return
 					}
@@ -336,14 +349,15 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				}
 				if r.err != nil {
 					stdinEOF.Store(true)
+					flushBacklog()
 					return
 				}
+			case spaceC <- head:
+				backlog = backlog[1:]
 			case <-flushC:
 				flushC = nil
 				if !scanner.inPaste && len(scanner.pending) > 0 {
-					if !enqueueChunk(scanner.flushPending()) {
-						return
-					}
+					backlog = append(backlog, scanner.flushPending())
 				}
 			case <-done:
 				return

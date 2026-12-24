@@ -600,8 +600,18 @@ func parseVerifierURL(raw string) (*url.URL, error) {
 func normalizedOrigin(u *url.URL) string {
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	origin := u.Scheme + "://" + host
-	if p := u.Port(); p != "" && !((u.Scheme == "https" && p == "443") || (u.Scheme == "http" && p == "80")) {
-		origin += ":" + p
+	// Numeric port comparison: ":0443" IS port 443 to every URL
+	// parser, so string equality would admit a same-origin
+	// verifier spelling (closure H10).
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			if (u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80) {
+				return origin
+			}
+			origin += ":" + strconv.Itoa(n)
+		} else {
+			origin += ":" + p
+		}
 	}
 	return origin
 }
@@ -613,7 +623,8 @@ func verifierOrigin(cfg Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return u.Scheme + "://" + u.Host, nil
+	// Normalized form so Origin matching compares like with like.
+	return normalizedOrigin(u), nil
 }
 
 // verifierSharesRelayOrigin reports whether the configured

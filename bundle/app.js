@@ -337,6 +337,41 @@
     async decHash(ct) { const pt = await e2eeOpen(this.k, this.h, ct, this.n); this.n++; await this.mixHash(ct); return pt; }
     async split() { return e2eeHkdf(this.ck, new Uint8Array(0), 2); }
   }
+  // stageDeviceRecord persists a pre-enrollment (deviceID='')
+  // keypair WITHOUT clobbering a different tab's staged keypair
+  // (closure M09): inside one readwrite transaction it re-reads
+  // the stored record; if another tab already staged a keypair,
+  // that record is adopted (returned) and this tab enrolls with
+  // the SAME key, so the server-side idempotent retry key can
+  // never be overwritten by a racing tab. An enrolled record
+  // (deviceID set) is replaced — a fresh QR enrollment always
+  // stages a fresh identity. Resolves on transaction complete.
+  async function stageDeviceRecord(record) {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('rc-device-key', 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore('keys'); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('keys', 'readwrite');
+      const store = tx.objectStore('keys');
+      let adopted = null;
+      const getReq = store.get('device');
+      getReq.onsuccess = () => {
+        const cur = getReq.result;
+        if (cur && cur.privateKey && cur.publicKey && !cur.deviceID) {
+          adopted = cur;
+        } else {
+          store.put(record, 'device');
+        }
+      };
+      getReq.onerror = () => reject(getReq.error);
+      tx.oncomplete = () => resolve(adopted || record);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
   async function saveDeviceRecord(record) {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open('rc-device-key', 1);
@@ -564,7 +599,10 @@
       // throws we have consumed nothing and a retry is safe.
       // cfg.enroll is cleared only after ready + durable save,
       // so a lost ready never strands the phone at the device cap.
-      await saveDeviceRecord(record);
+      // Conditional stage (closure M09): a racing tab's staged
+      // retry key is adopted, never overwritten.
+      record = await stageDeviceRecord(record);
+      kp = record;
       const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
       const enroll = cfg.enroll;
       const capBytes = __E2EE_ENC__.encode(enroll.cap);

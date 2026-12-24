@@ -100,7 +100,14 @@ func (h *hub) subscribe(sessionID string) (<-chan snapshotEvent, func()) {
 	}
 	m[ch] = struct{}{}
 	if ev, ok := h.last[sessionID]; ok && !ev.Unavailable {
-		sendLatestLocked(ch, ev)
+		// Cached snapshot must still be within its grant: an
+		// unshare(+re-share) since capture invalidates it for
+		// the new subscriber instead of replaying the old
+		// grant's bytes (closure H09). Generation 0 snapshots
+		// (test pollers) are unenforced.
+		if ev.Snapshot.shareGen == 0 || h.shareLive == nil || h.shareLive(sessionID, ev.Snapshot.shareGen) {
+			sendLatestLocked(ch, ev)
+		}
 	}
 	h.mu.Unlock()
 	h.signal()

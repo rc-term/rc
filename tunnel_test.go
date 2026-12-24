@@ -133,7 +133,7 @@ func TestManagedTunnelLifecycleOnOff(t *testing.T) {
 		_ = bystander.Wait()
 	}()
 
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("expose on: %v", err)
 	}
 	if !d.tunnelRunning() {
@@ -156,14 +156,14 @@ func TestManagedTunnelLifecycleOnOff(t *testing.T) {
 		t.Fatalf("state file = %+v, want pid %d with token", st, fakePID)
 	}
 	// Idempotent second on.
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("second expose on: %v", err)
 	}
 	if got := fakeRunPID(t, dir); got != fakePID {
 		t.Fatalf("second on spawned a new tunnel: %d != %d", got, fakePID)
 	}
 
-	if err := d.setExposure(false, 0, false); err != nil {
+	if err := d.setExposure(false, 0, boolPtr(false)); err != nil {
 		t.Fatalf("expose off: %v", err)
 	}
 	waitFor(t, 3*time.Second, func() bool { return !pidAlive(fakePID) }, "fake tunnel stopped after off")
@@ -177,7 +177,7 @@ func TestManagedTunnelLifecycleOnOff(t *testing.T) {
 		t.Fatal("bystander process was terminated by tunnel lifecycle")
 	}
 	// Idempotent off.
-	if err := d.setExposure(false, 0, false); err != nil {
+	if err := d.setExposure(false, 0, boolPtr(false)); err != nil {
 		t.Fatalf("second expose off: %v", err)
 	}
 }
@@ -186,7 +186,7 @@ func TestManagedTunnelTTLStopsTunnel(t *testing.T) {
 	bin, dir := fakeCloudflared(t)
 	e := newFakeTestEnv(t)
 	d, _, _ := managedTunnelTestDaemon(t, e, bin)
-	if err := d.setExposure(true, 1500*time.Millisecond, false); err != nil {
+	if err := d.setExposure(true, 1500*time.Millisecond, boolPtr(false)); err != nil {
 		t.Fatalf("expose on: %v", err)
 	}
 	fakePID := fakeRunPID(t, dir)
@@ -199,7 +199,7 @@ func TestManagedTunnelUnexpectedExitDisablesExposure(t *testing.T) {
 	bin, dir := fakeCloudflared(t)
 	e := newFakeTestEnv(t)
 	d, _, _ := managedTunnelTestDaemon(t, e, bin)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("expose on: %v", err)
 	}
 	fakePID := fakeRunPID(t, dir)
@@ -220,7 +220,7 @@ func TestManagedTunnelStartupFailureRollsBack(t *testing.T) {
 	t.Setenv("FAKECF_FAILRUN", "1")
 	e := newFakeTestEnv(t)
 	d, paths, _ := managedTunnelTestDaemon(t, e, bin)
-	err := d.setExposure(true, time.Hour, false)
+	err := d.setExposure(true, time.Hour, boolPtr(false))
 	if err == nil {
 		t.Fatal("expose on with dying cloudflared succeeded, want error")
 	}
@@ -271,8 +271,19 @@ func TestTunnelOrphanCleanupOnDaemonStart(t *testing.T) {
 	cfg.RequirePoP = true
 	cfg.MaxDevices = 1
 	// Orphan record belonging to THIS instance: home + config
-	// match the daemon that will start (ownership requirement).
-	st := tunnelState{PID: orphanPID, Token: token, Bin: bin, Config: cfg.TunnelConfig, StartedAt: 1, Home: canonicalDataDir(paths)}
+	// match the daemon that will start (ownership requirement),
+	// plus the closure-H04 lock identity and daemon pid.
+	lockPath := filepath.Join(paths.DataDir, "daemon.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	li, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lst := li.Sys().(*syscall.Stat_t)
+	st := tunnelState{PID: orphanPID, Token: token, Bin: bin, Config: cfg.TunnelConfig, StartedAt: 1, Home: canonicalDataDir(paths),
+		DaemonPID: os.Getpid(), LockDev: uint64(lst.Dev), LockIno: lst.Ino}
 	b, _ := json.Marshal(st)
 	if err := os.WriteFile(filepath.Join(paths.DataDir, "tunnel.json"), b, 0o600); err != nil {
 		t.Fatal(err)
@@ -335,6 +346,86 @@ func TestTunnelOrphanCopiedRecordNotSignalled(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(paths.DataDir, "tunnel.json")); err != nil {
 		t.Fatal("copied record must be retained for manual inspection")
+	}
+}
+
+// Closure H04: a record with correct Home/Config/exe/token/lock
+// identity but pointing at a cloudflared that was NOT orphaned
+// by this instance's daemon (parented by an intermediate shell,
+// i.e. user-started) must never authorize signalling.
+func TestTunnelOrphanForeignParentNeverSignalled(t *testing.T) {
+	bin, dir := fakeCloudflared(t)
+	under := filepath.Join(dir, "under.sh")
+	body := "#!/bin/sh\n\"" + bin + "\" tunnel --config \"" + filepath.Join(dir, "x.yml") + "\" run &\nwait $!\n"
+	if err := os.WriteFile(under, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parent := exec.Command(under)
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	parentPID := parent.Process.Pid
+	reaped := make(chan struct{})
+	go func() { _ = parent.Wait(); close(reaped) }()
+	var orphanPID int
+	waitFor(t, 5*time.Second, func() bool {
+		out, err := exec.Command("/usr/bin/pgrep", "-P", strconv.Itoa(parentPID)).Output()
+		if err != nil {
+			return false
+		}
+		for _, f := range strings.Fields(string(out)) {
+			if n, err := strconv.Atoi(f); err == nil {
+				orphanPID = n
+				return true
+			}
+		}
+		return false
+	}, "fake cloudflared child discovered")
+	t.Cleanup(func() {
+		_ = syscall.Kill(orphanPID, syscall.SIGKILL)
+		_ = parent.Process.Kill()
+		select {
+		case <-reaped:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	if ppid := pidParentPID(orphanPID); ppid == 1 || ppid == os.Getpid() {
+		t.Fatalf("test setup invalid: child ppid %d unexpectedly trusted", ppid)
+	}
+	token := pidStartToken(orphanPID)
+	if token == 0 {
+		t.Fatal("no start token")
+	}
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.PublicURL = "https://rc.example.com"
+	cfg.TunnelMode = "managed"
+	cfg.CloudflaredPath = bin
+	cfg.TunnelConfig = filepath.Join(paths.DataDir, "cloudflared.yml")
+	cfg.E2EEListen = "127.0.0.1:" + strconv.Itoa(freeTCPPort(t))
+	cfg.VerifierURL = "https://verify.example"
+	cfg.RequirePoP = true
+	cfg.MaxDevices = 1
+	lockPath := filepath.Join(paths.DataDir, "daemon.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	li, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lst := li.Sys().(*syscall.Stat_t)
+	st := tunnelState{PID: orphanPID, Token: token, Bin: bin, Config: cfg.TunnelConfig, StartedAt: 1, Home: canonicalDataDir(paths),
+		DaemonPID: os.Getpid(), LockDev: uint64(lst.Dev), LockIno: lst.Ino}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(paths.DataDir, "tunnel.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = startTestDaemon(t, e, paths, cfg)
+	time.Sleep(1200 * time.Millisecond)
+	if !pidAlive(orphanPID) {
+		t.Fatal("forged-parent tunnel record authorized signalling a user-started cloudflared")
 	}
 }
 
@@ -495,10 +586,10 @@ func TestManagedTunnelUnexpectedExitAfterSecondOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("first on: %v", err)
 	}
-	if err := d.setExposure(true, 2*time.Hour, true); err != nil {
+	if err := d.setExposure(true, 2*time.Hour, boolPtr(true)); err != nil {
 		t.Fatalf("second on: %v", err)
 	}
 	fakePID := fakeRunPID(t, dir)
@@ -528,7 +619,7 @@ func TestDaemonStopRacesExposeOn(t *testing.T) {
 	t.Setenv("FAKECF_TERM_DELAY", "1")
 	e := newFakeTestEnv(t)
 	d, _, _ := managedTunnelTestDaemon(t, e, bin)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("on: %v", err)
 	}
 	stopDone := make(chan error, 1)
@@ -538,7 +629,7 @@ func TestDaemonStopRacesExposeOn(t *testing.T) {
 		stopDone <- d.Stop(ctx)
 	}()
 	// Race a fresh expose-on against the shutdown.
-	_ = d.setExposure(true, time.Hour, false)
+	_ = d.setExposure(true, time.Hour, boolPtr(false))
 	if err := <-stopDone; err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -557,7 +648,7 @@ func TestSecondStartDoesNotKillLiveTunnel(t *testing.T) {
 	bin, dir := fakeCloudflared(t)
 	e := newFakeTestEnv(t)
 	d, paths, _ := managedTunnelTestDaemon(t, e, bin)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("on: %v", err)
 	}
 	fakePID := fakeRunPID(t, dir)
@@ -590,7 +681,7 @@ func TestConcurrentOffOnSerializesTunnel(t *testing.T) {
 	t.Setenv("FAKECF_TERM_DELAY", "0.5")
 	e := newFakeTestEnv(t)
 	d, _, _ := managedTunnelTestDaemon(t, e, bin)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("on: %v", err)
 	}
 	pid1 := fakeRunPID(t, dir)
@@ -619,9 +710,9 @@ func TestConcurrentOffOnSerializesTunnel(t *testing.T) {
 		}
 	}()
 	offDone := make(chan error, 1)
-	go func() { offDone <- d.setExposure(false, 0, false) }()
+	go func() { offDone <- d.setExposure(false, 0, boolPtr(false)) }()
 	time.Sleep(100 * time.Millisecond)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatalf("concurrent on: %v", err)
 	}
 	close(stopSampling)
@@ -774,7 +865,7 @@ func TestStopTunnelGrandchildAndEscalation(t *testing.T) {
 		t.Setenv("FAKECF_LOG", filepath.Join(dir, "argv.log"))
 		e := newFakeTestEnv(t)
 		d, _, _ := managedTunnelTestDaemon(t, e, bin)
-		if err := d.setExposure(true, time.Hour, false); err != nil {
+		if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 			t.Fatalf("on: %v", err)
 		}
 		return d, regressionTestTunnel(t, d), dir

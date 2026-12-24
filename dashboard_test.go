@@ -319,8 +319,12 @@ func TestUseLaunchdForDaemonRC_HOME(t *testing.T) {
 	}
 	paths.DataDir = dataDir
 	t.Setenv("RC_HOME", dataDir)
-	if !useLaunchdForDaemon(paths) {
-		t.Fatal("launchd not selected for the canonical default instance with plist")
+	// Closure H02: an EXPLICIT RC_HOME — even one resolving to
+	// the canonical ~/.rc — is an isolated instance and must
+	// never select the global launchd label. Only the ambient
+	// default (no RC_HOME in env) manages the installation.
+	if useLaunchdForDaemon(paths) {
+		t.Fatal("launchd selected with explicit RC_HOME at canonical default dir (H02)")
 	}
 	t.Setenv("RC_HOME", "")
 	if !useLaunchdForDaemon(paths) {

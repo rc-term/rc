@@ -46,6 +46,16 @@ type tunnelState struct {
 	// instance: a copied record (home/config mismatch) never
 	// authorizes signalling the recorded PID.
 	Home string `json:"home"`
+	// DaemonPID is the supervising daemon's pid; LockDev/LockIno
+	// identify the daemon.lock file (closure H04). Identity
+	// strings in a record can be edited by a same-user writer,
+	// so orphan cleanup additionally requires the recorded lock
+	// identity to match the live lock file and the tunnel's
+	// parent to be launchd (ppid 1, orphaned) or the recorded
+	// daemon — a user-started cloudflared is never signalled.
+	DaemonPID int    `json:"daemon_pid"`
+	LockDev   uint64 `json:"lock_dev"`
+	LockIno   uint64 `json:"lock_ino"`
 }
 
 type managedTunnel struct {
@@ -374,6 +384,16 @@ func (d *Daemon) writeTunnelStateLocked(mt *managedTunnel, bin string) error {
 		Config:    d.cfg.TunnelConfig,
 		StartedAt: time.Now().UnixMilli(),
 		Home:      canonicalDataDir(d.paths),
+		DaemonPID: os.Getpid(),
+	}
+	// Record the daemon.lock identity if it exists (it must:
+	// this daemon holds the flock). Failure leaves zeros, which
+	// orphan cleanup treats as unverifiable (fail closed).
+	if li, err := os.Stat(filepath.Join(d.paths.DataDir, "daemon.lock")); err == nil {
+		if stt, ok := li.Sys().(*syscall.Stat_t); ok {
+			st.LockDev = uint64(stt.Dev)
+			st.LockIno = stt.Ino
+		}
 	}
 	b, err := json.Marshal(st)
 	if err != nil {
@@ -449,6 +469,23 @@ func (d *Daemon) waitTunnelReady(mt *managedTunnel, gen uint64) error {
 	deadline := time.Now().Add(tunnelReadyTimeout)
 	started := time.Now()
 	for {
+		// Closure M23: re-verify generation every iteration and
+		// refresh a nil capture. OFF between startTunnelLocked
+		// and the initial capture nils the channel; selecting
+		// on nil would block until probe/timeout. The gen check
+		// (bumped by every OFF/new-enable) aborts promptly.
+		d.mu.Lock()
+		genOK := d.exposeGen == gen
+		if genOK && cancelCh == nil {
+			cancelCh = d.exposeCancel
+		}
+		d.mu.Unlock()
+		if !genOK {
+			if !mt.alive() {
+				return fmt.Errorf("cloudflared exited during startup (see daemon log)")
+			}
+			return fmt.Errorf("exposure superseded during tunnel startup")
+		}
 		if d.ctx != nil {
 			select {
 			case <-d.ctx.Done():
@@ -785,6 +822,29 @@ func (d *Daemon) cleanupOrphanTunnel() {
 		d.logger.Printf("tunnel: orphan record in %s does not belong to this instance (home/config mismatch); NOT signalling pid %d — if it is a leftover rc-managed cloudflared, stop it manually and delete the record", path, st.PID)
 		return
 	}
+	// Closure H04: Home/Config are editable strings. Require
+	// the recorded daemon.lock identity to match the live lock
+	// file, and the orphan's parent to be launchd (reparented
+	// after its daemon died) or the recorded daemon pid. A
+	// record forged to point at a user-started cloudflared
+	// (parented by a shell/terminal) fails closed.
+	if st.LockIno == 0 || st.DaemonPID <= 0 {
+		d.logger.Printf("tunnel: orphan record in %s lacks lock/daemon identity; NOT signalling pid %d", path, st.PID)
+		return
+	}
+	lockPath := filepath.Join(d.paths.DataDir, "daemon.lock")
+	if li, err := os.Stat(lockPath); err != nil {
+		d.logger.Printf("tunnel: cannot stat daemon lock for orphan verification (%v); NOT signalling pid %d", err, st.PID)
+		return
+	} else if stt, ok := li.Sys().(*syscall.Stat_t); !ok || uint64(stt.Dev) != st.LockDev || stt.Ino != st.LockIno {
+		d.logger.Printf("tunnel: orphan record lock identity mismatch in %s; NOT signalling pid %d", path, st.PID)
+		return
+	}
+	ppid := pidParentPID(st.PID)
+	if ppid != 1 && ppid != st.DaemonPID && ppid != os.Getpid() {
+		d.logger.Printf("tunnel: orphan pid %d parent is %d (not launchd/recorded daemon %d); NOT signalling — it was not orphaned by this instance's daemon", st.PID, ppid, st.DaemonPID)
+		return
+	}
 	d.logger.Printf("tunnel: stopping orphaned cloudflared pid %d from a previous daemon", st.PID)
 	if pidStartToken(st.PID) != st.Token {
 		_ = os.Remove(path)
@@ -856,11 +916,15 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 }
 
 // Flush emits any buffered partial line (called after Wait).
+// The final partial line gets the same sanitization as
+// newline-terminated lines (closure M05): controls stripped
+// and length bounded before emit.
 func (w *logLineWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.head < len(w.buf) {
-		w.emit(string(w.buf[w.head:]))
+		raw := strings.TrimRight(string(w.buf[w.head:]), "\r")
+		w.emit(truncateDisplay(raw, 512))
 	}
 	w.buf, w.head = nil, 0
 }

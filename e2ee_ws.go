@@ -474,6 +474,15 @@ func (e *E2EEServer) authenticateFlight3(plain []byte, hFinal []byte) (Device, b
 			}
 			return Device{}, false
 		}
+		// Closure H08: the exposure window may have ended DURING
+		// the checks/consume above. Enrollment must never commit
+		// into a dead window — revoke the just-created device
+		// (persisted removal) and fail the handshake. The
+		// capability stays consumed; re-pair issues a fresh one.
+		if e.web.exposureHook != nil && !e.web.exposureHook() {
+			_, _ = e.web.store.Revoke(dev.ID)
+			return Device{}, false
+		}
 		return dev, true
 	}
 	var f flight3Auth

@@ -907,7 +907,7 @@ func TestExposureDoesNotSurviveRestart(t *testing.T) {
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
 	d := startTestDaemon(t, e, paths, cfg)
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatal(err)
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", tlsPort)
@@ -957,7 +957,7 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	if !d.web.readOnly() {
 		t.Fatal("writable before any exposure (gate exists but disabled)")
 	}
-	if err := d.setExposure(true, time.Hour, true); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(true)); err != nil {
 		t.Fatal(err)
 	}
 	if !d.web.readOnly() {
@@ -969,7 +969,7 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.setExposure(false, 0, false); err != nil {
+	if err := d.setExposure(false, 0, boolPtr(false)); err != nil {
 		t.Fatal(err)
 	}
 	if !d.web.readOnly() {
@@ -978,7 +978,7 @@ func TestWriteGateDeniesWhenDisabledOrReadOnly(t *testing.T) {
 	if d.web.consumePoPChallenge(nonce, "dev-gate") {
 		t.Fatal("PoP challenge from ended window still consumable")
 	}
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatal(err)
 	}
 	if d.web.readOnly() {
@@ -1118,14 +1118,14 @@ func TestGatedListenerTemporaryAcceptErrorKeepsSocket(t *testing.T) {
 func TestExposurePublishesBeforeDrain(t *testing.T) {
 	ws := &WebServer{popChallenges: make(map[string]popChallengeEntry)}
 	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}, web: ws}
-	if err := d.setExposure(true, time.Hour, false); err != nil {
+	if err := d.setExposure(true, time.Hour, boolPtr(false)); err != nil {
 		t.Fatal(err)
 	}
 	ws.authGate.RLock() // simulate an in-flight writer
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = d.setExposure(false, 0, false)
+		_ = d.setExposure(false, 0, boolPtr(false))
 	}()
 	deadline := time.Now().Add(3 * time.Second)
 	for d.exposeGate.Enabled() {
@@ -1185,10 +1185,10 @@ func TestGatedListenerServeSurvivesToggleStorm(t *testing.T) {
 
 func TestSetExposureDefaultAndMaxTTL(t *testing.T) {
 	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}}
-	if err := d.setExposure(true, 25*time.Hour, false); err == nil {
+	if err := d.setExposure(true, 25*time.Hour, boolPtr(false)); err == nil {
 		t.Fatal("ttl over 24h accepted")
 	}
-	if err := d.setExposure(true, 0, true); err != nil {
+	if err := d.setExposure(true, 0, boolPtr(true)); err != nil {
 		t.Fatal(err)
 	}
 	until := d.exposedUntil()
@@ -1201,7 +1201,7 @@ func TestSetExposureDefaultAndMaxTTL(t *testing.T) {
 	if !d.exposeGate.state().readOnly.Load() {
 		t.Fatal("read-only window not recorded on gate")
 	}
-	if err := d.setExposure(false, 0, false); err != nil {
+	if err := d.setExposure(false, 0, boolPtr(false)); err != nil {
 		t.Fatal(err)
 	}
 	// Exposure is off (writes denied via !enabled), but the
@@ -1527,7 +1527,7 @@ func TestDisableIfGenGenerationGuard(t *testing.T) {
 
 func TestSetExposureNegativeTTL(t *testing.T) {
 	d := &Daemon{exposeGate: &gatedListener{gate: &gateState{}}}
-	if err := d.setExposure(true, -time.Second, false); err == nil {
+	if err := d.setExposure(true, -time.Second, boolPtr(false)); err == nil {
 		t.Fatal("negative ttl accepted by setExposure")
 	}
 	if d.exposeGate.Enabled() {
@@ -1611,6 +1611,53 @@ func TestPlainHTTPNotBoundWhenE2EEConfigured(t *testing.T) {
 		conn.Close()
 		t.Fatal("plain HTTP port accepted a connection while E2EE is configured")
 	}
+}
+
+// Closure M08: --replace with a FREE device slot must also
+// invalidate every older pending link (the at-cap case is
+// covered by TestPairReplaceClearsPriorPendingEnrollments).
+func TestPairReplaceFreeSlotClearsOlderPending(t *testing.T) {
+	e := newFakeTestEnv(t)
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	cfg.MaxDevices = 1
+	d := startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsePairURL := func(url string) (string, string) {
+		t.Helper()
+		hash := strings.Index(url, "#")
+		if hash < 0 {
+			t.Fatalf("pair URL lacks fragment: %q", url)
+		}
+		secret := strings.SplitN(url[hash+1:], ".", 2)[0]
+		rest := url[:hash]
+		return rest[strings.LastIndex(rest, "/")+1:], secret
+	}
+	pair := func(replace bool) AdminPairResponse {
+		t.Helper()
+		var resp AdminPairResponse
+		if err := admin.do(http.MethodPost, "/admin/pair", map[string]any{"replace": replace}, &resp); err != nil {
+			t.Fatalf("admin pair: %v", err)
+		}
+		return resp
+	}
+	cap0, sec0 := parsePairURL(pair(false).URL)
+	resp1 := pair(true)
+	if resp1.ReplacedDevice != "" {
+		t.Fatalf("free-slot replace reported replaced device %q", resp1.ReplacedDevice)
+	}
+	if _, _, err := d.store.ConsumeEnrollmentWithPubkey(cap0, sec0, "squatter", ""); !errors.Is(err, errInvalidEnrollment) {
+		t.Fatalf("older pending after free-slot replace err=%v want errInvalidEnrollment", err)
+	}
+	cap1, sec1 := parsePairURL(resp1.URL)
+	dev, _, err := d.store.ConsumeEnrollmentWithPubkey(cap1, sec1, "phone", "")
+	if err != nil {
+		t.Fatalf("enroll via free-slot replacement link: %v", err)
+	}
+	_ = dev
 }
 
 func TestPairReplaceClearsPriorPendingEnrollments(t *testing.T) {

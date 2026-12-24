@@ -24,11 +24,13 @@ import (
 )
 
 type keeper struct {
-	dir  string
-	meta sessionMeta
-	pty  *ptyPair
-	cmd  *exec.Cmd
-	vt   *VT
+	dir    string
+	dirDev uint64
+	dirIno uint64
+	meta   sessionMeta
+	pty    *ptyPair
+	cmd    *exec.Cmd
+	vt     *VT
 
 	mu         sync.Mutex
 	conns      map[*kconn]struct{}
@@ -82,6 +84,12 @@ type inputItem struct {
 	data      []byte
 	done      chan bool
 	cancelled atomic.Bool
+	// pasteWrapped marks a bracketed-paste frame: the writer
+	// revalidates bracketed mode at dequeue time so a frame
+	// queued while the mode was ON is never delivered (raw
+	// markers + submitted lines) after the child turned it OFF
+	// during the queue wait (closure H15/M07).
+	pasteWrapped bool
 }
 
 type kconn struct {
@@ -262,8 +270,9 @@ func startKeeperProcess(dir string) (*keeper, error) {
 		pair.master.Close()
 		return nil, err
 	}
+	kDirDev, kDirIno, _ := dirFileID(dir)
 	k := &keeper{
-		dir: dir, pty: pair, cmd: cmd, vt: NewVT(cols, rows),
+		dir: dir, dirDev: kDirDev, dirIno: kDirIno, pty: pair, cmd: cmd, vt: NewVT(cols, rows),
 		conns:    make(map[*kconn]struct{}),
 		listener: ln, exited: make(chan struct{}), drainDone: make(chan struct{}),
 		inputQueue: make(chan *inputItem, 32), inputDone: make(chan struct{}),
@@ -488,19 +497,40 @@ func (k *keeper) inputWriter() {
 		case <-k.inputDone:
 			return
 		case item := <-k.inputQueue:
-			if item.cancelled.Load() {
-				if item.done != nil {
-					item.done <- false
-				}
-				continue
-			}
-			// Sole writer to the master: blocks here (wedged
-			// child) without ever stalling the drain loop.
-			err := k.writePTYLocked(item.data)
-			if item.done != nil {
-				item.done <- err == nil
-			}
+			k.processInputItem(item)
 		}
+	}
+}
+
+// processInputItem writes one queued item (sole PTY writer).
+// A bracketed-paste frame whose mode turned OFF while queued
+// is refused here — never delivered — even though enqueue
+// authorized it under mode ON.
+func (k *keeper) processInputItem(item *inputItem) {
+	if item.cancelled.Load() {
+		if item.done != nil {
+			item.done <- false
+		}
+		return
+	}
+	if item.pasteWrapped && k.vt != nil {
+		k.vtMu.Lock()
+		on := k.vt.BracketedPaste()
+		k.vtMu.Unlock()
+		if !on {
+			if item.done != nil {
+				item.done <- false
+			}
+			return
+		}
+	}
+	// Blocks here (wedged child) without ever stalling the
+	// drain loop. A cancel arriving mid-write cannot interrupt
+	// the write itself; partial delivery is then reported
+	// uncertain by callers.
+	err := k.writePTYLocked(item.data)
+	if item.done != nil {
+		item.done <- err == nil
 	}
 }
 
@@ -538,7 +568,7 @@ func (k *keeper) enqueueInputLocked(data []byte) bool {
 // enqueueTrackedLocked is enqueueInputLocked for callers that
 // need write-completion reporting: done (buffered 1) receives
 // the write outcome. Empty data reports immediate success.
-func (k *keeper) enqueueTrackedLocked(data []byte, done chan bool) (*inputItem, bool) {
+func (k *keeper) enqueueTrackedLocked(data []byte, done chan bool, pasteWrapped ...bool) (*inputItem, bool) {
 	if len(data) == 0 {
 		if done != nil {
 			done <- true
@@ -547,6 +577,9 @@ func (k *keeper) enqueueTrackedLocked(data []byte, done chan bool) (*inputItem, 
 	}
 	cp := append([]byte{}, data...)
 	item := &inputItem{data: cp, done: done}
+	if len(pasteWrapped) > 0 {
+		item.pasteWrapped = pasteWrapped[0]
+	}
 	select {
 	case k.inputQueue <- item:
 		return item, true
@@ -736,10 +769,12 @@ func stripReplaySequences(data []byte) []byte {
 			(priv == '>' && final == 'q')
 	}
 	for i := 0; i < len(data); {
-		// UTF-8 C1 introducers: CSI 9B, OSC 9D, DCS 90.
+		// UTF-8 C1 introducers: CSI 9B, OSC 9D, DCS 90, SOS 98,
+		// PM 9E, APC 9F (closure M14: the SOS/PM/APC forms were
+		// missing from this gate and leaked into replay).
 		if data[i] == 0xc2 && i+1 < len(data) {
 			switch data[i+1] {
-			case 0x9b, 0x9d, 0x90:
+			case 0x9b, 0x9d, 0x90, 0x98, 0x9e, 0x9f:
 				// handled below with a 2-byte introducer
 			default:
 				out = append(out, data[i])
@@ -782,7 +817,12 @@ func stripReplaySequences(data []byte) []byte {
 				j++
 			}
 			if j >= len(data) {
-				out = append(out, data[i:]...)
+				// Unterminated sequence at end of replay-bound
+				// data: drop it (closure M14). The normal path
+				// holds such tails out of the ring; only the
+				// pathological >4096B flush reaches here, and
+				// replaying the partial payload verbatim would
+				// re-execute it in the next terminal.
 				return out
 			}
 			if data[j] < 0x40 || data[j] > 0x7e {
@@ -820,7 +860,12 @@ func stripReplaySequences(data []byte) []byte {
 				j++
 			}
 			if j >= len(data) {
-				out = append(out, data[i:]...)
+				// Unterminated sequence at end of replay-bound
+				// data: drop it (closure M14). The normal path
+				// holds such tails out of the ring; only the
+				// pathological >4096B flush reaches here, and
+				// replaying the partial payload verbatim would
+				// re-execute it in the next terminal.
 				return out
 			}
 			if aborted {
@@ -852,7 +897,12 @@ func stripReplaySequences(data []byte) []byte {
 				j++
 			}
 			if j >= len(data) {
-				out = append(out, data[i:]...)
+				// Unterminated sequence at end of replay-bound
+				// data: drop it (closure M14). The normal path
+				// holds such tails out of the ring; only the
+				// pathological >4096B flush reaches here, and
+				// replaying the partial payload verbatim would
+				// re-execute it in the next terminal.
 				return out
 			}
 			i = j + 2
@@ -1123,7 +1173,7 @@ func (k *keeper) shutdown() {
 		}
 		_ = os.Remove(filepath.Join(k.dir, socketFileName()))
 		close(k.exited)
-		removeOwnSessionDir(k.dir, k.meta.SID)
+		removeOwnSessionDir(k.dir, k.meta.SID, k.dirDev, k.dirIno)
 	})
 }
 
@@ -1404,7 +1454,7 @@ func (k *keeper) handlePaste(c *kconn, payload []byte) {
 				data = wrapped
 			}
 			var ok bool
-			item, ok = k.enqueueTrackedLocked(data, make(chan bool, 1))
+			item, ok = k.enqueueTrackedLocked(data, make(chan bool, 1), bracketed)
 			if !ok {
 				status = inputAckRefusedFull
 			}
@@ -1648,17 +1698,39 @@ func (k *keeper) writeMetaErr(force bool) error {
 }
 
 // removeOwnSessionDir recursively removes dir only when it is
-// still the SID-named, non-symlink directory this process
-// created (fail closed on any substitution).
-func removeOwnSessionDir(dir, sid string) {
+// still the exact directory this process created: SID-named,
+// non-symlink, and matching the dev+inode captured at creation
+// (closure M02 — a replacement directory at the same path must
+// never be removed). Zero identity fails closed.
+func removeOwnSessionDir(dir, sid string, dev, ino uint64) {
 	if sid == "" || filepath.Base(dir) != sid || !keeperSIDRe.MatchString(sid) {
+		return
+	}
+	if dev == 0 && ino == 0 {
 		return
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return
 	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || uint64(st.Dev) != dev || st.Ino != ino {
+		return
+	}
 	_ = os.RemoveAll(dir)
+}
+
+// dirFileID returns the dev+inode identity of a path (Lstat).
+func dirFileID(path string) (uint64, uint64, bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return uint64(st.Dev), st.Ino, true
 }
 
 // ---- launcher (rc run side) ----
@@ -1695,7 +1767,8 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 		return discoveredSession{}, errors.New("could not allocate session id")
 	}
 	lc.SID = sid
-	cleanupDir := func() { removeOwnSessionDir(dir, sid) }
+	dirDev, dirIno, _ := dirFileID(dir)
+	cleanupDir := func() { removeOwnSessionDir(dir, sid, dirDev, dirIno) }
 	launchPath := filepath.Join(dir, launchFileName())
 	f, err := os.OpenFile(launchPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {

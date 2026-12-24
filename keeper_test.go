@@ -670,10 +670,20 @@ func TestStripTerminalQueries(t *testing.T) {
 	if got := stripReplaySequences(plain); string(got) != "plain text" {
 		t.Fatalf("plain mangled: %q", got)
 	}
-	// Incomplete trailing sequence passes through (residual).
+	// Incomplete trailing sequence is DROPPED (closure M14):
+	// the ring path holds split sequences out, so an
+	// unterminated tail here is the pathological-flush case;
+	// replaying it verbatim would re-execute the payload.
 	partial := []byte("x\x1b[6")
-	if got := string(stripReplaySequences(partial)); got != "x\x1b[6" {
+	if got := string(stripReplaySequences(partial)); got != "x" {
 		t.Fatalf("partial mangled: %q", got)
+	}
+	// UTF-8 C1 string introducers strip too (closure M14):
+	// APC (C2 9F) / PM (C2 9E) / SOS (C2 98) payloads and the
+	// UTF-8 OSC form of a clipboard setter never reach replay.
+	utf8In := []byte("a\xc2\x9fPAYLOAD\xc2\x9cb\xc2\x9d52;c;QUJD\x07c")
+	if got := string(stripReplaySequences(utf8In)); got != "abc" {
+		t.Fatalf("utf8 strip = %q want %q", got, "abc")
 	}
 	// Legitimate OSC titles containing '?' must survive: only
 	// query-capable commands with a literal "?" field strip.
@@ -758,6 +768,37 @@ func TestRingAppendHoldsSplitQueries(t *testing.T) {
 	feed("196mF")
 	if got := snap(); !strings.HasSuffix(got, "E\x1b[38;5;196mF") {
 		t.Fatalf("split SGR: ring=%q, want suffix intact sequence", got)
+	}
+}
+
+// Closure M14 (Astra's exact payload shape): a >4096-byte OSC 52
+// split across chunks must not leak into the ring via the
+// pathological-tail flush, and a UTF-8 APC string must strip.
+func TestRingSplitLongOSC52AndUTF8APC(t *testing.T) {
+	k := &keeper{ring: make([]byte, keeperRingCap)}
+	snap := func() string {
+		k.ringMu.Lock()
+		defer k.ringMu.Unlock()
+		return string(k.ringSnapshotLocked())
+	}
+	feed := func(b []byte) {
+		k.ringMu.Lock()
+		k.ringAppendChunkLocked(b)
+		k.ringMu.Unlock()
+	}
+	feed([]byte("\x1b]52;c;"))
+	feed(bytes.Repeat([]byte("0"), 5000))
+	if got := snap(); strings.Contains(got, "0000") {
+		t.Fatalf("long split OSC52 payload leaked into ring (len=%d)", len(got))
+	}
+	feed([]byte("MARK"))
+	if got := snap(); !strings.HasSuffix(got, "MARK") {
+		t.Fatalf("post-OSC text missing: ring suffix=%q", got[max(0, len(got)-16):])
+	}
+	// UTF-8 APC string (C2 9F ... C2 9C ST) strips entirely.
+	feed([]byte("\xc2\x9fMARKER\xc2\x9c"))
+	if got := snap(); strings.Contains(got, "MARKER") {
+		t.Fatalf("UTF-8 APC payload leaked into ring: %q", got[max(0, len(got)-40):])
 	}
 }
 

@@ -38,6 +38,32 @@ func pidStartToken(pid int) int64 {
 	return startTicks + procBootTime()
 }
 
+// pidParentPID returns the parent pid of pid (0 when unknown).
+// /proc/<pid>/stat field 4 (ppid) is index 1 after the last ')'.
+func pidParentPID(pid int) int {
+	if pid <= 0 {
+		return 0
+	}
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0
+	}
+	s := string(data)
+	idx := strings.LastIndex(s, ")")
+	if idx < 0 || idx+2 > len(s) {
+		return 0
+	}
+	fields := strings.Fields(s[idx+2:])
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0
+	}
+	return ppid
+}
+
 func procBootTime() int64 {
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
