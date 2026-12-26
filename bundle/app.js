@@ -643,14 +643,18 @@
     // Flight 3: device authentication, or in-channel enrollment after QR.
     let record = null;
     try { record = await loadDeviceKey(); } catch (_) { record = null; }
-    // Tab closed mid-enrollment recovery (delta5 D5-02): a staged
-    // record without an identity plus a preserved enrolled backup,
-    // on a non-enrollment load (the deferred pin never committed),
-    // restores the previously enrolled identity.
-    if (!cfg.enroll && record && record.privateKey && !record.deviceID) {
+    // Tab closed mid-enrollment recovery (delta5 D5-02, delta6
+    // gap A): a preserved enrolled backup whose capHash differs
+    // from the current record's means staging/saving raced ahead
+    // of the deferred pin commit (tab closed between durable save
+    // and pin commit, or mid-staging) — restore the backup. A
+    // completed enrollment deletes the backup, so this never
+    // fires on the success path.
+    if (!cfg.enroll && record && record.privateKey) {
       try {
         const bk = await loadKeyRecord('device-backup');
-        if (bk && bk.privateKey && bk.deviceID) {
+        if (bk && bk.privateKey && bk.deviceID &&
+            (!record.deviceID || (bk.enrollCapHash && record.enrollCapHash !== bk.enrollCapHash))) {
           await saveKeyRecord('device', bk);
           await deleteKeyRecord('device-backup');
           record = bk;
@@ -701,10 +705,13 @@
       // the browser. An existing backup from an earlier
       // interrupted attempt is never overwritten.
       if (!reusable && record && record.privateKey && record.deviceID) {
-        try {
-          const bk = await loadKeyRecord('device-backup');
-          if (!bk) await saveKeyRecord('device-backup', record);
-        } catch (_) { /* backup is best-effort; staging proceeds */ }
+        // Fail closed (delta6 D5-02 gap B): never stage over the
+        // enrolled identity without a durable backup. A backup
+        // write failure aborts the enrollment BEFORE staging;
+        // the previously enrolled record remains untouched.
+        let bk = null;
+        try { bk = await loadKeyRecord('device-backup'); } catch (_) { bk = null; }
+        if (!bk) await saveKeyRecord('device-backup', record);
       }
       record = { privateKey: kp.privateKey, publicKey: kp.publicKey, deviceID: '', enrollCapHash: capHash };
       try {

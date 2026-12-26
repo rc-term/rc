@@ -96,7 +96,7 @@
       tx.onerror = function () { fail(tx.error); };
       tx.onabort = function () { fail(tx.error); };
       var cur = {};
-      var keys = ['macPub', 'bundleVersion', 'bundleSha', 'relay'];
+      var keys = ['macPub', 'bundleVersion', 'bundleSha', 'relay', 'minVersion'];
       function getNext(i) {
         if (i >= keys.length) {
           // Compare-and-swap against THIS tab's boot-time
@@ -110,6 +110,13 @@
           if (expected) {
             if ((cur.macPub || null) !== (expected.macPub || null)) { conflict(); return; }
             if ((cur.relay || null) !== (expected.relay || null)) { conflict(); return; }
+            // Version/sha CAS too (delta6 D5-01 residual): a tab
+            // whose snapshot predates another tab's bundle
+            // upgrade on the SAME Mac/relay is equally stale —
+            // its replacement must not roll the floor back.
+            if ((cur.bundleVersion || 0) !== (expected.bundleVersion || 0)) { conflict(); return; }
+            if ((cur.minVersion || 0) !== (expected.minVersion || 0)) { conflict(); return; }
+            if ((cur.bundleSha || null) !== (expected.bundleSha || null)) { conflict(); return; }
           }
           // Mac-continuity guards (identity change, version
           // rollback, same-version bundle swap) are skipped
@@ -146,7 +153,7 @@
   // user compares the fingerprint with the Mac terminal (rc pair
   // prints the same value) and taps Trust explicitly. All text
   // goes through textContent — link data is never HTML.
-  function confirmFirstPin(fp, relay, replacing, oldFp, oldRelay) {
+  function confirmFirstPin(fp, relay, replacing, oldFp, oldRelay, transition) {
     return new Promise(function (resolve) {
       if (!out) { resolve(false); return; }
       out.textContent = '';
@@ -159,15 +166,19 @@
       var r = document.createElement('div');
       r.textContent = 'Relay: ' + relay;
       out.appendChild(t); out.appendChild(f); out.appendChild(r);
-      // Replacement (delta5 D5-04): show what is being replaced
-      // so the user can sanity-check the transition, and offer
+      // Transition (delta5 D5-04, delta6 D5-03): show what is
+      // being replaced so the user can sanity-check it, and offer
       // an explicit Cancel that fails closed (nothing pinned).
-      if (replacing && oldFp) {
-        var o = document.createElement('div');
-        o.textContent = 'Previously paired Mac: ' + oldFp;
+      // Relay-only moves show the old relay too.
+      if (transition && (oldFp || oldRelay)) {
+        if (oldFp) {
+          var o = document.createElement('div');
+          o.textContent = 'Previously paired Mac: ' + oldFp;
+          out.appendChild(o);
+        }
         var orr = document.createElement('div');
         orr.textContent = 'Previously paired relay: ' + (oldRelay || '(none)');
-        out.appendChild(o); out.appendChild(orr);
+        out.appendChild(orr);
       }
       var b = document.createElement('button');
       b.type = 'button';
@@ -379,7 +390,7 @@
       if (macChanged && storedMac) {
         try { oldFp = await macFingerprint(b64uDecode(storedMac)); } catch (_) { oldFp = null; }
       }
-      if (!(await confirmFirstPin(fp, relay, macChanged, oldFp, storedRelay))) {
+      if (!(await confirmFirstPin(fp, relay, macChanged, oldFp, storedRelay, macChanged || relayChanged))) {
         fail('Not trusted. If this was unexpected, ignore the link. To pair, scan the QR code shown by rc pair on your Mac.');
         return;
       }
@@ -412,7 +423,10 @@
       bundleVersion: man.version,
       bundleSha: man.sha256,
     };
-    var pinExpected = { macPub: storedMac, relay: storedRelay };
+    var pinExpected = {
+      macPub: storedMac, relay: storedRelay,
+      bundleVersion: storedVer || 0, minVersion: storedMin || 0, bundleSha: storedSha,
+    };
     if (needConfirm) {
       window.__RC_COMMIT_PIN__ = async function () {
         try {

@@ -561,16 +561,39 @@ def main():
                            " return el && el.textContent.includes('fixture'); })()", 25)
         check("e2e2ee: pinned relay reload works after hijack attempt", bool(got))
 
-        # Enroll-link relay hijack (delta D-N2): an unverified
-        # role=enroll fragment must not repoint a pinned device at
-        # an attacker relay. Boot must ignore the fragment relay,
-        # load from the pinned relay, and leave the pin unchanged.
-        enroll_hijack_url = verifier_url + "/#v=2&role=enroll&cap=fake&secret=fake&relay=https%3A%2F%2Fevil.example%3A8443"
+        # Enroll-link relay hijack (delta D-N2, delta6 D5-03): an
+        # unverified role=enroll fragment naming the same Mac but
+        # an attacker relay must not repoint the pinned relay.
+        # Boot fetches the (signature-verified) manifest via the
+        # fragment relay and demands Trust, but the relay PIN
+        # commits only after a successful enrollment redemption
+        # (deferred commit) — a fake cap/secret leaves it intact.
+        # Serve the SAME daemon through a second proxy host so
+        # the attacker relay actually delivers a valid signed
+        # manifest (delta6 D5-03): boot reaches Trust and the
+        # fake-cap enrollment runs end-to-end.
+        hijack_proxy = RelayProxy(daemon_port, cert, key, public_host="rc.test")
+        hijack_proxy.start()
+        enroll_hijack_url = (verifier_url + "/#v=2&role=enroll&cap=fake&secret=fake"
+                             "&relay=https%3A%2F%2Frc.test%3A" + str(hijack_proxy.port))
         ws.call("Page.navigate", {"url": "about:blank"})
         ws.call("Page.navigate", {"url": enroll_hijack_url})
-        # The fake enrollment fails against the pinned relay (the
-        # fragment relay is ignored); a clean subsequent launch
-        # must still load the pinned relay and list sessions.
+        # Delta6 D5-03: actually drive the transition — if boot
+        # reaches the Trust prompt (same Mac, relay change), tap
+        # Trust and let the fake enrollment fail end-to-end. The
+        # relay PIN must still not move (deferred commit); the
+        # earlier version of this control navigated away before
+        # boot finished and only proved DNS failure.
+        prompted_hijack = wait_for(ws, "(() => document.body && (document.body.innerText.includes('Trust this Mac') || document.body.innerText.includes('Re-pair') || document.body.innerText.includes('failed')) )()", 25)
+        check("e2e2ee: enroll-hijack link reaches a decision point (no silent repoint)", bool(prompted_hijack))
+        if prompted_hijack:
+            ws.evaluate("(() => { const bs = [...document.querySelectorAll('button')];"
+                        " const b = bs.find(x => x.textContent.includes('Trust'));"
+                        " if (b) b.click(); return !!b; })()")
+            wait_for(ws, "(() => { const t = document.body ? document.body.innerText : '';"
+                         " return t.includes('Re-pair') || t.includes('failed') || t.includes('expired'); })()", 25)
+        # A clean subsequent launch must still load the pinned
+        # relay and list sessions.
         ws.call("Page.navigate", {"url": "about:blank"})
         ws.call("Page.navigate", {"url": verifier_url + "/"})
         got = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
@@ -583,7 +606,8 @@ def main():
             " g.onsuccess = () => res(g.result || '');"
             " g.onerror = () => rej(g.error); }; r.onerror = () => rej(r.error); })")
         check("e2e2ee: relay pin unchanged after enroll hijack attempt",
-              bool(pin) and "evil.example" not in str(pin), str(pin))
+              pin == relay_url, str(pin))
+        hijack_proxy.close()
 
         # Revocation mid-session must cut access and clear the UI.
         dev_id = ws.evaluate(
