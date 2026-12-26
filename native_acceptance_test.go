@@ -185,6 +185,7 @@ func TestAcceptanceThreeKeepersServerKillAndRediscovery(t *testing.T) {
 	for _, s := range sessions {
 		byName[s.Meta.Name] = s
 		childPIDs = append(childPIDs, s.Meta.ChildPID)
+		registerTestKeeper(s)
 	}
 	for _, n := range names {
 		if _, ok := byName[n]; !ok {
@@ -276,17 +277,39 @@ func startAcceptanceKeeper(t *testing.T, rcHome, name string) (discoveredSession
 	}
 	// Register cleanup IMMEDIATELY after launch succeeds, before
 	// any assertion that could fail: a leaked keeper from this
-	// test must never survive it.
+	// test must never survive it. The discovered identity is
+	// captured before any stop attempt (delta5 D5-12): if the
+	// stop removes metadata while the keeper lingers, cleanup
+	// still owns the exact pid+token. A failed stop is an error,
+	// never silently ignored.
+	var launched *discoveredSession
 	t.Cleanup(func() {
 		stop := exec.Command(acceptanceRCBin(t), "stop", name)
 		stop.Env = acceptanceEnv(rcHome)
-		_ = stop.Run()
-		ensureNamedKeeperStopped(t, acceptancePaths(rcHome).RunDir, name)
+		out, err := stop.CombinedOutput()
+		if launched != nil {
+			// A stop error is only a failure if the keeper is
+			// actually still alive afterwards (delta5 D5-12):
+			// tests that kill the keeper themselves legitimately
+			// get "no such session" here.
+			stillAlive := identityAlive(launched.Meta.KeeperPID, launched.Meta.KeeperStarted)
+			if err != nil && stillAlive {
+				t.Errorf("acceptance cleanup stop %s: %v (%s)", name, err, out)
+			}
+			ensureKeeperStopped(t, *launched)
+		} else {
+			if err != nil {
+				t.Errorf("acceptance cleanup stop %s: %v (%s)", name, err, out)
+			}
+			ensureNamedKeeperStopped(t, acceptancePaths(rcHome).RunDir, name)
+		}
 	})
 	waitCounter(t, counter, 3)
 	paths := acceptancePaths(rcHome)
 	for _, s := range discoverSessions(paths.RunDir) {
 		if s.Meta.Name == name {
+			registerTestKeeper(s)
+			launched = &s
 			return s, counter
 		}
 	}
@@ -406,17 +429,31 @@ func TestAcceptanceSlowReaderFloodBounded(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("run flood: %v (%s)", out, err)
 	}
+	var floodSess *discoveredSession
 	t.Cleanup(func() {
 		stop := exec.Command(acceptanceRCBin(t), "stop", "flood")
 		stop.Env = acceptanceEnv(rcHome)
-		_ = stop.Run()
-		ensureNamedKeeperStopped(t, paths.RunDir, "flood")
+		out, err := stop.CombinedOutput()
+		if floodSess != nil {
+			stillAlive := identityAlive(floodSess.Meta.KeeperPID, floodSess.Meta.KeeperStarted)
+			if err != nil && stillAlive {
+				t.Errorf("acceptance cleanup stop flood: %v (%s)", err, out)
+			}
+			ensureKeeperStopped(t, *floodSess)
+		} else {
+			if err != nil {
+				t.Errorf("acceptance cleanup stop flood: %v (%s)", err, out)
+			}
+			ensureNamedKeeperStopped(t, paths.RunDir, "flood")
+		}
 	})
 	sessions := discoverSessions(paths.RunDir)
 	if len(sessions) != 1 {
 		t.Fatalf("sessions=%d", len(sessions))
 	}
 	sess := sessions[0]
+	registerTestKeeper(sess)
+	floodSess = &sess
 	// Slow reader: local-role conn that never reads.
 	slow, err := dialKeeper(sess.SocketPath, 2*time.Second)
 	if err != nil {

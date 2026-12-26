@@ -1933,6 +1933,13 @@ func dirFileID(path string) (uint64, uint64, bool) {
 // a detached keeper process and waits until it answers IPC. On any
 // failure only the exact keeper process just started (and its fresh
 // session dir) are cleaned up.
+// testKeeperSpawnHook, when non-nil (set only by TestMain in test
+// builds), observes each successful keeper spawn so tests can
+// own every keeper they spawned — including in-process cmdRun
+// spawns that bypass the test helpers (delta5 D5-12). Always nil
+// in production binaries.
+var testKeeperSpawnHook func(discoveredSession)
+
 func startKeeper(rcBin, runDir, name, command string, args []string, cwd string, env []string, cols, rows int) (discoveredSession, error) {
 	if err := ensurePrivateDir(runDir); err != nil {
 		return discoveredSession{}, err
@@ -2048,6 +2055,9 @@ func startKeeper(rcBin, runDir, name, command string, args []string, cwd string,
 				sess.Meta = sessionMeta{SID: sid, Name: ack.Name, KeeperPID: ack.KeeperPID,
 					KeeperStarted: pidStartToken(ack.KeeperPID), ChildPID: ack.ChildPID,
 					Cols: ack.Cols, Rows: ack.Rows, Proto: ack.Proto, Created: time.Now().Unix()}
+			}
+			if testKeeperSpawnHook != nil {
+				testKeeperSpawnHook(sess)
 			}
 			return sess, nil
 		}
