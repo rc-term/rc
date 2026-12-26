@@ -818,11 +818,13 @@ func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 		// locally. Count from a FRESH status: the pre-enable
 		// snapshot predates the rediscovery. Anything still
 		// unshared (e.g. failed validation) gets the manual hint.
-		unshared := 0
-		freshSt := st
-		if fs, ok := fetchDashStatus(d.paths); ok {
-			freshSt = fs
+		freshSt, ok := fetchDashStatus(d.paths)
+		if !ok {
+			// Never report unshared counts from the pre-enable
+			// snapshot: it predates any restore (delta5 D5-08).
+			return mode + " — status unavailable after activation (see rc status)"
 		}
+		unshared := 0
 		for _, s := range freshSt.Sessions {
 			if !s.Shared {
 				unshared++

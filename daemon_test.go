@@ -394,15 +394,19 @@ func TestAdminSocketClientSafetyAndStale(t *testing.T) {
 }
 
 // TestEnableResharesLiveSessionsAfterOff covers the owner-reported
-// acceptance flow: revoking OFF clears share registrations while the
-// keeper session keeps running; turning exposure back ON must
-// re-register the share (daemon-side rediscovery through the same
-// exact-identity AddShare path as `rc share`) so a re-paired phone
-// sees the still-running session again — without any manual
-// re-share and without restarting the session.
+// acceptance flow with delta5 D5-05 semantics: revoking OFF clears
+// share registrations while keeper sessions keep running, recording
+// the exact identities it cleared. Turning exposure back ON restores
+// precisely those identities (exact-identity AddShare path) so a
+// re-paired phone sees the still-running session again — but NEVER
+// sessions that were explicitly unshared or never shared, and an
+// unshare issued while OFF cancels the pending restore.
 func TestEnableResharesLiveSessionsAfterOff(t *testing.T) {
 	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "reshareme", 95, 25, "/bin/cat")
+	sidPrivate := e.startSession(t, "privateme", 95, 25, "/bin/cat")
+	sidLocal := e.startSession(t, "localonly", 95, 25, "/bin/cat")
+	_ = sidLocal // never shared: must never be restored (D5-05)
 	paths := testDaemonPaths(t)
 	cfg := testDaemonConfig(freeTCPPort(t))
 	tlsPort := freeTCPPort(t)
@@ -411,59 +415,128 @@ func TestEnableResharesLiveSessionsAfterOff(t *testing.T) {
 	cfg.RequirePoP = true
 	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
 	cfg.PublicHosts = []string{"rc.test"}
-	d, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Start(); err != nil {
-		t.Fatal(err)
-	}
+	d := startTestDaemon(t, e, paths, cfg)
 	admin, err := newAdminClient(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "reshareme"}, nil); err != nil {
-		t.Fatal(err)
+	share := func(name string) {
+		t.Helper()
+		if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": name}, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := d.store.ListShares(); len(got) != 1 || got[0].SessionID != sid {
-		t.Fatalf("after share: shares = %+v, want 1 for %s", got, sid)
+	unshare := func(name string) {
+		t.Helper()
+		var resp struct {
+			Removed int `json:"removed"`
+		}
+		if err := admin.do(http.MethodPost, "/admin/unshare", map[string]string{"session": name}, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Removed < 1 {
+			t.Fatalf("unshare %s: removed=%d, want >=1", name, resp.Removed)
+		}
 	}
-	// Revoking OFF: shares cleared, session keeper untouched.
-	var off AdminOffResponse
-	if err := admin.do(http.MethodPost, "/admin/off", struct{}{}, &off); err != nil {
-		t.Fatal(err)
+	expose := func(readOnly *bool) bool {
+		t.Helper()
+		var exposeResp struct {
+			Exposed bool `json:"exposed"`
+		}
+		if err := admin.do(http.MethodPost, "/admin/expose", struct {
+			Enabled    bool  `json:"enabled"`
+			TTLSeconds int64 `json:"ttl_seconds,omitempty"`
+			ReadOnly   *bool `json:"read_only,omitempty"`
+		}{Enabled: true, ReadOnly: readOnly}, &exposeResp); err != nil {
+			t.Fatal(err)
+		}
+		return exposeResp.Exposed
 	}
+	off := func() {
+		t.Helper()
+		var offResp AdminOffResponse
+		if err := admin.do(http.MethodPost, "/admin/off", struct{}{}, &offResp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sharedIDs := func() map[string]bool {
+		out := map[string]bool{}
+		for _, sh := range d.store.ListShares() {
+			out[sh.SessionID] = true
+		}
+		return out
+	}
+
+	// Share two sessions, explicitly unshare one, leave one local.
+	share("reshareme")
+	share("privateme")
+	unshare("privateme")
+	if got := sharedIDs(); len(got) != 1 || !got[sid] {
+		t.Fatalf("after share/unshare: shares = %v, want only %s", got, sid)
+	}
+	// Enable read-only first: the policy must survive off -> on
+	// (dashboard bare enable omits read_only; never silently
+	// becomes writable).
+	if !expose(boolPtr(true)) {
+		t.Fatal("expose-on did not report exposed")
+	}
+	off()
 	if got := d.store.ListShares(); len(got) != 0 {
 		t.Fatalf("after off: shares = %+v, want 0", got)
 	}
 	if _, err := e.fake.Meta(context.Background(), sid); err != nil {
 		t.Fatalf("session must survive off: %v", err)
 	}
-	// ON again: rediscovery re-registers the share automatically.
-	var exposeResp struct {
-		Exposed bool `json:"exposed"`
+	// Pending-restore set = exactly what off cleared: reshareme only.
+	pend := d.store.PendingReshares()
+	if len(pend) != 1 || pend[0].SessionID != sid {
+		t.Fatalf("after off: pending = %+v, want only %s", pend, sid)
 	}
-	if err := admin.do(http.MethodPost, "/admin/expose", struct {
-		Enabled    bool  `json:"enabled"`
-		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
-	}{Enabled: true}, &exposeResp); err != nil {
-		t.Fatal(err)
-	}
-	if !exposeResp.Exposed {
+	// ON again: only the recorded identity is restored.
+	if !expose(nil) {
 		t.Fatal("expose-on did not report exposed")
 	}
-	if got := d.store.ListShares(); len(got) != 1 || got[0].SessionID != sid || got[0].Name != "reshareme" {
-		t.Fatalf("after on: shares = %+v, want exact reshare of %s", got, sid)
+	if got := sharedIDs(); len(got) != 1 || !got[sid] || got[sidPrivate] {
+		t.Fatalf("after on: shares = %v, want only restored %s (not unshared %s, not never-shared)", got, sid, sidPrivate)
 	}
-	// Idempotent: a second enable must not duplicate the share.
-	if err := admin.do(http.MethodPost, "/admin/expose", struct {
-		Enabled    bool  `json:"enabled"`
-		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
-	}{Enabled: true}, &exposeResp); err != nil {
+	if got := d.store.PendingReshares(); len(got) != 0 {
+		t.Fatalf("after on: pending = %+v, want drained", got)
+	}
+	// Read-only retained across off -> on with omitted policy.
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.store.ListShares(); len(got) != 1 {
-		t.Fatalf("after second on: shares = %+v, want still 1", got)
+	if !st.ReadOnly {
+		t.Fatal("read-only policy lost across off -> on")
+	}
+	// Idempotent: a second enable must not duplicate or resurrect.
+	if !expose(nil) {
+		t.Fatal("second expose-on did not report exposed")
+	}
+	if got := sharedIDs(); len(got) != 1 {
+		t.Fatalf("after second on: shares = %v, want still 1", got)
+	}
+	// Unshare WHILE OFF cancels the pending restore (D5-05).
+	off()
+	unshare("reshareme")
+	if got := d.store.PendingReshares(); len(got) != 0 {
+		t.Fatalf("after off+unshare: pending = %+v, want cancelled", got)
+	}
+	if !expose(nil) {
+		t.Fatal("expose-on did not report exposed")
+	}
+	if got := sharedIDs(); len(got) != 0 {
+		t.Fatalf("after on following off+unshare: shares = %v, want 0 (unshare must win)", got)
+	}
+	// A fresh manual share + off -> on restores again (intent re-established).
+	share("reshareme")
+	off()
+	if !expose(nil) {
+		t.Fatal("expose-on did not report exposed")
+	}
+	if got := sharedIDs(); len(got) != 1 || !got[sid] {
+		t.Fatalf("after manual re-share cycle: shares = %v, want %s restored", got, sid)
 	}
 }
 

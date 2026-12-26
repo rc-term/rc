@@ -670,6 +670,7 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly *bool) er
 	}
 	d.setExposureLocked(true, ttl, ro)
 	gen := d.exposeGen
+	exposeCancel := d.exposeCancel
 	var mt *managedTunnel
 	if d.cfg.TunnelMode == "managed" {
 		if d.tunnel != nil && d.tunnel.alive() {
@@ -721,49 +722,106 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly *bool) er
 			return rerr
 		}
 	}
-	// Rediscovery on enable: a revoking OFF cleared every share
-	// registration (store.Off), but the keepers and their CLIs kept
-	// running locally. Re-register shares for live sessions through
-	// the same exact-identity AddShare path as `rc share`, so the
-	// owner flow off -> on -> pair sees the same sessions again
-	// without manual re-sharing. Best-effort: a session that died
-	// or fails validation is skipped, never failing the enable.
-	d.reshareLiveSessions()
+	// Restore-on-enable (delta5 D5-05): a revoking OFF recorded
+	// the exact share identities it cleared; restore precisely
+	// those that still match a live keeper, through the same
+	// exact-identity AddShare path as `rc share`. Sessions that
+	// were explicitly unshared or never shared are NOT touched.
+	// Generation- and cancellation-scoped (D5-06/D5-07): a cancel
+	// (off/expiry) aborts discovery promptly so tunnelOpMu — and
+	// with it emergency off — is never held hostage by it.
+	d.restorePendingShares(gen, exposeCancel)
 	return nil
 }
 
-// reshareLiveSessions registers a share for every live backend
-// session that does not already have an exact-identity share.
-// AddShare itself dedupes already-shared sessions and skips
-// invalid metadata, so this is safe to run on every enable.
-func (d *Daemon) reshareLiveSessions() {
+// restorePendingShares re-registers shares for the exact session
+// identities a previous revoking Off() recorded (delta5 D5-05),
+// still-matching live keepers only, via the exact-identity
+// AddShare path. Each commit is serialized with /admin/unshare on
+// authGate and re-verifies that this exposure generation is still
+// current and enabled (D5-06); discovery aborts promptly on cancel
+// so emergency off never waits on it (D5-07). Dead or mismatched
+// pending identities are forgotten. Best-effort: never fails the
+// enable itself.
+func (d *Daemon) restorePendingShares(gen uint64, exposeCancel <-chan struct{}) {
 	if d.backend == nil || d.store == nil {
+		return
+	}
+	pendings := d.store.PendingReshares()
+	if len(pendings) == 0 {
 		return
 	}
 	ctx := context.Background()
 	if d.ctx != nil {
 		ctx = d.ctx
 	}
-	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sessions, err := d.backend.List(listCtx)
-	if err != nil {
-		d.logger.Printf("reshare on enable: list sessions failed: %v", err)
-		return
+	if exposeCancel != nil {
+		go func() {
+			select {
+			case <-exposeCancel:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 	}
-	added := 0
-	for _, meta := range sessions {
-		_, isNew, err := d.store.AddShare(meta)
+	ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	var restored, drop int
+	var dropIDs []string
+loop:
+	for _, p := range pendings {
+		if ctx.Err() != nil {
+			break
+		}
+		meta, err := d.backend.Meta(ctx, p.SessionID)
 		if err != nil {
-			d.logger.Printf("reshare on enable: session %s skipped: %v", meta.ID, err)
+			dropIDs = append(dropIDs, p.SessionID)
 			continue
 		}
-		if isNew {
-			added++
+		if meta.ID != p.SessionID || meta.Name != p.Name || meta.Created != p.Created ||
+			meta.KeeperPID != p.KeeperPID || meta.KeeperStarted != p.KeeperStarted {
+			// Recreated/renamed keeper: the recorded identity is
+			// gone; never resurrect a lookalike (D5-05).
+			dropIDs = append(dropIDs, p.SessionID)
+			continue
+		}
+		// Serialize with unshare/revoke (authGate) and verify this
+		// generation is still the live exposure before committing.
+		if d.web != nil {
+			d.web.authGate.Lock()
+		}
+		d.mu.Lock()
+		current := !d.stopping && gen == d.exposeGen && d.exposeGate != nil && d.exposeGate.Enabled()
+		d.mu.Unlock()
+		if !current {
+			if d.web != nil {
+				d.web.authGate.Unlock()
+			}
+			break loop
+		}
+		_, isNew, aerr := d.store.AddShare(meta)
+		if d.web != nil {
+			d.web.authGate.Unlock()
+		}
+		if aerr != nil {
+			d.logger.Printf("restore on enable: session %s skipped: %v", meta.ID, aerr)
+			continue
+		}
+		_ = isNew // AddShare also drops the pending record.
+		restored++
+	}
+	if len(dropIDs) > 0 {
+		if err := d.store.DropPendingReshares(dropIDs...); err != nil {
+			d.logger.Printf("restore on enable: forget dead pending shares failed: %v", err)
+		} else {
+			drop = len(dropIDs)
 		}
 	}
-	if added > 0 {
-		d.logger.Printf("reshare on enable: %d session(s) re-shared", added)
+	if restored > 0 || drop > 0 {
+		d.logger.Printf("restore on enable: %d session(s) re-shared, %d stale pending forgotten", restored, drop)
 	}
 }
 

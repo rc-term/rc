@@ -80,6 +80,14 @@ type persistedState struct {
 	Devices []Device `json:"devices"`
 	Shares  []Share  `json:"shares"`
 
+	// ResharePending holds the exact share identities cleared by
+	// the most recent revoking Off(), so enabling exposure again
+	// restores precisely those sessions (delta5 D5-05) — never
+	// explicitly unshared or never-shared ones. Entries leave the
+	// set on restore, on manual share, on unshare, or when the
+	// keeper no longer matches the recorded identity.
+	ResharePending []Share `json:"reshare_pending,omitempty"`
+
 	// E2EE bundle policy (additive; zero values are the
 	// pre-E2EE defaults: nothing published, nothing required).
 	BundleVersion    uint32 `json:"bundle_version,omitempty"`
@@ -275,6 +283,24 @@ func (s *Store) load() error {
 		}
 		seenSession[sh.SessionID] = true
 	}
+	// Pending-restore records (delta5 D5-05) get the same identity
+	// validation; entries already shared are dropped (superseded).
+	seenPending := make(map[string]bool)
+	pending := st.ResharePending[:0]
+	for _, sh := range st.ResharePending {
+		if !validBackendSessionID(sh.SessionID) || sh.Created <= 0 || (sh.KeeperPID <= 0 && sh.ServerPID <= 0) || sh.Name == "" || hasControl(sh.Name) {
+			return errors.New("invalid pending-restore session in state")
+		}
+		if seenPending[sh.SessionID] {
+			return errors.New("duplicate pending-restore session in state")
+		}
+		seenPending[sh.SessionID] = true
+		if seenSession[sh.SessionID] {
+			continue
+		}
+		pending = append(pending, sh)
+	}
+	st.ResharePending = pending
 	s.state = st
 	// Assign a live generation to every loaded share (closure
 	// H09): generation 0 must never be issued by MatchShareGen
@@ -293,6 +319,9 @@ func clonePersistedState(st persistedState) persistedState {
 	}
 	if st.Shares != nil {
 		out.Shares = append([]Share(nil), st.Shares...)
+	}
+	if st.ResharePending != nil {
+		out.ResharePending = append([]Share(nil), st.ResharePending...)
 	}
 	return out
 }
@@ -958,6 +987,12 @@ func (s *Store) Off() (devices int, shares int, err error) {
 	}
 	s.state.Devices = []Device{}
 	s.state.Shares = []Share{}
+	// Record the exact identities just cleared for restore on the
+	// next enable (delta5 D5-05). A repeated Off with no shares
+	// leaves the recorded set untouched (early return above).
+	if len(old.Shares) > 0 {
+		s.state.ResharePending = append([]Share(nil), old.Shares...)
+	}
 	s.dirty = true
 	if err := s.commitMutation(old, oldDirty); err != nil {
 		s.restoreShareGensLocked(genSnap, genCounter)
@@ -988,10 +1023,26 @@ func (s *Store) AddShare(meta backendSession) (Share, bool, error) {
 			existing.Created == meta.Created &&
 			existing.KeeperPID == meta.KeeperPID &&
 			existing.KeeperStarted == meta.KeeperStarted {
+			// Already shared exactly: a stale pending-restore
+			// record for this session is superseded — drop and
+			// persist it even on the dedupe path (delta5 D5-05).
+			if hasPendingLocked(s.state, meta.ID) {
+				old := clonePersistedState(s.state)
+				oldDirty := s.dirty
+				dropPendingLocked(&s.state, meta.ID)
+				s.dirty = true
+				if err := s.commitMutation(old, oldDirty); err != nil {
+					return Share{}, false, err
+				}
+			}
 			return existing, false, nil
 		}
 	}
 	old := clonePersistedState(s.state)
+	// A manual (or restored) share supersedes any pending restore
+	// record for the same session (delta5 D5-05). The drop rides
+	// along in this mutation's commit (rollback restores it).
+	dropPendingLocked(&s.state, meta.ID)
 	oldDirty := s.dirty
 	genSnap, genCounter := s.snapshotShareGensLocked()
 	// Drop stale records with the same name or id before pinning the new identity.
@@ -1028,6 +1079,65 @@ func (s *Store) AddShare(meta backendSession) (Share, bool, error) {
 		return Share{}, false, err
 	}
 	return share, true, nil
+}
+
+// hasPendingLocked reports whether sid has a pending-restore
+// record. Caller holds s.mu (or owns the state copy).
+func hasPendingLocked(st persistedState, sid string) bool {
+	for _, p := range st.ResharePending {
+		if p.SessionID == sid {
+			return true
+		}
+	}
+	return false
+}
+
+// dropPendingLocked removes every pending-restore record for sid.
+// Caller holds s.mu (or owns the state copy).
+func dropPendingLocked(st *persistedState, sid string) {
+	if len(st.ResharePending) == 0 {
+		return
+	}
+	filtered := st.ResharePending[:0]
+	for _, p := range st.ResharePending {
+		if p.SessionID != sid {
+			filtered = append(filtered, p)
+		}
+	}
+	st.ResharePending = filtered
+}
+
+// PendingReshares returns a copy of the pending-restore set:
+// exact share identities cleared by the last revoking Off().
+func (s *Store) PendingReshares() []Share {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Share(nil), s.state.ResharePending...)
+}
+
+// DropPendingReshares removes pending-restore records for the
+// given session IDs in one persisted mutation (used to forget
+// identities whose keeper died or no longer matches exactly).
+func (s *Store) DropPendingReshares(sids ...string) error {
+	if len(sids) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	changed := false
+	for _, sid := range sids {
+		if hasPendingLocked(s.state, sid) {
+			dropPendingLocked(&s.state, sid)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	s.dirty = true
+	return s.commitMutation(old, oldDirty)
 }
 
 // bumpShareGenLocked assigns sid a fresh generation. Caller
@@ -1136,6 +1246,17 @@ func (s *Store) RemoveShare(query string) (int, error) {
 		}
 		filtered = append(filtered, sh)
 	}
+	// An explicit unshare also cancels any pending restore for the
+	// session, including while exposure is OFF (delta5 D5-05):
+	// unsharing must never be undone by a later enable.
+	pendingFiltered := make([]Share, 0, len(s.state.ResharePending))
+	for _, p := range s.state.ResharePending {
+		if p.SessionID == query || p.Name == query {
+			removed++
+			continue
+		}
+		pendingFiltered = append(pendingFiltered, p)
+	}
 	if removed == 0 {
 		return 0, errShareNotFound
 	}
@@ -1148,6 +1269,7 @@ func (s *Store) RemoveShare(query string) (int, error) {
 		}
 	}
 	s.state.Shares = filtered
+	s.state.ResharePending = pendingFiltered
 	s.dirty = true
 	if err := s.commitMutation(old, oldDirty); err != nil {
 		s.restoreShareGensLocked(genSnap, genCounter)
