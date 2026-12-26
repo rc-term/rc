@@ -779,7 +779,28 @@ loop:
 		if ctx.Err() != nil {
 			break
 		}
-		meta, err := d.backend.Meta(ctx, p.SessionID)
+		// Backend Meta is not ctx-interruptible (dial+hello bounded
+		// by the backend timeout): run it behind a select so cancel
+		// (emergency off) aborts discovery promptly instead of
+		// holding tunnelOpMu for the full backend timeout (D5-07).
+		// The buffered channel lets the goroutine always finish.
+		type metaResult struct {
+			meta backendSession
+			err  error
+		}
+		metaCh := make(chan metaResult, 1)
+		go func() {
+			m, e := d.backend.Meta(ctx, p.SessionID)
+			metaCh <- metaResult{m, e}
+		}()
+		var meta backendSession
+		var err error
+		select {
+		case r := <-metaCh:
+			meta, err = r.meta, r.err
+		case <-ctx.Done():
+			break loop
+		}
 		if err != nil {
 			dropIDs = append(dropIDs, p.SessionID)
 			continue
@@ -805,7 +826,10 @@ loop:
 			}
 			break loop
 		}
-		_, isNew, aerr := d.store.AddShare(meta)
+		// Atomic pending-consume + share commit (delta6 D5-06):
+		// if a concurrent unshare removed the pending record
+		// after our snapshot, RestoreShare commits nothing.
+		_, committed, aerr := d.store.RestoreShare(meta)
 		if d.web != nil {
 			d.web.authGate.Unlock()
 		}
@@ -813,8 +837,9 @@ loop:
 			d.logger.Printf("restore on enable: session %s skipped: %v", meta.ID, aerr)
 			continue
 		}
-		_ = isNew // AddShare also drops the pending record.
-		restored++
+		if committed {
+			restored++
+		}
 	}
 	if len(dropIDs) > 0 {
 		if err := d.store.DropPendingReshares(dropIDs...); err != nil {

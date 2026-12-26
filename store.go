@@ -1140,6 +1140,67 @@ func (s *Store) DropPendingReshares(sids ...string) error {
 	return s.commitMutation(old, oldDirty)
 }
 
+// RestoreShare atomically consumes a pending-restore record and
+// registers the share, ONLY if the pending record still exists
+// with the exact identity (delta6 D5-06): the membership check
+// and the commit happen under one s.mu hold, so a concurrent
+// unshare (which removes the pending record under authGate) can
+// never be undone by a stale restore loop that snapshotted the
+// pending list earlier. Returns committed=false (no error) when
+// the pending record is already gone.
+func (s *Store) RestoreShare(meta backendSession) (Share, bool, error) {
+	if !validBackendSessionID(meta.ID) || meta.Created <= 0 || meta.KeeperPID <= 0 || meta.Name == "" || hasControl(meta.Name) {
+		return Share{}, false, errors.New("invalid session metadata")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for _, p := range s.state.ResharePending {
+		if p.SessionID == meta.ID && p.Name == meta.Name && p.Created == meta.Created &&
+			p.KeeperPID == meta.KeeperPID && p.KeeperStarted == meta.KeeperStarted {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return Share{}, false, nil
+	}
+	old := clonePersistedState(s.state)
+	oldDirty := s.dirty
+	genSnap, genCounter := s.snapshotShareGensLocked()
+	dropPendingLocked(&s.state, meta.ID)
+	filtered := s.state.Shares[:0]
+	dropped := make(map[string]struct{})
+	for _, existing := range s.state.Shares {
+		if existing.SessionID == meta.ID || existing.Name == meta.Name {
+			dropped[existing.SessionID] = struct{}{}
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	share := Share{
+		SessionID:     meta.ID,
+		Name:          meta.Name,
+		Created:       meta.Created,
+		KeeperPID:     meta.KeeperPID,
+		KeeperStarted: meta.KeeperStarted,
+		AddedAt:       s.now(),
+	}
+	s.state.Shares = append(filtered, share)
+	s.bumpShareGenLocked(meta.ID)
+	for sid := range dropped {
+		if sid != meta.ID {
+			s.bumpShareGenLocked(sid)
+		}
+	}
+	s.dirty = true
+	if err := s.commitMutation(old, oldDirty); err != nil {
+		s.restoreShareGensLocked(genSnap, genCounter)
+		return Share{}, false, err
+	}
+	return share, true, nil
+}
+
 // bumpShareGenLocked assigns sid a fresh generation. Caller
 // holds s.mu. The map lazily initializes so Store values built
 // without NewStore (tests) stay safe.
