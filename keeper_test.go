@@ -44,6 +44,7 @@ func startTestKeeper(t *testing.T, name, command string, args ...string) (discov
 			_, err := os.Stat(sess.Dir)
 			return os.IsNotExist(err)
 		}, "keeper cleanup")
+		ensureKeeperStopped(t, sess)
 	})
 	return sess, runDir
 }

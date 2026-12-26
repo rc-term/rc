@@ -251,13 +251,16 @@ func TestAcceptanceThreeKeepersServerKillAndRediscovery(t *testing.T) {
 		t.Fatalf("rediscovered active shares = %d, want 3 (%+v)", active, listResp.Sessions)
 	}
 	t.Logf("childPIDs stable: %v", childPIDs)
-	// Cleanup keeps everything exact: stop each session by name.
+	// Cleanup keeps everything exact: stop each session by name,
+	// then verify the keeper processes are really gone (a stop
+	// exiting 0 / temp-dir removal must not hide a live keeper).
 	for _, n := range names {
 		cmd := exec.Command(acceptanceRCBin(t), "stop", n)
 		cmd.Env = acceptanceEnv(rcHome)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("stop %s: %v (%s)", n, err, out)
 		}
+		ensureKeeperStopped(t, byName[n])
 	}
 	_ = childPIDs
 }
@@ -278,6 +281,7 @@ func startAcceptanceKeeper(t *testing.T, rcHome, name string) (discoveredSession
 		stop := exec.Command(acceptanceRCBin(t), "stop", name)
 		stop.Env = acceptanceEnv(rcHome)
 		_ = stop.Run()
+		ensureNamedKeeperStopped(t, acceptancePaths(rcHome).RunDir, name)
 	})
 	waitCounter(t, counter, 3)
 	paths := acceptancePaths(rcHome)
@@ -406,6 +410,7 @@ func TestAcceptanceSlowReaderFloodBounded(t *testing.T) {
 		stop := exec.Command(acceptanceRCBin(t), "stop", "flood")
 		stop.Env = acceptanceEnv(rcHome)
 		_ = stop.Run()
+		ensureNamedKeeperStopped(t, paths.RunDir, "flood")
 	})
 	sessions := discoverSessions(paths.RunDir)
 	if len(sessions) != 1 {

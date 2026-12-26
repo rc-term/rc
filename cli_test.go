@@ -393,6 +393,7 @@ func startKeeperInPaths(t *testing.T, paths Paths, name, command string, args ..
 			_, err := os.Stat(sess.Dir)
 			return os.IsNotExist(err)
 		}, "keeper cleanup "+name)
+		ensureKeeperStopped(t, sess)
 	})
 	return sess
 }

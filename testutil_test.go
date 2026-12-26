@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +35,144 @@ func TestMain(m *testing.M) {
 	if os.Getenv("RC_AS_CLI") == "1" {
 		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 	}
-	os.Exit(m.Run())
+	// Sweep leaked test keepers from previously interrupted runs,
+	// then sweep again so a passing run leaves nothing behind
+	// regardless of which cleanup path missed.
+	sweepLeakedTestKeepers()
+	sweepLeakedKeeperProcesses()
+	code := m.Run()
+	// End sweep: a keeper mid-graceful-shutdown still answers its
+	// socket (and can take many seconds under -race + load), so
+	// first WAIT for test keepers to exit on their own (bounded),
+	// then kill only those still lingering with a dead socket.
+	// Responsive keepers of a concurrent run are never killed:
+	// after the wait they are simply left alone.
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) && len(listTestKeeperProcesses()) > 0 {
+		time.Sleep(500 * time.Millisecond)
+	}
+	sweepLeakedKeeperProcesses()
+	sweepLeakedTestKeepers()
+	os.Exit(code)
+}
+
+// sweepLeakedTestKeepers kills orphaned `__keep` keepers (and their
+// verified children) left in our rc-t-* temp dirs by interrupted or
+// imperfectly-cleaned test runs. A keeper is killed only when ALL
+// hold: meta token matches the live pid start token, cmdline is
+// `__keep` for that exact session dir, and its IPC socket does not
+// answer (a live keeper from a concurrent test run answers and is
+// left alone). PID-reuse is excluded by the start-token check.
+// Never touches processes outside os.TempDir()/rc-t-*.
+func sweepLeakedTestKeepers() {
+	roots, _ := filepath.Glob(filepath.Join(os.TempDir(), "rc-t-*"))
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || d.Name() != metaFileName() {
+				return nil
+			}
+			data, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return nil
+			}
+			var meta sessionMeta
+			if json.Unmarshal(data, &meta) != nil {
+				return nil
+			}
+			sweepMetaKeeper(meta, filepath.Dir(path))
+			return nil
+		})
+	}
+}
+
+func sweepMetaKeeper(meta sessionMeta, dir string) {
+	keeperGone := meta.KeeperPID <= 1 || !pidAlive(meta.KeeperPID)
+	if !keeperGone {
+		if meta.KeeperStarted == 0 || pidStartToken(meta.KeeperPID) != meta.KeeperStarted {
+			return // pid reused or unverifiable: never touch
+		}
+		out, err := exec.Command("/bin/ps", "-p", strconv.Itoa(meta.KeeperPID), "-o", "command=").Output()
+		if err != nil || !strings.Contains(string(out), "__keep") || !strings.Contains(string(out), dir) {
+			return
+		}
+		conn, derr := net.DialTimeout("unix", filepath.Join(dir, socketFileName()), 150*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			return // live keeper (possibly a concurrent run): leave it
+		}
+		killVerifiedPID(meta.KeeperPID)
+		log.Printf("rc test sweep: killed leaked keeper pid=%d name=%s dir=%s", meta.KeeperPID, meta.Name, dir)
+		keeperGone = true
+	}
+	if keeperGone && meta.ChildPID > 1 && meta.ChildStarted != 0 && pidAlive(meta.ChildPID) &&
+		pidStartToken(meta.ChildPID) == meta.ChildStarted {
+		killVerifiedPID(meta.ChildPID)
+		log.Printf("rc test sweep: killed leaked child pid=%d name=%s", meta.ChildPID, meta.Name)
+	}
+}
+
+// sweepLeakedKeeperProcesses complements the meta sweep for
+// keepers whose session dir was already deleted by test cleanup
+// (meta gone) while the process still lingers. A process is killed
+// only when its full cmdline is a test keeper (`__keep` on an
+// /tmp/rc-t-* session dir) and that session's IPC socket does not
+// answer — live keepers of a concurrent test run answer and are
+// left alone. The exact cmdline is the identity here: a process
+// running as `__keep <dir>` is by construction that keeper.
+func sweepLeakedKeeperProcesses() {
+	for _, kp := range listTestKeeperProcesses() {
+		conn, derr := net.DialTimeout("unix", filepath.Join(kp.dir, socketFileName()), 150*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			continue // responsive keeper (maybe a concurrent run)
+		}
+		killVerifiedPID(kp.pid)
+		log.Printf("rc test sweep: killed lingering keeper pid=%d dir=%s", kp.pid, kp.dir)
+	}
+}
+
+type testKeeperProcess struct {
+	pid int
+	dir string
+}
+
+// listTestKeeperProcesses returns every process whose cmdline is a
+// test keeper: `__keep` on an /tmp/rc-t-* session dir.
+func listTestKeeperProcesses() []testKeeperProcess {
+	out, err := exec.Command("/bin/ps", "-eo", "pid,ppid,command").Output()
+	if err != nil {
+		return nil
+	}
+	var found []testKeeperProcess
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		pid, perr := strconv.Atoi(fields[0])
+		if perr != nil || pid <= 1 {
+			continue
+		}
+		cmdline := strings.Join(fields[2:], " ")
+		idx := strings.Index(cmdline, "__keep ")
+		if idx < 0 {
+			continue
+		}
+		dir := strings.Fields(cmdline[idx+len("__keep "):])
+		if len(dir) == 0 || !strings.HasPrefix(dir[0], "/tmp/rc-t-") {
+			continue
+		}
+		found = append(found, testKeeperProcess{pid: pid, dir: dir[0]})
+	}
+	return found
+}
+
+// killVerifiedPID SIGKILLs an exact pid whose identity the caller
+// has just verified (start token and, for keepers, cmdline).
+func killVerifiedPID(pid int) {
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+	}
 }
 
 func shortTempDir(t *testing.T) string {
@@ -128,6 +268,53 @@ func (e *fakeTestEnv) capture(t *testing.T, target string) string {
 		t.Fatalf("capture: %v", err)
 	}
 	return snap.Text
+}
+
+// ensureKeeperStopped verifies a test keeper process is actually
+// dead after a graceful stop attempt (stopKeeper frame or `rc stop`
+// subprocess). Under full-suite load a stop can fail or lag while
+// temp-dir cleanup deletes the session dir, silently hiding a
+// leaked `rc.test __keep` keeper (dozens observed orphaned for
+// days). Fallback: exact-PID SIGKILL only after pid+start-token
+// verification (killExactVerified) — never by process name.
+func ensureKeeperStopped(t *testing.T, sess discoveredSession) {
+	t.Helper()
+	m := sess.Meta
+	if m.KeeperPID <= 1 {
+		return
+	}
+	poll := func(d time.Duration, alive func() bool) bool {
+		deadline := time.Now().Add(d)
+		for time.Now().Before(deadline) {
+			if !alive() {
+				return true
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return !alive()
+	}
+	if !poll(4*time.Second, func() bool { return pidAlive(m.KeeperPID) }) {
+		log.Printf("rc test cleanup: keeper %s pid=%d survived graceful stop, exact-killing", m.Name, m.KeeperPID)
+		killExactVerified(t, m.KeeperPID, m.KeeperStarted, "leaked test keeper "+m.Name)
+		poll(2*time.Second, func() bool { return pidAlive(m.KeeperPID) })
+	}
+	if m.ChildPID > 1 && m.ChildStarted != 0 && pidAlive(m.ChildPID) {
+		killExactVerified(t, m.ChildPID, m.ChildStarted, "leaked test child "+m.Name)
+	}
+}
+
+// ensureNamedKeeperStopped rediscovers a session by exact name in
+// runDir and ensures its keeper/child processes are dead. Used by
+// acceptance cleanups that stop sessions via the `rc stop`
+// subprocess (whose failure must not leak silently).
+func ensureNamedKeeperStopped(t *testing.T, runDir, name string) {
+	t.Helper()
+	for _, s := range discoverSessions(runDir) {
+		if s.Meta.Name == name {
+			ensureKeeperStopped(t, s)
+			return
+		}
+	}
 }
 
 func waitFor(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
