@@ -656,6 +656,22 @@ func (d *Daemon) adminHandler() http.Handler {
 				writeAdminError(w, err)
 				return
 			}
+			if !req.Enabled && d.exposeGate == nil {
+				// Plain loopback mode has no gated listener:
+				// suspend is still a successful no-op besides
+				// cancelling pending enrollments (below).
+				if d.web != nil {
+					d.web.authGate.Lock()
+					d.store.CancelEnrollments()
+					d.web.authGate.Unlock()
+				} else {
+					d.store.CancelEnrollments()
+				}
+				writeJSON(w, http.StatusOK, struct {
+					Exposed bool `json:"exposed"`
+				}{Exposed: false})
+				return
+			}
 			if d.exposeGate == nil {
 				writeAdminError(w, &adminError{http.StatusConflict, "no remote listener is configured (e2ee_listen)"})
 				return
@@ -668,6 +684,22 @@ func (d *Daemon) adminHandler() http.Handler {
 			if req.TTLSeconds < 0 || req.TTLSeconds > int64(maxExposeTTL/time.Second) {
 				writeAdminError(w, &adminError{http.StatusBadRequest, "ttl_seconds out of range"})
 				return
+			}
+			if !req.Enabled {
+				// Manual suspend (rc off / dashboard O): cancel
+				// pending enrollments under authGate so no QR
+				// issued before the suspend stays redeemable in
+				// the next window. Devices/shares/read-only are
+				// deliberately retained — revocation is the
+				// separate /admin/off path. Released before
+				// setExposure takes tunnelOpMu (no lock nesting).
+				if d.web != nil {
+					d.web.authGate.Lock()
+					d.store.CancelEnrollments()
+					d.web.authGate.Unlock()
+				} else {
+					d.store.CancelEnrollments()
+				}
 			}
 			ttl := time.Duration(req.TTLSeconds) * time.Second
 			if err := d.setExposure(req.Enabled, ttl, req.ReadOnly); err != nil {

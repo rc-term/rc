@@ -163,20 +163,30 @@ is given in release notes with the reporter's permission.
    nonce and daemon boot ID; the nonce is single-use. Mutations re-auth under
    `authGate.RLock` and again under session lock before keeper execution. Admin
    routes are not installed on TCP.
-5. **Revocation**: `rc revoke ID` (unique prefix/full) or `rc off` acquires
-   `authGate.Lock` (waits for in-flight mutations), updates persisted state, closes
-   matching stream channels (`revocationHub.revokeDevice/revokeAll`), returns.
-   Active SSE handlers return immediately; token no longer authenticates. `rc off`
-   also clears shares and pending enrollments; managed sessions remain running
+5. **Off, suspension and revocation**: bare `rc off` (and dashboard `O`)
+   SUSPENDS — the same code path as TTL expiry: the exposure gate and
+   managed tunnel close immediately (live connections drop), pending
+   enrollments are cancelled, but the paired device, shares and the
+   read-only policy are retained, so the next `rc on` reconnects the
+   previously trusted device via a fresh authenticated handshake with
+   no re-pairing. Permanent revocation is explicit: `rc revoke ID`,
+   dashboard `R`, or `rc off --revoke` acquire `authGate.Lock` (wait for
+   in-flight mutations), update persisted state, and close matching
+   stream channels (`revocationHub.revokeDevice/revokeAll`); active
+   handlers return immediately and the token no longer authenticates,
+   including while exposure is suspended. `rc off --revoke` also clears
+   shares and pending enrollments; managed sessions remain running
    locally, recording the exact share identities it cleared. Enabling
    exposure (`rc on`, dashboard `O`) restores precisely those recorded
    identities that still match a live keeper (same exact-identity path as
-   `rc share`), so off → on → pair restores session visibility without
-   touching keeper processes. Sessions explicitly unshared (`rc unshare`,
-   including while off) or never shared are never restored, and a
-   recreated same-name session has a different identity and is not
-   restored either. Nothing is reachable while exposure is off, and
-   access still requires an enrolled device.
+   `rc share`), so revoke-off → on → pair restores session visibility
+   without touching keeper processes. Sessions explicitly unshared
+   (`rc unshare`, including while off) or never shared are never
+   restored, and a recreated same-name session has a different identity
+   and is not restored either. Nothing is reachable while exposure is
+   off, single-device and credential-expiry enforcement are unchanged,
+   and access still requires an enrolled device. Exposure never
+   survives daemon restart or reboot.
 6. **Expiry**: devices fail auth after `ExpiresAt`; active SSE sets a timer until
    expiry and closes; `rc devices` marks expired. Re-pair/revoke removes records.
 7. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes

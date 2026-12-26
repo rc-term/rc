@@ -81,7 +81,7 @@ rc restart       # pick up the new config if the daemon is already running
 rc on            # starts daemon if needed + tunnel, verifies it, 24h TTL default
 rc pair          # scan the QR from iPhone, Add to Home Screen
 rc verify        # optional: evidence report (local crypto / tunnel / phone)
-rc off           # revokes access and stops only rc's tunnel; sessions keep running
+rc off           # suspends remote access (device stays paired); sessions keep running
 ```
 
 Managed mode is `tunnel_mode=managed` in the config: already
@@ -112,9 +112,12 @@ official `rc-term` org is) or bind a dedicated custom domain.
   (Noise protocol, pinned Mac identity, signed bundle) through
   the tunnel. Cloudflare — and any relay — can carry ciphertext
   and metadata, never terminal plaintext.
-- `rc on`/`rc off` only toggle that encrypted path. Revocation
-  is immediate and server-side; `rc off` also stops rc's own
-  cloudflared and nothing else.
+- `rc on`/`rc off` only toggle that encrypted path. `rc off`
+  suspends: it closes access and stops rc's own cloudflared at
+  once, but your paired phone stays paired and reconnects on the
+  next `rc on` with no re-pairing. Forgetting the device is the
+  explicit, immediate operation: `rc revoke` (or dashboard `R`,
+  or `rc off --revoke`).
 
 More detail: [SECURITY.md](SECURITY.md) (threat model),
 [NATIVE.md](NATIVE.md) (runtime design), [PLAN.md](PLAN.md).

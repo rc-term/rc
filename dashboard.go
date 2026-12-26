@@ -760,13 +760,17 @@ func (d *dashboard) pairScreen(daemonOK bool) string {
 }
 
 // toggleRemote is the dashboard On/Off key. It MUST mean exactly
-// what the CLI means: OFF is the revoking `rc off` operation
-// (/admin/off — devices, shares and pending enrollments cleared),
-// never a silent pause that keeps grants alive; ON omits
-// read_only so it restores the retained policy instead of
-// silently upgrading a read-only window to writable. Intent is
-// derived from a FRESH status fetch, never a stale render
-// snapshot, and aborts when one cannot be obtained.
+// what the CLI means: OFF is the suspending `rc off` operation
+// (/admin/expose enabled:false — gate and tunnel close at once,
+// pending enrollments cancelled, paired device + shares +
+// read-only policy retained, same as TTL expiry; the phone
+// reconnects on the next ON via a fresh handshake without
+// re-pairing). Revocation stays explicit: [R] / `rc revoke` /
+// `rc off --revoke`. ON omits read_only so it restores the
+// retained policy instead of silently upgrading a read-only
+// window to writable. Intent is derived from a FRESH status
+// fetch, never a stale render snapshot, and aborts when one
+// cannot be obtained.
 func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 	d.setMessage("working…")
 	if d.out != nil {
@@ -787,11 +791,15 @@ func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 		return err.Error()
 	}
 	if st.Exposed {
-		var off AdminOffResponse
-		if err := client.do("POST", "/admin/off", struct{}{}, &off); err != nil {
+		var off struct {
+			Exposed bool `json:"exposed"`
+		}
+		if err := client.do("POST", "/admin/expose", struct {
+			Enabled bool `json:"enabled"`
+		}{Enabled: false}, &off); err != nil {
 			return err.Error()
 		}
-		return fmt.Sprintf("remote OFF — access revoked (%d device(s), %d share(s)); sessions keep running", off.Devices, off.Shares)
+		return "remote OFF — suspended (device stays paired; [R]evoke revokes); sessions keep running"
 	}
 	var resp struct {
 		Exposed      bool   `json:"exposed"`

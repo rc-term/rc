@@ -514,6 +514,15 @@ func (s *Store) createEnrollmentLocked(clearExisting bool) (string, string, time
 	return capability, secret, exp, nil
 }
 
+// CancelEnrollments drops every pending enrollment capability
+// (memory-only state). Used by suspend-off so no redeemable
+// capability survives into the next exposure window.
+func (s *Store) CancelEnrollments() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enrollments = make(map[[32]byte]enrollment)
+}
+
 // ValidEnrollment reports whether capability names a live (unexpired,
 // unconsumed) enrollment without consuming it, so enrollment page and
 // asset requests — including browser prefetch and link previews — can be

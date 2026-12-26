@@ -504,18 +504,35 @@ func TestCmdOffDaemonDownRevokesPersisted(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	var out, errOut bytes.Buffer
+	// Bare cmdOff with no daemon SUSPENDS: nothing is exposed
+	// without a daemon, and the persisted device is retained.
 	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
 		t.Fatalf("cmdOff code=%d err=%q", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "revoked 1 device") {
-		t.Fatalf("cmdOff out=%q, want revoked count", out.String())
+	if !strings.Contains(out.String(), "remote access off") {
+		t.Fatalf("cmdOff out=%q, want suspended-off wording", out.String())
 	}
 	reloaded, err := NewStore(paths.State, defaultDeviceTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if n := len(reloaded.ListDevices()); n != 1 {
+		t.Fatalf("devices after offline suspend=%d, want retained 1", n)
+	}
+	// cmdOff --revoke with no daemon performs the persisted revocation.
+	out.Reset()
+	if code := cmdOff(paths, []string{"--revoke"}, &out, &errOut); code != 0 {
+		t.Fatalf("cmdOff --revoke code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "revoked 1 device") {
+		t.Fatalf("cmdOff --revoke out=%q, want revoked count", out.String())
+	}
+	reloaded, err = NewStore(paths.State, defaultDeviceTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n := len(reloaded.ListDevices()); n != 0 {
-		t.Fatalf("devices after offline off=%d, want 0", n)
+		t.Fatalf("devices after offline revoke=%d, want 0", n)
 	}
 }
 

@@ -250,13 +250,21 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if resp.StatusCode != 401 {
 		t.Fatalf("revoked cookie status=%d", resp.StatusCode)
 	}
-	// Off clears shares and pending access; session remains.
+	// Bare cmdOff SUSPENDS: shares/device retained, session remains.
 	out.Reset()
 	if code := cmdOff(paths, nil, &out, &errOut); code != 0 || !strings.Contains(out.String(), "remote access off") {
 		t.Fatalf("cmdOff code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
+	if err := admin.do(http.MethodGet, "/admin/sessions", nil, &listResp); err != nil || len(listResp.Sessions) != 1 {
+		t.Fatalf("shares after suspend-off: %+v err=%v, want retained", listResp.Sessions, err)
+	}
+	// cmdOff --revoke is the emergency operation: shares cleared.
+	out.Reset()
+	if code := cmdOff(paths, []string{"--revoke"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "revoked") {
+		t.Fatalf("cmdOff --revoke code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
 	if err := admin.do(http.MethodGet, "/admin/sessions", nil, &listResp); err != nil || len(listResp.Sessions) != 0 {
-		t.Fatalf("shares after off: %+v err=%v", listResp.Sessions, err)
+		t.Fatalf("shares after off --revoke: %+v err=%v", listResp.Sessions, err)
 	}
 	if _, err := e.fake.Meta(context.Background(), sid); err != nil {
 		t.Fatalf("session lost after off: %v", err)
@@ -537,6 +545,152 @@ func TestEnableResharesLiveSessionsAfterOff(t *testing.T) {
 	}
 	if got := sharedIDs(); len(got) != 1 || !got[sid] {
 		t.Fatalf("after manual re-share cycle: shares = %v, want %s restored", got, sid)
+	}
+}
+
+// TestSuspendOffRetainsDeviceAndShares covers the owner-chosen
+// OFF semantics: bare `rc off` (and dashboard O) SUSPENDS like TTL
+// expiry — gate+tunnel close, pending enrollments cancelled, but
+// the paired device, shares and read-only policy survive, so the
+// next ON reconnects the same credential without re-pairing.
+// Explicit revocation (cmdRevoke / rc off --revoke) still works
+// immediately, including while suspended.
+func TestSuspendOffRetainsDeviceAndShares(t *testing.T) {
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "suspendme", 95, 25, "/bin/cat")
+	paths := testDaemonPaths(t)
+	port := freeTCPPort(t)
+	cfg := testDaemonConfig(port)
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
+	client := &http.Client{Timeout: 5 * time.Second}
+	d := startTestDaemon(t, e, paths, cfg)
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "suspendme"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	issuePair := func() (capability, code string) {
+		t.Helper()
+		var pair AdminPairResponse
+		if err := admin.do(http.MethodPost, "/admin/pair", struct{}{}, &pair); err != nil {
+			t.Fatal(err)
+		}
+		code = strings.SplitN(pair.URL[strings.LastIndex(pair.URL, "#")+1:], ".", 2)[0]
+		capability = pair.URL[strings.LastIndex(pair.URL, "/pair/")+len("/pair/") : strings.LastIndex(pair.URL, "#")]
+		return capability, code
+	}
+	redeem := func(capability, code string) int {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"code": code, "name": "Suspend Phone"})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-RC-CSRF", "1")
+		req.Header.Set("Origin", baseURL)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	enroll := func() string {
+		t.Helper()
+		capability, code := issuePair()
+		body, _ := json.Marshal(map[string]string{"code": code, "name": "Suspend Phone"})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/enroll/"+capability, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-RC-CSRF", "1")
+		req.Header.Set("Origin", baseURL)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("enroll status=%d", resp.StatusCode)
+		}
+		for _, c := range resp.Cookies() {
+			if c.Name == sessionCookieName {
+				return c.Value
+			}
+		}
+		t.Fatal("enroll issued no session cookie")
+		return ""
+	}
+	// A pending enrollment issued BEFORE a suspend must not stay
+	// redeemable after it (single-device limit prevents issuing
+	// the pair after enrollment, so test cancellation up front).
+	capEarly, codeEarly := issuePair()
+	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("cmdOff (early suspend) code=%d err=%q", code, errOut.String())
+	}
+	if st := redeem(capEarly, codeEarly); st < 400 {
+		t.Fatalf("pre-suspend enrollment redeemable after suspend: status=%d", st)
+	}
+	token := enroll()
+	var devResp struct {
+		Devices []DeviceView `json:"devices"`
+	}
+	if err := admin.do(http.MethodGet, "/admin/devices", nil, &devResp); err != nil || len(devResp.Devices) != 1 {
+		t.Fatalf("devices after enroll: %+v err=%v", devResp, err)
+	}
+	deviceID := devResp.Devices[0].ID
+	cookieOK := func() int {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/sessions", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := cookieOK(); code != 200 {
+		t.Fatalf("cookie auth after enroll: %d, want 200", code)
+	}
+	// Suspend: device + share retained, exposure off.
+	out.Reset()
+	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("cmdOff suspend code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if got := d.store.ListShares(); len(got) != 1 || got[0].SessionID != sid {
+		t.Fatalf("shares after suspend: %+v, want retained", got)
+	}
+	if got := d.store.ListDevices(); len(got) != 1 {
+		t.Fatalf("devices after suspend: %+v, want retained", got)
+	}
+	var st AdminStatus
+	if err := admin.do(http.MethodGet, "/admin/status", nil, &st); err != nil || st.Exposed {
+		t.Fatalf("status after suspend: exposed=%v err=%v, want off", st.Exposed, err)
+	}
+	// (Pending-enrollment cancellation is asserted up front:
+	// the single-device limit prevents issuing a second pair
+	// while enrolled.)
+	// Same credential still authenticates after suspend (plain
+	// loopback mode has no gate to reopen; in E2EE mode the gate
+	// reopen is the TTL-identical setExposure(true) path).
+	if code := cookieOK(); code != 200 {
+		t.Fatalf("cookie auth after suspend: %d, want 200 (credential retained)", code)
+	}
+	if got := d.store.ListShares(); len(got) != 1 {
+		t.Fatalf("shares after on: %+v, want retained", got)
+	}
+	// Revoke WHILE SUSPENDED is immediate and permanent.
+	if code := cmdOff(paths, nil, &out, &errOut); code != 0 {
+		t.Fatalf("third cmdOff code=%d", code)
+	}
+	out.Reset()
+	if code := cmdRevoke(paths, []string{deviceID}, &out, &errOut); code != 0 {
+		t.Fatalf("cmdRevoke while suspended code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if got := d.store.ListDevices(); len(got) != 0 {
+		t.Fatalf("devices after revoke while suspended: %+v, want 0", got)
+	}
+	if code := cookieOK(); code != 401 {
+		t.Fatalf("cookie auth after revoke: %d, want 401", code)
 	}
 }
 

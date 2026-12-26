@@ -149,9 +149,11 @@ func TestExposeReadOnlyPolicyRetainedAcrossOff(t *testing.T) {
 	}
 }
 
-// H07 (dashboard side): dashboard OFF is the revoking rc off;
-// dashboard ON derives intent from a fresh fetch (stale snapshot
-// with Exposed=true while actually OFF turns ON, not OFF) and
+// H07 (dashboard side): dashboard OFF is the suspending rc off
+// (identical CLI semantics: gate+tunnel close, pending
+// enrollments cancelled, device+read-only retained); dashboard
+// ON derives intent from a fresh fetch (stale snapshot with
+// Exposed=true while actually OFF turns ON, not OFF) and
 // restores the retained read-only policy.
 func TestDashboardToggleMatchesCLIAndRetainsReadOnly(t *testing.T) {
 	e := newFakeTestEnv(t)
@@ -181,11 +183,11 @@ func TestDashboardToggleMatchesCLIAndRetainsReadOnly(t *testing.T) {
 	dash := &dashboard{paths: paths, out: &bytes.Buffer{}}
 	st := AdminStatus{Exposed: true}
 	msg := dash.toggleRemote(st, true)
-	if !strings.Contains(msg, "revoked") {
-		t.Fatalf("dashboard OFF msg=%q, want revocation wording", msg)
+	if !strings.Contains(msg, "suspended") {
+		t.Fatalf("dashboard OFF msg=%q, want suspended wording", msg)
 	}
-	if n := d.store.ActiveDeviceCount(); n != 0 {
-		t.Fatalf("device survived dashboard OFF: %d active", n)
+	if n := d.store.ActiveDeviceCount(); n != 1 {
+		t.Fatalf("device after dashboard OFF: %d active, want retained 1", n)
 	}
 	if d.store.ValidEnrollment(pendingCap) {
 		t.Fatal("pending enrollment survived dashboard OFF")

@@ -37,7 +37,7 @@ DAILY USE (native sessions, no daemon required)
   rc unshare <session>
   rc attach --pid <pid>       attach by managed child PID
   rc on [--ttl DUR] [--read-only]   enable remote access (alias: expose on)
-  rc off                      disable remote access and revoke devices
+  rc off [--revoke]         suspend remote access (--revoke also revokes paired devices)
   rc pair [--qr|--link-only] [--replace]
   rc setup [--public-url URL] [--create-tunnel]
   rc bundle info|publish|require-min <version>
@@ -1422,17 +1422,50 @@ func cmdOffDaemonDown(paths Paths, stdout, stderr io.Writer) int {
 }
 
 func cmdOff(paths Paths, args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 {
-		fmt.Fprintf(stderr, "rc: off takes no arguments\n")
+	// Bare `rc off` SUSPENDS (same semantics as dashboard O and
+	// TTL expiry): gate + tunnel close at once and pending
+	// enrollments are cancelled, but the paired device, shares
+	// and read-only policy are retained — the next `rc on`
+	// reconnects without re-pairing. `--revoke` is the old
+	// emergency operation: revoke all devices, clear shares
+	// (recording pending-restore identities), cancel enrollments.
+	revoke := false
+	for _, a := range args {
+		if a == "--revoke" {
+			revoke = true
+			continue
+		}
+		fmt.Fprintf(stderr, "rc: usage: rc off [--revoke]\n")
 		return 2
 	}
 	client, err := newAdminClient(paths)
 	if err != nil {
 		if errors.Is(err, errDaemonNotRunning) && daemonAbsent(paths) {
-			return cmdOffDaemonDown(paths, stdout, stderr)
+			if revoke {
+				return cmdOffDaemonDown(paths, stdout, stderr)
+			}
+			fmt.Fprintln(stdout, "remote access off (daemon not running; suspended — nothing exposed, sessions keep running locally)")
+			return 0
 		}
 		fmt.Fprintf(stderr, "rc: %v\n", err)
 		return 1
+	}
+	if !revoke {
+		var resp struct {
+			Exposed bool `json:"exposed"`
+		}
+		if err := client.do(http.MethodPost, "/admin/expose", struct {
+			Enabled bool `json:"enabled"`
+		}{Enabled: false}, &resp); err != nil {
+			if daemonAbsent(paths) {
+				fmt.Fprintln(stdout, "remote access off (daemon not running; suspended — nothing exposed, sessions keep running locally)")
+				return 0
+			}
+			fmt.Fprintf(stderr, "rc: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "remote access off (suspended): paired device and shares retained; sessions keep running locally (rc off --revoke revokes devices)")
+		return 0
 	}
 	var resp AdminOffResponse
 	if err := client.do(http.MethodPost, "/admin/off", struct{}{}, &resp); err != nil {

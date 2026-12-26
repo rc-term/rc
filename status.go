@@ -37,7 +37,14 @@ func humanStatus(st AdminStatus, now time.Time) statusView {
 	// Remote exposure.
 	switch {
 	case !st.Exposed:
-		v.RemoteState = "OFF"
+		// Suspended (manual off or TTL expiry) retains the paired
+		// device; distinguish it from never-paired/revoked OFF so
+		// the next ON visibly reconnects without re-pairing.
+		if st.Devices > 0 {
+			v.RemoteState = "OFF (suspended)"
+		} else {
+			v.RemoteState = "OFF"
+		}
 	default:
 		v.RemoteState = "ON"
 		if st.TunnelMode == "managed" && !st.TunnelRunning {
