@@ -167,7 +167,12 @@ is given in release notes with the reporter's permission.
    `authGate.Lock` (waits for in-flight mutations), updates persisted state, closes
    matching stream channels (`revocationHub.revokeDevice/revokeAll`), returns.
    Active SSE handlers return immediately; token no longer authenticates. `rc off`
-   also clears shares and pending enrollments; managed sessions remain.
+   also clears shares and pending enrollments; managed sessions remain running
+   locally. Enabling exposure (`rc on`, dashboard `O`) re-registers shares for
+   live keeper sessions through the same exact-identity path as `rc share`
+   (rediscovery), so off → on → pair restores session visibility without
+   touching keeper processes; nothing is reachable while exposure is off,
+   and access still requires an enrolled device.
 6. **Expiry**: devices fail auth after `ExpiresAt`; active SSE sets a timer until
    expiry and closes; `rc devices` marks expired. Re-pair/revoke removes records.
 7. **Storage**: `~/.rc` 0700, `state.json`/`config.json` 0600 atomic writes

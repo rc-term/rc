@@ -721,7 +721,50 @@ func (d *Daemon) setExposure(enabled bool, ttl time.Duration, readOnly *bool) er
 			return rerr
 		}
 	}
+	// Rediscovery on enable: a revoking OFF cleared every share
+	// registration (store.Off), but the keepers and their CLIs kept
+	// running locally. Re-register shares for live sessions through
+	// the same exact-identity AddShare path as `rc share`, so the
+	// owner flow off -> on -> pair sees the same sessions again
+	// without manual re-sharing. Best-effort: a session that died
+	// or fails validation is skipped, never failing the enable.
+	d.reshareLiveSessions()
 	return nil
+}
+
+// reshareLiveSessions registers a share for every live backend
+// session that does not already have an exact-identity share.
+// AddShare itself dedupes already-shared sessions and skips
+// invalid metadata, so this is safe to run on every enable.
+func (d *Daemon) reshareLiveSessions() {
+	if d.backend == nil || d.store == nil {
+		return
+	}
+	ctx := context.Background()
+	if d.ctx != nil {
+		ctx = d.ctx
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	sessions, err := d.backend.List(listCtx)
+	if err != nil {
+		d.logger.Printf("reshare on enable: list sessions failed: %v", err)
+		return
+	}
+	added := 0
+	for _, meta := range sessions {
+		_, isNew, err := d.store.AddShare(meta)
+		if err != nil {
+			d.logger.Printf("reshare on enable: session %s skipped: %v", meta.ID, err)
+			continue
+		}
+		if isNew {
+			added++
+		}
+	}
+	if added > 0 {
+		d.logger.Printf("reshare on enable: %d session(s) re-shared", added)
+	}
 }
 
 // rollbackMustDisableLocked reports whether a failed/cancelled

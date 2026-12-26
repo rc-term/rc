@@ -812,12 +812,18 @@ func (d *dashboard) toggleRemote(st AdminStatus, daemonOK bool) string {
 		if until := parseStatusTime(resp.ExposedUntil); !until.IsZero() {
 			mode += " — auto-off in " + formatRemaining(until, time.Now())
 		}
-		// H14: sessions are shared individually (usually at
-		// `rc run` time); ones started while the daemon was
-		// down are NOT silently exposed by activation — say
-		// how many are unreachable and how to share them.
+		// Enable re-shares live keeper sessions (daemon-side
+		// rediscovery, same exact-identity path as `rc share`), so
+		// off -> on -> pair sees the sessions that kept running
+		// locally. Count from a FRESH status: the pre-enable
+		// snapshot predates the rediscovery. Anything still
+		// unshared (e.g. failed validation) gets the manual hint.
 		unshared := 0
-		for _, s := range st.Sessions {
+		freshSt := st
+		if fs, ok := fetchDashStatus(d.paths); ok {
+			freshSt = fs
+		}
+		for _, s := range freshSt.Sessions {
 			if !s.Shared {
 				unshared++
 			}

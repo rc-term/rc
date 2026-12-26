@@ -393,6 +393,80 @@ func TestAdminSocketClientSafetyAndStale(t *testing.T) {
 	}
 }
 
+// TestEnableResharesLiveSessionsAfterOff covers the owner-reported
+// acceptance flow: revoking OFF clears share registrations while the
+// keeper session keeps running; turning exposure back ON must
+// re-register the share (daemon-side rediscovery through the same
+// exact-identity AddShare path as `rc share`) so a re-paired phone
+// sees the still-running session again — without any manual
+// re-share and without restarting the session.
+func TestEnableResharesLiveSessionsAfterOff(t *testing.T) {
+	e := newFakeTestEnv(t)
+	sid := e.startSession(t, "reshareme", 95, 25, "/bin/cat")
+	paths := testDaemonPaths(t)
+	cfg := testDaemonConfig(freeTCPPort(t))
+	tlsPort := freeTCPPort(t)
+	cfg.E2EEListen = fmt.Sprintf("127.0.0.1:%d", tlsPort)
+	cfg.VerifierURL = "https://verifier.example.com"
+	cfg.RequirePoP = true
+	cfg.PublicURL = fmt.Sprintf("https://rc.test:%d", tlsPort)
+	cfg.PublicHosts = []string{"rc.test"}
+	d, err := newDaemon(paths, cfg, &daemonDeps{backend: e.fake, logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := newAdminClient(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.do(http.MethodPost, "/admin/share", map[string]string{"session": "reshareme"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.store.ListShares(); len(got) != 1 || got[0].SessionID != sid {
+		t.Fatalf("after share: shares = %+v, want 1 for %s", got, sid)
+	}
+	// Revoking OFF: shares cleared, session keeper untouched.
+	var off AdminOffResponse
+	if err := admin.do(http.MethodPost, "/admin/off", struct{}{}, &off); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.store.ListShares(); len(got) != 0 {
+		t.Fatalf("after off: shares = %+v, want 0", got)
+	}
+	if _, err := e.fake.Meta(context.Background(), sid); err != nil {
+		t.Fatalf("session must survive off: %v", err)
+	}
+	// ON again: rediscovery re-registers the share automatically.
+	var exposeResp struct {
+		Exposed bool `json:"exposed"`
+	}
+	if err := admin.do(http.MethodPost, "/admin/expose", struct {
+		Enabled    bool  `json:"enabled"`
+		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
+	}{Enabled: true}, &exposeResp); err != nil {
+		t.Fatal(err)
+	}
+	if !exposeResp.Exposed {
+		t.Fatal("expose-on did not report exposed")
+	}
+	if got := d.store.ListShares(); len(got) != 1 || got[0].SessionID != sid || got[0].Name != "reshareme" {
+		t.Fatalf("after on: shares = %+v, want exact reshare of %s", got, sid)
+	}
+	// Idempotent: a second enable must not duplicate the share.
+	if err := admin.do(http.MethodPost, "/admin/expose", struct {
+		Enabled    bool  `json:"enabled"`
+		TTLSeconds int64 `json:"ttl_seconds,omitempty"`
+	}{Enabled: true}, &exposeResp); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.store.ListShares(); len(got) != 1 {
+		t.Fatalf("after second on: shares = %+v, want still 1", got)
+	}
+}
+
 func TestDaemonRestartPreservesDevicesSharesAndSessions(t *testing.T) {
 	e := newFakeTestEnv(t)
 	sid := e.startSession(t, "persist", 95, 25, "/bin/cat")
