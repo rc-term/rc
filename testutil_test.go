@@ -179,6 +179,12 @@ func sweepOwnLeakedKeepers() int {
 // keepers in rc-t-* dirs are provably orphans of dead runs.
 var testRunLockFd = -1
 
+// testRunLockFile retains the *os.File for the process lifetime:
+// dropping it would let the GC finalizer close the fd and
+// silently release the flock while testRunLockFd stays >= 0
+// (delta6 D5-10, reproduced by Helium).
+var testRunLockFile *os.File
+
 func acquireTestRunLock() {
 	f, err := os.OpenFile("/tmp/rc-test-run.lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -188,6 +194,7 @@ func acquireTestRunLock() {
 		_ = f.Close()
 		return
 	}
+	testRunLockFile = f
 	testRunLockFd = int(f.Fd())
 	// Intentionally never closed: held until process exit.
 }
@@ -256,9 +263,11 @@ func sweepMetaKeeper(meta sessionMeta, dir string) int {
 		}
 		// Startup-window guard: a brand-new keeper may not have
 		// finished publishing meta/socket yet — never kill.
-		// (Socket liveness is NOT consulted: the run lock proves
-		// no concurrent run owns this keeper — delta5 D5-10.)
-		if meta.KeeperStarted > time.Now().Unix()-10 {
+		// Keyed on meta.Created (keeper-written epoch seconds on
+		// every platform; pidStartToken units differ on Linux —
+		// delta6 D5-11). Socket liveness is NOT consulted: the
+		// run lock proves no concurrent run owns this keeper.
+		if meta.Created > time.Now().Unix()-10 {
 			return 0
 		}
 		if killVerifiedPIDToken(meta.KeeperPID, meta.KeeperStarted) {
