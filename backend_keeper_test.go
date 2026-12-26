@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -403,16 +404,35 @@ func TestLocalClientDetachWhileWedged(t *testing.T) {
 	}()
 	// Let the client set raw mode before flooding.
 	time.Sleep(300 * time.Millisecond)
-	// Flood far past every queue (closure M15 delta2 shape:
-	// >=108 small chunks wedged the detach in the previous
-	// design because sender pending hit capacity and the
-	// input-close was never observed). The child sleeps 30s,
-	// so a trapped client cannot exit within the assert window.
+	// Freeze this test's keeper (exact pid of the isolated
+	// keeper started above): how much flood the client+socket
+	// buffers absorb before dropping is OS-dependent (Linux
+	// PTY/socket buffers are larger and 8KiB stdin reads
+	// coalesce 256B writes, so a fixed-byte flood that macOS
+	// drops can be fully absorbed on Linux), and a live
+	// keeper adds its own queue/timing variance. A stopped
+	// keeper deterministically saturates the client queues:
+	// worst-case absorption is (64 pending + 64 send + 64
+	// backlog + 4 reads) x 8KiB ~= 1.5MiB plus socket buffers,
+	// and the 4MiB flood below exceeds it on every OS, so
+	// drops (and the dropped-input notice) are certain.
+	// The sender grace timer arms only after the detach byte
+	// is scanned, so flood duration cannot race it. The
+	// child sleeps 30s, so a trapped client cannot exit
+	// within the assert window.
+	kp, perr := os.FindProcess(sess.Meta.KeeperPID)
+	if perr != nil {
+		t.Fatalf("find test keeper: %v", perr)
+	}
+	if serr := kp.Signal(syscall.SIGSTOP); serr != nil {
+		t.Fatalf("stop test keeper: %v", serr)
+	}
+	defer kp.Signal(syscall.SIGCONT)
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)
 		chunk := bytes.Repeat([]byte("x"), 256)
-		for i := 0; i < 1500; i++ {
+		for i := 0; i < 16384; i++ {
 			if _, werr := pty.master.Write(chunk); werr != nil {
 				return
 			}

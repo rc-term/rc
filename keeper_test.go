@@ -650,10 +650,13 @@ func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 	default:
 		t.Fatal("no ack for single-line paste")
 	}
-	// Drain the single-line chunk accepted above.
+	// Drain the single-line chunk accepted above. The drain
+	// goroutine signals item.done before forwarding to seen,
+	// so a default-branch select races its scheduling (lost
+	// on slower/race-detector runners); wait boundedly.
 	select {
 	case <-seen:
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("single-line paste not queued")
 	}
 	// With the mode on, multiline paste is wrapped and accepted.
@@ -672,7 +675,7 @@ func TestKeeperPasteRefusedWhenModeOff(t *testing.T) {
 		if string(item.data) != "\x1b[200~a\nb\n\x1b[201~" {
 			t.Fatalf("wrapped paste = %q", item.data)
 		}
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("accepted paste not queued")
 	}
 }

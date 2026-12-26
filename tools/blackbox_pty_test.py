@@ -433,14 +433,21 @@ def _glyphs_to_png(text):
     for l in rows:
         top, bot = [], []
         for ch in l.ljust(width):
+            # qrencode -t utf8 renders LIGHT modules as blocks and
+            # dark modules as spaces (the quiet zone is solid
+            # blocks in terminal capture). Mapping must preserve
+            # that: block = white pixel, space = black pixel.
+            # The previous inverted mapping produced a valid image
+            # only for invert-tolerant decoders (zxing); zbarimg
+            # (CI) refuses inverted codes outright.
             if ch == "█":
-                top.append(0); bot.append(0)
-            elif ch == "▀":
-                top.append(0); bot.append(255)
-            elif ch == "▄":
-                top.append(255); bot.append(0)
-            else:
                 top.append(255); bot.append(255)
+            elif ch == "▀":
+                top.append(255); bot.append(0)
+            elif ch == "▄":
+                top.append(0); bot.append(255)
+            else:
+                top.append(0); bot.append(0)
         pix.append(top); pix.append(bot)
     # Scale x3 for decoder friendliness.
     scaled = []
@@ -450,6 +457,14 @@ def _glyphs_to_png(text):
             big.extend([v] * 3)
         for _ in range(3):
             scaled.append(big)
+    h = len(scaled); w = len(scaled[0]) if scaled else 0
+    # Quiet-zone frame (4 modules at the x3 scale): never rely on
+    # capture trimming preserving qrencode's own margin.
+    fb = 12
+    frow = [255] * (w + 2 * fb)
+    scaled = ([list(frow) for _ in range(fb)] +
+              [[255] * fb + r + [255] * fb for r in scaled] +
+              [list(frow) for _ in range(fb)])
     h = len(scaled); w = len(scaled[0]) if scaled else 0
     raw = b"".join(b"\x00" + bytes(r) for r in scaled)
     def chunk(typ, data):
