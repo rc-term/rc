@@ -758,16 +758,19 @@ func (d *Daemon) restorePendingShares(gen uint64, exposeCancel <-chan struct{}) 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if exposeCancel != nil {
+		// Capture only locals: ctx/cancel must never be
+		// reassigned while this goroutine can read them.
+		done := ctx.Done()
 		go func() {
 			select {
 			case <-exposeCancel:
 				cancel()
-			case <-ctx.Done():
+			case <-done:
 			}
 		}()
 	}
-	ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelTimeout()
 
 	var restored, drop int
 	var dropIDs []string
