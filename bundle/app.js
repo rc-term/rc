@@ -257,6 +257,13 @@
   // the device identity is the enrolled P-256 key in IndexedDB.
   const __RC_CFG__ = window.__RC_CONFIG__ || {};
   delete window.__RC_CONFIG__;
+  // Deferred trust-transition pin commit (boot.js, delta5 D5-02):
+  // present only when this load transitions trust (first pin /
+  // relay change / Mac replacement). Invoked ONLY after the
+  // enrollment is redeemed and the device record durably saved;
+  // a failed enrollment never commits the new pin.
+  const __RC_COMMIT_PIN__ = window.__RC_COMMIT_PIN__ || null;
+  delete window.__RC_COMMIT_PIN__;
   const __E2EE_ENC__ = new TextEncoder();
   const __E2EE_DEC__ = new TextDecoder();
   function b64uDecode(s) {
@@ -400,6 +407,64 @@
       req.onerror = () => reject(req.error);
     });
   }
+  // --- Device-record backup (delta5 D5-02) ---------------------------------
+  // Enrollment staging overwrites the 'device' record BEFORE the
+  // capability is redeemed. To keep a failed/cancelled enrollment
+  // from stranding the browser (old enrolled identity destroyed,
+  // new one unenrolled), the previously ENROLLED record is first
+  // preserved under 'device-backup' and restored on any failure
+  // before the deferred pin commits; cleared on success. A tab
+  // closed mid-enrollment leaves both records behind: the next
+  // non-enrollment load detects staged-without-identity + backup
+  // and restores (see e2eeHandshake).
+  async function openDeviceDB() {
+    return await new Promise((resolve, reject) => {
+      const req = indexedDB.open('rc-device-key', 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore('keys'); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function loadKeyRecord(key) {
+    const db = await openDeviceDB();
+    return await new Promise((resolve, reject) => {
+      const req = db.transaction('keys', 'readonly').objectStore('keys').get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function saveKeyRecord(key, record) {
+    const db = await openDeviceDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('keys', 'readwrite');
+      const req = tx.objectStore('keys').put(record, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function deleteKeyRecord(key) {
+    const db = await openDeviceDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('keys', 'readwrite');
+      const req = tx.objectStore('keys').delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function restoreDeviceBackup() {
+    try {
+      const bk = await loadKeyRecord('device-backup');
+      if (bk && bk.privateKey && bk.deviceID) {
+        await saveKeyRecord('device', bk);
+      }
+      await deleteKeyRecord('device-backup');
+    } catch (_) { /* best-effort: original failure wins */ }
+  }
+
   function e2eeAuthError() { const e = new Error('Authentication required'); e.authRequired = true; return e; }
   function e2eeTransportError() { const e = new Error('Connection lost'); e.transport = true; return e; }
   let e2eeConn = null;
@@ -578,8 +643,23 @@
     // Flight 3: device authentication, or in-channel enrollment after QR.
     let record = null;
     try { record = await loadDeviceKey(); } catch (_) { record = null; }
+    // Tab closed mid-enrollment recovery (delta5 D5-02): a staged
+    // record without an identity plus a preserved enrolled backup,
+    // on a non-enrollment load (the deferred pin never committed),
+    // restores the previously enrolled identity.
+    if (!cfg.enroll && record && record.privateKey && !record.deviceID) {
+      try {
+        const bk = await loadKeyRecord('device-backup');
+        if (bk && bk.privateKey && bk.deviceID) {
+          await saveKeyRecord('device', bk);
+          await deleteKeyRecord('device-backup');
+          record = bk;
+        }
+      } catch (_) { /* fall through with the staged record */ }
+    }
     let devID = '';
     let enrolledNow = false;
+    let pinCommitted = false;
     // An explicit QR enrollment (cfg.enroll) takes precedence over any
     // stored device record: after revocation the old record would auth
     // first, burn the live connection, and the one-shot enrollment
@@ -614,25 +694,42 @@
       // record's id here would silently keep the dead identity.
       // Retry-after-lost-ready has deviceID '' in storage anyway,
       // and the Mac returns the same id for the same pubkey.
+      // Preserve the currently enrolled record before staging
+      // overwrites it (delta5 D5-02): `record` still holds the
+      // loaded identity here. On any failure below, the catch
+      // restores the backup so a bogus/expired QR cannot strand
+      // the browser. An existing backup from an earlier
+      // interrupted attempt is never overwritten.
+      if (!reusable && record && record.privateKey && record.deviceID) {
+        try {
+          const bk = await loadKeyRecord('device-backup');
+          if (!bk) await saveKeyRecord('device-backup', record);
+        } catch (_) { /* backup is best-effort; staging proceeds */ }
+      }
       record = { privateKey: kp.privateKey, publicKey: kp.publicKey, deviceID: '', enrollCapHash: capHash };
-      // Durable save BEFORE redeeming the enrollment: if this
-      // throws we have consumed nothing and a retry is safe.
-      // cfg.enroll is cleared only after ready + durable save,
-      // so a lost ready never strands the phone at the device cap.
-      // Conditional stage (closure M09): a racing tab's staged
-      // retry key is adopted, never overwritten.
-      record = await stageDeviceRecord(record);
-      kp = record;
-      const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
-      const enroll = cfg.enroll;
-      const capBytes = __E2EE_ENC__.encode(enroll.cap);
-      const pre = e2eeCat(__E2EE_ENC__.encode('rc-nn-enroll-v1\0'), hFinal, e2eeU32(cfg.bundleVersion),
-        e2eeU16(capBytes.length), capBytes, await e2eeSha256(spki));
-      const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, pre));
-      await conn.sendFrame({
-        enroll: true, cap: enroll.cap, secret: enroll.secret, name: 'iPhone',
-        spki: b64uEncode(spki), bundleVersion: cfg.bundleVersion, sig: b64uEncode(sig),
-      });
+      try {
+        // Durable save BEFORE redeeming the enrollment: if this
+        // throws we have consumed nothing and a retry is safe.
+        // cfg.enroll is cleared only after ready + durable save,
+        // so a lost ready never strands the phone at the device cap.
+        // Conditional stage (closure M09): a racing tab's staged
+        // retry key is adopted, never overwritten.
+        record = await stageDeviceRecord(record);
+        kp = record;
+        const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
+        const enroll = cfg.enroll;
+        const capBytes = __E2EE_ENC__.encode(enroll.cap);
+        const pre = e2eeCat(__E2EE_ENC__.encode('rc-nn-enroll-v1\0'), hFinal, e2eeU32(cfg.bundleVersion),
+          e2eeU16(capBytes.length), capBytes, await e2eeSha256(spki));
+        const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, pre));
+        await conn.sendFrame({
+          enroll: true, cap: enroll.cap, secret: enroll.secret, name: 'iPhone',
+          spki: b64uEncode(spki), bundleVersion: cfg.bundleVersion, sig: b64uEncode(sig),
+        });
+      } catch (e) {
+        await restoreDeviceBackup();
+        throw e;
+      }
     } else {
       throw e2eeAuthError();
     }
@@ -640,27 +737,42 @@
     // via nextMsg: flipping to 'live' first would route the ready
     // frame through the live decrypt-and-deliver path and drop it
     // while nextMsg waits forever.
-    const readyPt = await e2eeOpen(conn.recvCS.k, new Uint8Array(0), await nextMsg().catch(() => { throw e2eeAuthError(); }), conn.recvCS.n);
-    conn.recvCS.n++;
-    phase = 'live';
-    clearTimeout(hsTimer);
-    const ready = JSON.parse(__E2EE_DEC__.decode(readyPt));
-    if (!ready || ready.type !== 'ready' || typeof ready.deviceId !== 'string') throw e2eeAuthError();
-    // Closure M09 delta2: an adopted already-enrolled record
-    // carries its OLD deviceID — enrollment completion must
-    // always store the server-issued id from ready (identity
-    // rotation on re-pair), never keep the stale one.
-    if (record && (enrolledNow || !record.deviceID)) {
-      record.deviceID = ready.deviceId;
-      // Durable before success is reported or the enrollment is
-      // dropped: a failed save fails the handshake (retry will
-      // present the same staged key; the Mac redeems it
-      // idempotently) instead of silently keeping an in-memory
-      // key that a reload would lose.
-      await saveDeviceRecord(record);
-      if (enrolledNow) cfg.enroll = null;
-    } else if (record) {
-      devID = record.deviceID;
+    try {
+      const readyPt = await e2eeOpen(conn.recvCS.k, new Uint8Array(0), await nextMsg().catch(() => { throw e2eeAuthError(); }), conn.recvCS.n);
+      conn.recvCS.n++;
+      phase = 'live';
+      clearTimeout(hsTimer);
+      const ready = JSON.parse(__E2EE_DEC__.decode(readyPt));
+      if (!ready || ready.type !== 'ready' || typeof ready.deviceId !== 'string') throw e2eeAuthError();
+      // Closure M09 delta2: an adopted already-enrolled record
+      // carries its OLD deviceID — enrollment completion must
+      // always store the server-issued id from ready (identity
+      // rotation on re-pair), never keep the stale one.
+      if (record && (enrolledNow || !record.deviceID)) {
+        record.deviceID = ready.deviceId;
+        // Durable before success is reported or the enrollment is
+        // dropped: a failed save fails the handshake (retry will
+        // present the same staged key; the Mac redeems it
+        // idempotently) instead of silently keeping an in-memory
+        // key that a reload would lose.
+        await saveDeviceRecord(record);
+        if (enrolledNow) {
+          // Deferred trust-transition pin commit (delta5 D5-02):
+          // only NOW — enrollment redeemed server-side and the
+          // device record durable — may boot.js CAS-commit the
+          // new Mac/relay pin. A throw here fails the handshake
+          // and the catch below restores the previous enrolled
+          // device record (pin untouched unless it committed).
+          if (__RC_COMMIT_PIN__) { await __RC_COMMIT_PIN__(); pinCommitted = true; }
+          cfg.enroll = null;
+          try { await deleteKeyRecord('device-backup'); } catch (_) {}
+        }
+      } else if (record) {
+        devID = record.deviceID;
+      }
+    } catch (e) {
+      if (enrolledNow && !pinCommitted) await restoreDeviceBackup();
+      throw e;
     }
     // The socket may have closed while saveDeviceRecord was
     // pending (onclose already fired and will not fire again):

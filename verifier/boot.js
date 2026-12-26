@@ -10,7 +10,11 @@
 //      (>= stored floor), and the bundle SHA-256;
 //   4. only then imports the verified bundle from an object URL and hands
 //      it the configuration (including any enrollment capability, which
-//      lives only in memory and is scrubbed from the URL).
+//      lives only in memory and is scrubbed from the URL). Trust
+//      transitions (first pin / relay change / Mac replacement) defer
+//      the pin commit until the app confirms successful enrollment
+//      redemption (__RC_COMMIT_PIN__), so a bogus/expired capability
+//      never overwrites existing trusted state.
 //
 // The relay can withhold or delay bytes (availability), but it cannot
 // substitute the manifest or the bundle: both are signed by the pinned
@@ -77,7 +81,7 @@
   // hash at the same version, or replace the pinned Mac identity
   // is refused (err.rcPinConflict) — a slow stale tab finishing
   // after a newer one can never roll the pins back.
-  function pinPutAll(db, entries, expectedRelay, replaceMac) {
+  function pinPutAll(db, entries, expected, replaceMac) {
     return new Promise(function (resolve, reject) {
       var tx = db.transaction('kv', 'readwrite');
       var store = tx.objectStore('kv');
@@ -95,18 +99,25 @@
       var keys = ['macPub', 'bundleVersion', 'bundleSha', 'relay'];
       function getNext(i) {
         if (i >= keys.length) {
+          // Compare-and-swap against THIS tab's boot-time
+          // snapshot (delta5 D5-01): if another tab already
+          // changed the pinned Mac or relay since this tab read
+          // them, this tab is stale — refuse no matter what this
+          // write intended, including a fingerprint-confirmed
+          // replacement (replaceMac must not skip the CAS: a
+          // stale replacement tab could otherwise overwrite a
+          // NEWER Mac identity and roll back bundle pins).
+          if (expected) {
+            if ((cur.macPub || null) !== (expected.macPub || null)) { conflict(); return; }
+            if ((cur.relay || null) !== (expected.relay || null)) { conflict(); return; }
+          }
           // Mac-continuity guards (identity change, version
           // rollback, same-version bundle swap) are skipped
           // ONLY for an explicit, fingerprint-confirmed Mac
-          // replacement via a fresh enrollment QR (replaceMac).
-          // The relay rollback guard below always applies.
+          // replacement via a fresh enrollment QR (replaceMac),
+          // and only after the CAS above proves no other tab
+          // moved the pin in the meantime.
           if (!replaceMac && cur.macPub && entries.macPub && cur.macPub !== entries.macPub) { conflict(); return; }
-          // Relay rollback guard (closure H12): this tab may
-          // advance the relay only from the value IT read at
-          // boot (expectedRelay). If another tab already moved
-          // the relay since, this tab is stale — refuse instead
-          // of resurrecting the old relay.
-          if (entries.relay !== undefined && (cur.relay || null) !== (expectedRelay || null)) { conflict(); return; }
           var curVer = cur.bundleVersion || 0;
           if (!replaceMac && (entries.bundleVersion || 0) < curVer) { conflict(); return; }
           if (!replaceMac && (entries.bundleVersion || 0) === curVer && cur.bundleSha && entries.bundleSha && cur.bundleSha !== entries.bundleSha) { conflict(); return; }
@@ -135,7 +146,7 @@
   // user compares the fingerprint with the Mac terminal (rc pair
   // prints the same value) and taps Trust explicitly. All text
   // goes through textContent — link data is never HTML.
-  function confirmFirstPin(fp, relay, replacing) {
+  function confirmFirstPin(fp, relay, replacing, oldFp, oldRelay) {
     return new Promise(function (resolve) {
       if (!out) { resolve(false); return; }
       out.textContent = '';
@@ -147,11 +158,26 @@
       f.textContent = fp;
       var r = document.createElement('div');
       r.textContent = 'Relay: ' + relay;
+      out.appendChild(t); out.appendChild(f); out.appendChild(r);
+      // Replacement (delta5 D5-04): show what is being replaced
+      // so the user can sanity-check the transition, and offer
+      // an explicit Cancel that fails closed (nothing pinned).
+      if (replacing && oldFp) {
+        var o = document.createElement('div');
+        o.textContent = 'Previously paired Mac: ' + oldFp;
+        var orr = document.createElement('div');
+        orr.textContent = 'Previously paired relay: ' + (oldRelay || '(none)');
+        out.appendChild(o); out.appendChild(orr);
+      }
       var b = document.createElement('button');
       b.type = 'button';
       b.textContent = 'Trust this Mac and continue';
       b.addEventListener('click', function () { resolve(true); }, { once: true });
-      out.appendChild(t); out.appendChild(f); out.appendChild(r); out.appendChild(b);
+      var c = document.createElement('button');
+      c.type = 'button';
+      c.textContent = 'Cancel';
+      c.addEventListener('click', function () { resolve(false); }, { once: true });
+      out.appendChild(b); out.appendChild(c);
       try { b.focus(); } catch (_) {}
     });
   }
@@ -349,7 +375,11 @@
     // is the Mac the user intended.
     if (needConfirm) {
       var fp = await macFingerprint(macPubRaw);
-      if (!(await confirmFirstPin(fp, relay, macChanged))) {
+      var oldFp = null;
+      if (macChanged && storedMac) {
+        try { oldFp = await macFingerprint(b64uDecode(storedMac)); } catch (_) { oldFp = null; }
+      }
+      if (!(await confirmFirstPin(fp, relay, macChanged, oldFp, storedRelay))) {
         fail('Not trusted. If this was unexpected, ignore the link. To pair, scan the QR code shown by rc pair on your Mac.');
         return;
       }
@@ -360,25 +390,55 @@
       fail('The bundle manifest has expired. Check that your Mac clock is correct, then reopen rc.');
       return;
     }
-    // Verification passed: persist pin + floor before importing, so a
-    // later rollback or identity swap is rejected on the next load.
-    // Persistence failure REFUSES the load: running unpinned (or
-    // enrolling without durable pins) is never acceptable.
-    try {
-      await pinPutAll(db, {
-        macPub: macPubB64u,
-        relay: relay,
-        minVersion: Math.max(floor, fragMin),
-        bundleVersion: man.version,
-        bundleSha: man.sha256,
-      }, storedRelay, macChanged);
-    } catch (e) {
-      if (e && e.rcPinConflict) {
-        fail('A newer trusted app was already pinned by another tab. Closing this tab and reopening rc uses it.');
-      } else {
-        fail('rc could not save its trust pins on this device (storage unavailable or full). Refusing to load unpinned — free space or disable private browsing, then reopen rc.');
+    // Verification passed. Pin persistence policy (delta5
+    // D5-02/D5-03): a TRUST TRANSITION (first pin, relay change,
+    // Mac replacement — exactly the needConfirm cases, all of
+    // which arrive via enrollment links) must NOT commit the new
+    // pin before the enrollment capability is actually redeemed:
+    // manifest verification proves only that the new key signed
+    // the bundle, never that cap/secret is live, unconsumed, or
+    // issued by the user's Mac. The pinned records stay untouched
+    // until the app reports enrollment success, at which point it
+    // invokes window.__RC_COMMIT_PIN__ (CAS-committed here). A
+    // failed/cancelled enrollment therefore corrupts nothing.
+    // Non-transition loads (same Mac + relay, bundle upgrade)
+    // keep pinning BEFORE import, so the version floor is durable
+    // before newer code runs. Persistence failure REFUSES the
+    // load: running unpinned is never acceptable.
+    var pinEntries = {
+      macPub: macPubB64u,
+      relay: relay,
+      minVersion: Math.max(floor, fragMin),
+      bundleVersion: man.version,
+      bundleSha: man.sha256,
+    };
+    var pinExpected = { macPub: storedMac, relay: storedRelay };
+    if (needConfirm) {
+      window.__RC_COMMIT_PIN__ = async function () {
+        try {
+          await pinPutAll(db, pinEntries, pinExpected, macChanged);
+        } catch (e) {
+          if (e && e.rcPinConflict) {
+            // Idempotent success: another tab may have committed
+            // this exact transition already (same Mac + relay).
+            var curMac = await pinGet(db, 'macPub');
+            var curRelay = await pinGet(db, 'relay');
+            if (curMac === pinEntries.macPub && curRelay === pinEntries.relay) return;
+          }
+          throw e;
+        }
+      };
+    } else {
+      try {
+        await pinPutAll(db, pinEntries, pinExpected, macChanged);
+      } catch (e) {
+        if (e && e.rcPinConflict) {
+          fail('A newer trusted app was already pinned by another tab. Closing this tab and reopening rc uses it.');
+        } else {
+          fail('rc could not save its trust pins on this device (storage unavailable or full). Refusing to load unpinned — free space or disable private browsing, then reopen rc.');
+        }
+        return;
       }
-      return;
     }
     // Final expiry recheck immediately before execution (the
     // pin transaction itself may have taken arbitrarily long).

@@ -26,6 +26,7 @@ Exit code 0 means every check passed.
 
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -413,6 +414,7 @@ def main():
     daemon2 = None
     proxy2 = None
     env2 = None
+    log2 = None
     chrome_proc = None
     enroll_secret = ""
     canary_prompt = "echo E2E2EE_PASTE_CANARY"
@@ -654,6 +656,7 @@ def main():
                 if r.returncode == 0:
                     break
                 time.sleep(0.2)
+            check("e2e2ee: second Mac rc on succeeded", r.returncode == 0, r.stderr[:200])
             subprocess.run([rc_bin, "share", "fixture2"], env=env2, check=True, capture_output=True)
             pair3 = subprocess.run([rc_bin, "pair"], env=env2, check=True,
                                    capture_output=True, text=True).stdout
@@ -669,11 +672,97 @@ def main():
                         " body: document.body ? document.body.innerText.slice(0, 600) : ''})")
                     print("MAC-REPLACEMENT DEBUG:", dbg2)
                 check("e2e2ee: new-Mac QR offers pin replacement confirmation", bool(trust2))
+                # Delta5 D5-14: the confirmation must display the
+                # NEW Mac's actual fingerprint (the value rc pair
+                # prints on the Mac terminal).
+                import urllib.parse as _up  # local import: name already used in this scope
+                frag2 = dict(_up.parse_qsl(_up.urlparse(m3.group(0)).fragment))
+                mac2_raw = base64.urlsafe_b64decode(frag2.get("mac", "") + "=" * (-len(frag2.get("mac", "")) % 4))
+                fp2_hex = hashlib.sha256(mac2_raw).hexdigest()[:16]
+                fp2 = "-".join(fp2_hex[i:i + 4] for i in range(0, 16, 4))
+                shown = ws.evaluate("(() => document.body ? document.body.innerText : '')()") or ""
+                check("e2e2ee: replacement prompt shows new Mac fingerprint", fp2 in shown, shown[:300])
                 if trust2:
-                    ws.evaluate("(() => { const b = document.querySelector('button'); if (b) b.click(); return !!b; })()")
+                    ws.evaluate("(() => { const bs = [...document.querySelectorAll('button')];"
+                                " const b = bs.find(x => x.textContent.includes('Trust')) || bs[0];"
+                                " if (b) b.click(); return !!b; })()")
                 got2 = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
                                     " return el && el.textContent.includes('fixture2'); })()", 40)
                 check("e2e2ee: fresh QR from a new Mac replaces pin and enrolls", bool(got2))
+                # Delta5 D5-14: pin + device identity actually rotated.
+                def read_pin():
+                    raw = ws.evaluate(
+                        "new Promise((res, rej) => { const r = indexedDB.open('rc-verifier', 1);"
+                        " r.onsuccess = () => { const tx = r.result.transaction('kv'); const out = {};"
+                        " let n = 0; for (const k of ['macPub', 'relay']) {"
+                        " const g = tx.objectStore('kv').get(k);"
+                        " g.onsuccess = () => { out[k] = g.result || '';"
+                        " if (++n === 2) res(JSON.stringify(out)); };"
+                        " g.onerror = () => rej(g.error); } }; r.onerror = () => rej(r.error); })")
+                    return json.loads(raw)
+                def read_device_id():
+                    return ws.evaluate(
+                        "new Promise((res, rej) => { const r = indexedDB.open('rc-device-key', 1);"
+                        " r.onsuccess = () => { const g = r.result.transaction('keys')"
+                        ".objectStore('keys').get('device');"
+                        " g.onsuccess = () => res(g.result ? g.result.deviceID : '');"
+                        " g.onerror = () => rej(g.error); }; r.onerror = () => rej(r.error); })")
+                pin2 = read_pin()
+                check("e2e2ee: pin rotated to new Mac identity and relay",
+                      pin2.get("macPub") == frag2.get("mac") and "rc2.test" in pin2.get("relay", ""),
+                      str(pin2)[:200])
+                dev_id3 = read_device_id()
+                check("e2e2ee: device identity rotated on Mac replacement",
+                      bool(dev_id3) and dev_id3 != dev_id2 and dev_id2 != dev_id, str(dev_id3)[:80])
+                # Delta5 negatives (D5-01/D5-02/D5-04 regressions):
+                # (a) declining Trust leaves the Mac2 pin untouched.
+                ws.call("Page.navigate", {"url": "about:blank"})
+                ws.call("Page.navigate", {"url": m2.group(0)})
+                declined = wait_for(ws, "(() => document.body && document.body.innerText.includes('replaces the Mac paired'))()", 25)
+                check("e2e2ee: old-Mac QR re-offers replacement prompt", bool(declined))
+                if declined:
+                    ws.evaluate("(() => { const bs = [...document.querySelectorAll('button')];"
+                                " const b = bs.find(x => x.textContent === 'Cancel');"
+                                " if (b) b.click(); return !!b; })()")
+                    wait_for(ws, "(() => document.body && document.body.innerText.includes('Not trusted'))()", 10)
+                check("e2e2ee: declined Trust leaves pin unchanged",
+                      read_pin().get("macPub") == frag2.get("mac"))
+                # (b) bogus capability naming Mac1: Trust must NOT
+                # overwrite the Mac2 pin or the enrolled device
+                # record (deferred commit, delta5 D5-02).
+                frag_bogus = dict(_up.parse_qsl(_up.urlparse(m2.group(0)).fragment))
+                frag_bogus["cap"] = "boguscapboguscapboguscapboguscap"
+                frag_bogus["secret"] = "bogussecretbogussecretbogussecretbogus"
+                bogus_url = verifier_url + "/#" + _up.urlencode(frag_bogus)
+                ws.call("Page.navigate", {"url": "about:blank"})
+                ws.call("Page.navigate", {"url": bogus_url})
+                prompted = wait_for(ws, "(() => document.body && document.body.innerText.includes('replaces the Mac paired'))()", 25)
+                check("e2e2ee: bogus-cap Mac1 QR still prompts before any commit", bool(prompted))
+                if prompted:
+                    ws.evaluate("(() => { const bs = [...document.querySelectorAll('button')];"
+                                " const b = bs.find(x => x.textContent.includes('Trust')) || bs[0];"
+                                " if (b) b.click(); return !!b; })()")
+                    wait_for(ws, "(() => { const t = document.body ? document.body.innerText : '';"
+                                 " return t.includes('Re-pair') || t.includes('failed to start'); })()", 40)
+                pin_after_bogus = read_pin()
+                check("e2e2ee: bogus enrollment does not overwrite Mac2 pin",
+                      pin_after_bogus.get("macPub") == frag2.get("mac"), str(pin_after_bogus)[:200])
+                check("e2e2ee: bogus enrollment preserves enrolled device identity",
+                      read_device_id() == dev_id3)
+                # (c) non-enrollment link naming a different Mac refused.
+                frag_plain = {k: v for k, v in frag_bogus.items() if k not in ("role", "cap", "secret")}
+                plain_url = verifier_url + "/#" + _up.urlencode(frag_plain)
+                ws.call("Page.navigate", {"url": "about:blank"})
+                ws.call("Page.navigate", {"url": plain_url})
+                # Both guards refuse pre-load; the relay guard is
+                # checked first in boot.js, so either refusal text
+                # proves the non-enrollment link went nowhere.
+                refused = wait_for(ws, "(() => { const o = document.getElementById('boot-out');"
+                                       " return o && (o.textContent.includes('different Mac')"
+                                       " || o.textContent.includes('different relay')); })()", 25)
+                check("e2e2ee: non-enrollment different-Mac link refused", bool(refused))
+                check("e2e2ee: pin unchanged after non-enrollment refusal",
+                      read_pin().get("macPub") == frag2.get("mac"))
         except Exception as ex:
             check("e2e2ee: Mac replacement flow", False, repr(ex))
 
@@ -701,6 +790,27 @@ def main():
         for n in needles:
             if n in logdata:
                 leaks.append("daemon.log")
+        # Delta5 D5-14: the second Mac's home/log get the same scan.
+        if env2 is not None:
+            for root, _dirs, files in os.walk(env2["RC_HOME"]):
+                for fn in files:
+                    p = os.path.join(root, fn)
+                    try:
+                        data = open(p, "rb").read()
+                    except OSError:
+                        continue
+                    for n in needles:
+                        if n in data:
+                            leaks.append(p)
+            try:
+                if log2 is not None:
+                    log2.flush()
+                log2data = open(os.path.join(tmp, "daemon2.log"), "rb").read()
+            except OSError:
+                log2data = b""
+            for n in needles:
+                if n in log2data:
+                    leaks.append("daemon2.log")
         check("e2e2ee: no terminal content or enrollment secret in RC files/logs", not leaks, leaks)
     finally:
         if chrome_proc:
@@ -724,6 +834,11 @@ def main():
                 subprocess.run([rc_bin, "stop", "fixture2"], env=env2, capture_output=True)
             if proxy2 is not None:
                 proxy2.close()
+        if log2 is not None:
+            try:
+                log2.close()
+            except Exception:
+                pass
         logf.close()
         # Stop only this test's own keeper (exact session in the
         # isolated RC_HOME); never signal anything by name.
