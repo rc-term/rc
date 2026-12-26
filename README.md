@@ -1,21 +1,29 @@
 # rc
 
+[![CI](https://github.com/rc-term/rc/actions/workflows/ci.yml/badge.svg)](https://github.com/rc-term/rc/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+**Your terminal. Anywhere. Under your control.**
+
 Run any interactive CLI — `claude`, `codex`, a shell, a training
 script — in a persistent session that survives terminal
-closes, reboots of your attention span, and daemon restarts.
-Detach, reattach later, and optionally follow or steer the same
-session from your iPhone over an end-to-end encrypted channel.
+closes, daemon restarts, and tunnel failures. Detach,
+reattach later, and optionally follow or steer the same
+session from your iPhone over an end-to-end encrypted channel
+through your own Cloudflare Tunnel.
 
-RC is one self-contained Go binary. No tmux, no Node.js, no
-telemetry, no mandatory cloud service. Local sessions work
-fully offline.
+One self-contained Go binary. No tmux, no Node.js, no
+telemetry, no paid relay required (Cloudflare Tunnel on your
+own domain is free), no mandatory cloud service. Local
+sessions work fully offline. Exactly one phone is paired at a
+time, via a one-time QR ceremony.
 
 ## Prerequisites
 
 - macOS (Apple Silicon, tested) or Linux (best-effort). Local
   sessions need nothing but the `rc` binary.
-- To build from source: Go ≥ 1.25 (`brew install go`). Prebuilt
-  release binaries need no Go.
+- Build from source: Go ≥ 1.25 (`brew install go`). No prebuilt
+  binaries are published yet.
 - Only for iPhone remote access: `cloudflared`
   (`brew install cloudflared`), your own free Cloudflare account,
   and a domain whose DNS zone is on Cloudflare. The QR code in
@@ -33,6 +41,17 @@ make install
 `make install` builds the binary and registers a launchd agent
 for the optional remote daemon; `rc run` itself needs no daemon.
 On Linux, build with `go build` and run the binary directly.
+
+## Quick start
+
+```sh
+rc run -- claude   # persistent session, attached immediately
+rc                 # dashboard: sessions, state, one-key actions
+rc ls              # same list from any shell
+```
+
+Detach with `Ctrl+\`; the session keeps running. Optional
+phone access: `rc on`, then `rc pair` once (see below).
 
 ## Daily use — the whole interface
 
@@ -54,6 +73,10 @@ rc off                    # disable remote access instantly
 live state, your sessions, and one-key actions (attach, new,
 pair, verify, revoke, on/off, setup). Everything it does is the
 same commands above.
+
+<!-- Screenshot placeholder (owner to provide):
+     docs/screenshots/dashboard.png — the Mac dashboard
+![rc dashboard](docs/screenshots/dashboard.png) -->
 
 Replace any bare command with `rc run --`: `rc run -- codex`,
 `rc run -- claude`, `rc run -- zsh`, `rc run -- python train.py`. The child runs in
@@ -84,6 +107,21 @@ rc verify        # optional: evidence report (local crypto / tunnel / phone)
 rc off           # suspends remote access (device stays paired); sessions keep running
 ```
 
+Semantics, plainly:
+
+- **Pair once.** `rc pair` enrolls your single phone; the
+  pairing survives on/off cycles.
+- **`rc off` suspends.** Access closes and rc's own tunnel
+  stops at once; the pairing and your session shares are
+  kept. The next `rc on` re-enables exposure and the phone
+  reconnects without re-pairing.
+- **Revoke forgets.** `rc revoke` (dashboard `R`, or
+  `rc off --revoke`) destroys the pairing immediately and
+  permanently, even while suspended. The phone must pair
+  again to return.
+- Exposure never survives a daemon restart or reboot: every
+  start begins OFF.
+
 Managed mode is `tunnel_mode=managed` in the config: already
 have a tunnel? Reuse it with `--tunnel managed --tunnel-config
 /path/to/cloudflared.yml`, or run your own tunnel in
@@ -100,11 +138,17 @@ client. `*.github.io` project sites share one browser origin
 per account, so keep the hosting account single-purpose (the
 official `rc-term` org is) or bind a dedicated custom domain.
 
+<!-- Screenshot placeholder (owner to provide):
+     docs/screenshots/iphone-terminal.png — terminal on iPhone
+![rc on iPhone](docs/screenshots/iphone-terminal.png) -->
+
 ## How it works (30 seconds)
 
 - `rc run` spawns one detached **keeper** per session: it owns
   the PTY and the child process, forever, independent of every
   client and of the daemon. Each keeper is its own failure domain.
+  A host reboot ends keepers and their children; there is no
+  checkpoint/restore of a running process.
 - Your terminal attaches directly to the keeper (raw passthrough;
   iTerm2 still renders, selects, scrolls).
 - The optional daemon never owns sessions. It discovers keepers,
@@ -112,15 +156,40 @@ official `rc-term` org is) or bind a dedicated custom domain.
   (Noise protocol, pinned Mac identity, signed bundle) through
   the tunnel. Cloudflare — and any relay — can carry ciphertext
   and metadata, never terminal plaintext.
-- `rc on`/`rc off` only toggle that encrypted path. `rc off`
-  suspends: it closes access and stops rc's own cloudflared at
-  once, but your paired phone stays paired and reconnects on the
-  next `rc on` with no re-pairing. Forgetting the device is the
-  explicit, immediate operation: `rc revoke` (or dashboard `R`,
-  or `rc off --revoke`).
+- `rc on`/`rc off` only toggle that encrypted path (suspend
+  semantics above); local sessions are unaffected either way.
 
 More detail: [SECURITY.md](SECURITY.md) (threat model),
 [NATIVE.md](NATIVE.md) (runtime design), [PLAN.md](PLAN.md).
+
+## Security validation
+
+Measured evidence behind the claims above (details in
+[SECURITY.md](SECURITY.md)):
+
+- CI on every push: vet, unit + race test suites,
+  `govulncheck`, the black-box PTY onboarding harness
+  (isolated instances, real interactive input), and the
+  browser E2EE/ANSI harnesses.
+- Live boundary capture during physical acceptance: with a
+  synthetic canary sent from the phone and echoed locally,
+  a tap at the loopback RC↔cloudflared boundary (after
+  Cloudflare TLS termination) showed the canary 0 times in
+  raw bytes and 0 times after TCP reassembly and WebSocket
+  unmasking, across 2395 payload bytes in both directions.
+  The scanner itself was validated against a synthetic
+  positive control (masked frames, reordered segments).
+- Phone channel: daemon counters in the same window showed
+  one authenticated client carrying bidirectional encrypted
+  traffic (counters are instantaneous: a backgrounded phone
+  app legitimately reads as disconnected).
+- Deployed bootstrap: the GitHub Pages `boot.js` is
+  byte-identical to the reviewed source (SHA-256 verified
+  after deploy).
+
+None of this removes the verifier-hosting trust assumption
+stated above, and no claim here survives compromise of your
+own Mac or phone.
 
 ## Troubleshooting
 
