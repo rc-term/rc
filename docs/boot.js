@@ -77,7 +77,7 @@
   // hash at the same version, or replace the pinned Mac identity
   // is refused (err.rcPinConflict) — a slow stale tab finishing
   // after a newer one can never roll the pins back.
-  function pinPutAll(db, entries, expectedRelay) {
+  function pinPutAll(db, entries, expectedRelay, replaceMac) {
     return new Promise(function (resolve, reject) {
       var tx = db.transaction('kv', 'readwrite');
       var store = tx.objectStore('kv');
@@ -95,7 +95,12 @@
       var keys = ['macPub', 'bundleVersion', 'bundleSha', 'relay'];
       function getNext(i) {
         if (i >= keys.length) {
-          if (cur.macPub && entries.macPub && cur.macPub !== entries.macPub) { conflict(); return; }
+          // Mac-continuity guards (identity change, version
+          // rollback, same-version bundle swap) are skipped
+          // ONLY for an explicit, fingerprint-confirmed Mac
+          // replacement via a fresh enrollment QR (replaceMac).
+          // The relay rollback guard below always applies.
+          if (!replaceMac && cur.macPub && entries.macPub && cur.macPub !== entries.macPub) { conflict(); return; }
           // Relay rollback guard (closure H12): this tab may
           // advance the relay only from the value IT read at
           // boot (expectedRelay). If another tab already moved
@@ -103,8 +108,8 @@
           // of resurrecting the old relay.
           if (entries.relay !== undefined && (cur.relay || null) !== (expectedRelay || null)) { conflict(); return; }
           var curVer = cur.bundleVersion || 0;
-          if ((entries.bundleVersion || 0) < curVer) { conflict(); return; }
-          if ((entries.bundleVersion || 0) === curVer && cur.bundleSha && entries.bundleSha && cur.bundleSha !== entries.bundleSha) { conflict(); return; }
+          if (!replaceMac && (entries.bundleVersion || 0) < curVer) { conflict(); return; }
+          if (!replaceMac && (entries.bundleVersion || 0) === curVer && cur.bundleSha && entries.bundleSha && cur.bundleSha !== entries.bundleSha) { conflict(); return; }
           for (var k of Object.keys(entries)) { store.put(entries[k], k); }
           return;
         }
@@ -130,12 +135,14 @@
   // user compares the fingerprint with the Mac terminal (rc pair
   // prints the same value) and taps Trust explicitly. All text
   // goes through textContent — link data is never HTML.
-  function confirmFirstPin(fp, relay) {
+  function confirmFirstPin(fp, relay, replacing) {
     return new Promise(function (resolve) {
       if (!out) { resolve(false); return; }
       out.textContent = '';
       var t = document.createElement('div');
-      t.textContent = 'Trust this Mac? Compare this code with your Mac terminal (rc pair shows the same value) — they must match:';
+      t.textContent = (replacing
+        ? 'This replaces the Mac paired with this browser. Trust this Mac? Compare this code with your Mac terminal (rc pair shows the same value) — they must match:'
+        : 'Trust this Mac? Compare this code with your Mac terminal (rc pair shows the same value) — they must match:');
       var f = document.createElement('div');
       f.textContent = fp;
       var r = document.createElement('div');
@@ -191,8 +198,15 @@
       fail('This link points at a different relay than the one pinned on this device. If your tunnel address changed, re-pair from your Mac (rc pair --qr) and scan the new code.');
       return;
     }
-    if (fragMac && storedMac && fragMac !== storedMac) {
-      fail('This QR code pins a different Mac than the one already paired here. If you replaced your Mac, clear this site data first, then scan again.');
+    // Mac replacement via a fresh enrollment QR: the QR is the
+    // physical trust ceremony, so naming a different Mac in an
+    // enrollment link replaces the pin — but only after the
+    // manifest verifies against the NEW key and the user taps
+    // Trust on the fingerprint confirmation below. A
+    // non-enrollment link naming a different Mac is refused.
+    var macChanged = !!(fragMac && storedMac && fragMac !== storedMac && enroll);
+    if (fragMac && storedMac && fragMac !== storedMac && !enroll) {
+      fail('This link names a different Mac than the one pinned here. To re-pair, scan the QR code shown by rc pair on your Mac.');
       return;
     }
     var macPubB64u = fragMac || storedMac;
@@ -207,7 +221,7 @@
     // may establish trust, and only after fingerprint
     // confirmation. A bare link on a fresh browser profile gets
     // nothing — no import of link-selected code, ever.
-    var needConfirm = !storedMac || relayChanged;
+    var needConfirm = !storedMac || relayChanged || macChanged;
     if (!storedMac && !enroll) {
       fail('No Mac is paired with this browser yet, and this link is not a pairing link. On your Mac run: rc pair --qr — then scan the QR code with this phone.');
       return;
@@ -229,7 +243,10 @@
       return;
     }
     var relayBase = relay.replace(/\/+$/, '');
-    var floor = Math.max(storedMin || 0, fragMin || 0, storedVer || 0);
+    // On Mac replacement the old Mac's version pins must not
+    // block the new Mac's bundle: the floor comes from the
+    // enrollment link alone.
+    var floor = macChanged ? (fragMin || 0) : Math.max(storedMin || 0, fragMin || 0, storedVer || 0);
     var manRes;
     try {
       manRes = await fetch(relayBase + '/bundle/manifest.json', {
@@ -267,7 +284,7 @@
     // Same-version freeze resistance: once a bundle hash is pinned
     // for this version, a relay replaying a different (older, still
     // signed) bundle of the same version must be refused.
-    if (man.version === storedVer && storedSha && man.sha256 !== storedSha) {
+    if (!macChanged && man.version === storedVer && storedSha && man.sha256 !== storedSha) {
       fail('Your Mac is offering a different app bundle (v' + man.version + ') than the one pinned on this device. Refusing to load. Update rc on your Mac and re-pair if needed.');
       return;
     }
@@ -294,7 +311,7 @@
       sigOk = await crypto.subtle.verify({ name: 'Ed25519' }, macKey, sigBytes, new TextEncoder().encode(canonical));
     } catch (_) { sigOk = false; }
     if (!sigOk) {
-      fail('Bundle signature verification failed: this Mac identity does not match the pinned key. Refusing to load. If you rotated your Mac identity, clear this site data and pair again.');
+      fail('Bundle signature verification failed: this Mac identity does not match the pinned key. Refusing to load. If your Mac identity changed, scan the pairing QR code from your Mac (rc pair --qr) to re-pair.');
       return;
     }
     var appRes;
@@ -332,7 +349,7 @@
     // is the Mac the user intended.
     if (needConfirm) {
       var fp = await macFingerprint(macPubRaw);
-      if (!(await confirmFirstPin(fp, relay))) {
+      if (!(await confirmFirstPin(fp, relay, macChanged))) {
         fail('Not trusted. If this was unexpected, ignore the link. To pair, scan the QR code shown by rc pair on your Mac.');
         return;
       }
@@ -354,7 +371,7 @@
         minVersion: Math.max(floor, fragMin),
         bundleVersion: man.version,
         bundleSha: man.sha256,
-      }, storedRelay);
+      }, storedRelay, macChanged);
     } catch (e) {
       if (e && e.rcPinConflict) {
         fail('A newer trusted app was already pinned by another tab. Closing this tab and reopening rc uses it.');

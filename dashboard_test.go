@@ -22,6 +22,37 @@ import (
 
 // Dashboard with daemon stopped renders the stopped frame and
 // quits on q without hanging (pipe stdin, no TTY).
+// Regression (owner-found): a footer message shorter than the
+// previous frame's row left the old tail visible ("deviceess"
+// residue). Every rendered line must end with ESC[K so a shrunk
+// row is erased to end-of-line.
+func TestDashboardRenderClearsShrunkLines(t *testing.T) {
+	var out bytes.Buffer
+	d := &dashboard{paths: testDaemonPaths(t), out: &out}
+	st := AdminStatus{Sessions: []AdminSessionStatus{{ID: "id-one", Name: "one", Command: "sleep"}}}
+	d.setMessage("no paired devices revoked (0 device(s), 1 share(s)); sessions keep running")
+	d.render(st, true)
+	out.Reset()
+	d.setMessage("x")
+	d.render(st, true)
+	frame := out.String()
+	if !strings.Contains(frame, "x\x1b[K\r\n") {
+		t.Fatalf("shrunk message line not erased to EOL:\\n%q", frame)
+	}
+	// Every line in the frame must carry the erase-to-EOL marker.
+	if n := strings.Count(frame, "\r\n"); n == 0 || strings.Count(frame, "\x1b[K\r\n") != n {
+		for _, seg := range strings.Split(frame, "\r\n") {
+			if !strings.HasSuffix(seg, "\x1b[K") && seg != "" && seg != "\x1b[J" {
+				t.Logf("unerased segment: %q", seg)
+			}
+		}
+		t.Fatalf("frame lines=%d erased=%d, want every line erased", n, strings.Count(frame, "\x1b[K\r\n"))
+	}
+	if strings.Contains(frame, "deviceess") || strings.Contains(frame, "revoked (0") {
+		t.Fatalf("previous frame tail survived:\\n%q", frame)
+	}
+}
+
 func TestDashboardDaemonDownFrame(t *testing.T) {
 	paths := testDaemonPaths(t)
 	var out bytes.Buffer

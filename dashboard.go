@@ -294,7 +294,10 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 	v := humanStatus(st, now)
 	var b strings.Builder
 	b.WriteString("\x1b[H")
-	line := func(s string) { b.WriteString(s + "\r\n") }
+	// ESC[K per line: a row that shrank since the last frame
+	// (footer message replaced, narrower fields) must not leave
+	// the previous frame's tail visible ("deviceess" residue).
+	line := func(s string) { b.WriteString(s + "\x1b[K\r\n") }
 	badge := d.c("2", "REMOTE OFF")
 	switch v.RemoteState {
 	case "ON":
@@ -336,14 +339,14 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 		line("Remote client       " + v.ClientState)
 	}
 	line(sep)
-	fmt.Fprintf(&b, "Sessions            %d running · %d remote\r\n", v.RunningCount, v.RemoteCount)
+	fmt.Fprintf(&b, "Sessions            %d running · %d remote\x1b[K\r\n", v.RunningCount, v.RemoteCount)
 	if daemonOK || len(st.Sessions) > 0 {
 		for i, s := range st.Sessions {
 			marker := " "
 			if i == d.selected {
 				marker = d.c("1", ">")
 			}
-			fmt.Fprintf(&b, "%s %d %-14s %-10s %s\r\n", marker, i+1, sanitizeTermText(s.Name), sanitizeTermText(s.Command), sessionAttachLabel(s))
+			fmt.Fprintf(&b, "%s %d %-14s %-10s %s\x1b[K\r\n", marker, i+1, sanitizeTermText(s.Name), sanitizeTermText(s.Command), sessionAttachLabel(s))
 		}
 		if len(st.Sessions) == 0 {
 			line("  (none — [N] starts one, e.g. muse or claude)")

@@ -160,7 +160,7 @@ def start_chrome(chrome_bin, tmp):
     proc = subprocess.Popen(
         [chrome_bin, "--headless=new", "--disable-gpu", "--mute-audio",
          "--ignore-certificate-errors",
-         "--host-resolver-rules=MAP rc.test 127.0.0.1",
+         "--host-resolver-rules=MAP rc.test 127.0.0.1,MAP rc2.test 127.0.0.1",
          "--remote-debugging-port=%d" % port, "--user-data-dir=" + profile,
          "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -197,8 +197,9 @@ class RelayProxy:
     way a tunnel preserves the public Host. The proxy logs nothing.
     """
 
-    def __init__(self, daemon_port, cert, key):
+    def __init__(self, daemon_port, cert, key, public_host="rc.test"):
         self.daemon_port = daemon_port
+        self.public_host = public_host
         self.tamper = False
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.load_cert_chain(cert, key)
@@ -268,7 +269,7 @@ class RelayProxy:
 
     def _http(self, conn, path):
         c = http.client.HTTPConnection("127.0.0.1", self.daemon_port, timeout=10)
-        c.request("GET", path, headers={"Host": "rc.test"})
+        c.request("GET", path, headers={"Host": self.public_host})
         resp = c.getresponse()
         body = resp.read()
         c.close()
@@ -291,7 +292,7 @@ class RelayProxy:
         out = []
         for ln in lines:
             if ln.lower().startswith(b"host:"):
-                out.append(b"Host: rc.test")
+                out.append(("Host: " + self.public_host).encode())
             else:
                 out.append(ln)
         upstream.sendall(b"\r\n".join(out))
@@ -409,6 +410,9 @@ def main():
     log_path = os.path.join(tmp, "daemon.log")
     logf = open(log_path, "wb")
     daemon = subprocess.Popen([rc_bin, "daemon"], env=env, stdout=logf, stderr=logf)
+    daemon2 = None
+    proxy2 = None
+    env2 = None
     chrome_proc = None
     enroll_secret = ""
     canary_prompt = "echo E2E2EE_PASTE_CANARY"
@@ -617,6 +621,62 @@ def main():
                 check("e2e2ee: device identity rotated on re-pair",
                       bool(dev_id2) and dev_id2 != dev_id, str(dev_id2)[:80])
 
+        # Mac replacement (delta4): a fresh enrollment QR from a
+        # DIFFERENT Mac (second isolated daemon identity) must
+        # replace the browser pin after fingerprint confirmation
+        # — no manual site-data clearing.
+        try:
+            home2 = os.path.join(tmp, "rc-home2")
+            os.makedirs(home2, exist_ok=True)
+            os.chmod(home2, 0o700)
+            env2 = dict(env)
+            env2["RC_HOME"] = home2
+            d2_port = free_port()
+            a2_port = free_port()
+            proxy2 = RelayProxy(d2_port, cert, key, public_host="rc2.test")
+            proxy2.start()
+            relay2_url = "https://rc2.test:%d" % proxy2.port
+            with open(os.path.join(home2, "config.json"), "w") as f:
+                json.dump({"listen": "127.0.0.1:%d" % a2_port,
+                           "e2ee_listen": "127.0.0.1:%d" % d2_port,
+                           "public_url": relay2_url,
+                           "public_hosts": ["rc2.test"],
+                           "require_pop": True,
+                           "max_devices": 1,
+                           "verifier_url": verifier_url}, f)
+            os.chmod(os.path.join(home2, "config.json"), 0o600)
+            subprocess.run([rc_bin, "run", "--name", "fixture2", "--detach", "--",
+                            "/bin/sh", "-c", "exec cat"], env=env2, check=True, capture_output=True)
+            log2 = open(os.path.join(tmp, "daemon2.log"), "wb")
+            daemon2 = subprocess.Popen([rc_bin, "daemon"], env=env2, stdout=log2, stderr=log2)
+            for _ in range(50):
+                r = subprocess.run([rc_bin, "on"], env=env2, capture_output=True, text=True)
+                if r.returncode == 0:
+                    break
+                time.sleep(0.2)
+            subprocess.run([rc_bin, "share", "fixture2"], env=env2, check=True, capture_output=True)
+            pair3 = subprocess.run([rc_bin, "pair"], env=env2, check=True,
+                                   capture_output=True, text=True).stdout
+            m3 = re.search(r"https://\S*#v=2&\S+", pair3)
+            check("e2e2ee: second Mac pair emits v2 verifier URL", bool(m3), pair3[:300])
+            if m3:
+                ws.call("Page.navigate", {"url": "about:blank"})
+                ws.call("Page.navigate", {"url": m3.group(0)})
+                trust2 = wait_for(ws, "(() => document.body && document.body.innerText.includes('replaces the Mac paired'))()", 25)
+                if not trust2:
+                    dbg2 = ws.evaluate(
+                        "JSON.stringify({url: location.href,"
+                        " body: document.body ? document.body.innerText.slice(0, 600) : ''})")
+                    print("MAC-REPLACEMENT DEBUG:", dbg2)
+                check("e2e2ee: new-Mac QR offers pin replacement confirmation", bool(trust2))
+                if trust2:
+                    ws.evaluate("(() => { const b = document.querySelector('button'); if (b) b.click(); return !!b; })()")
+                got2 = wait_for(ws, "(() => { const el = document.getElementById('sessionList');"
+                                    " return el && el.textContent.includes('fixture2'); })()", 40)
+                check("e2e2ee: fresh QR from a new Mac replaces pin and enrolls", bool(got2))
+        except Exception as ex:
+            check("e2e2ee: Mac replacement flow", False, repr(ex))
+
         # Privacy canaries: terminal content and the enrollment secret
         # must never appear in RC-managed files or daemon logs.
         logf.flush()
@@ -654,6 +714,16 @@ def main():
             daemon.wait(timeout=5)
         except Exception:
             daemon.kill()
+        if daemon2 is not None:
+            daemon2.terminate()
+            try:
+                daemon2.wait(timeout=5)
+            except Exception:
+                daemon2.kill()
+            if env2 is not None:
+                subprocess.run([rc_bin, "stop", "fixture2"], env=env2, capture_output=True)
+            if proxy2 is not None:
+                proxy2.close()
         logf.close()
         # Stop only this test's own keeper (exact session in the
         # isolated RC_HOME); never signal anything by name.
