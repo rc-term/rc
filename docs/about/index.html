@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="rc — run any interactive CLI in a persistent session, detach, and control it securely from anywhere over end-to-end encrypted remote access. No tmux, no Node.js, self-hosted.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0f14">
+<title>rc — Your terminal. Anywhere. Under your control.</title>
+<link rel="icon" href="../icon-180.png">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f14;
+    --panel: #111821;
+    --panel-2: #161f2b;
+    --border: #263243;
+    --border-soft: #1b2635;
+    --text: #e6edf3;
+    --body: #c9d4e2;
+    --muted: #93a3b8;
+    --accent: #4c9aff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --term-bg: #05080c;
+    --primary-bg: #1b3a63;
+    --primary-border: #2f5f9e;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--primary-bg); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  .hero > *, .quick > *, .features > *, .bounds > * { min-width: 0; }
+  .term, .codeblock { max-width: 100%; }
+  .mono { font-family: var(--mono); }
+
+  header.top { border-bottom: 1px solid var(--border); }
+  .top-in {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px 24px; padding: 14px 0;
+  }
+  .brand {
+    font-family: var(--mono); font-size: 20px; font-weight: 700;
+    color: var(--text); letter-spacing: -0.01em;
+  }
+  .brand:hover { text-decoration: none; }
+  .brand .dollar { color: var(--ok); }
+  .brand .suffix { color: var(--muted); font-weight: 400; font-size: 14px; }
+  nav.main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; font-size: 14.5px; }
+  nav.main a { color: var(--body); }
+  nav.main a:hover { color: var(--text); text-decoration: none; }
+  .btn {
+    display: inline-block; border: 1px solid var(--border);
+    color: var(--text); padding: 9px 17px; border-radius: 6px;
+    font-weight: 600; font-size: 15px; line-height: 1.2;
+  }
+  .btn:hover { text-decoration: none; border-color: var(--accent); }
+  .btn.primary { background: var(--primary-bg); border-color: var(--primary-border); }
+  .btn.primary:hover { border-color: var(--accent); }
+
+  .hero {
+    display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 44px; align-items: start; padding: 54px 0 46px;
+  }
+  h1 {
+    font-size: clamp(31px, 4.4vw, 50px); line-height: 1.1;
+    letter-spacing: -0.02em; margin: 0 0 18px; font-weight: 700;
+  }
+  .lede { font-size: 17px; line-height: 1.6; color: var(--body); margin: 0 0 14px; max-width: 52ch; }
+  .lede strong { color: var(--text); font-weight: 600; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+  .hero-note { margin-top: 16px; font-size: 13.5px; color: var(--muted); font-family: var(--mono); }
+
+  .term {
+    background: var(--term-bg); border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden;
+  }
+  .term-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .dot.r { background: var(--err); } .dot.y { background: var(--warn); } .dot.g { background: var(--ok); }
+  .term-bar .where { margin-left: 6px; }
+  .term-body {
+    padding: 18px 20px 20px; font-family: var(--mono);
+    font-size: 13.5px; line-height: 1.75; color: var(--body);
+    overflow-x: auto; white-space: pre;
+  }
+  .term-body .p { color: var(--ok); }
+  .term-body .c { color: var(--muted); }
+  .term-body .a { color: var(--accent); }
+  .term-body .w { color: var(--text); }
+  .term-body .ok { color: var(--ok); }
+  .cursor { color: var(--accent); }
+  @media (prefers-reduced-motion: no-preference) {
+    .cursor { animation: blink 1.15s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+  }
+
+  section { padding: 46px 0; border-top: 1px solid var(--border); }
+  h2 { font-size: 25px; letter-spacing: -0.01em; margin: 0 0 10px; font-weight: 700; }
+  .sub { color: var(--muted); max-width: 64ch; margin: 0; font-size: 16px; }
+
+  .features {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 0 52px; margin-top: 14px;
+  }
+  .feat { padding: 20px 0 4px; border-top: 1px solid var(--border-soft); }
+  .feat h3 { margin: 0 0 7px; font-size: 16.5px; font-weight: 650; }
+  .feat h3 .tick { font-family: var(--mono); color: var(--ok); font-weight: 400; margin-right: 8px; }
+  .feat p { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.6; }
+  .feat p strong { color: var(--body); font-weight: 600; }
+
+  .quick {
+    display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 44px; align-items: start; margin-top: 26px;
+  }
+  .steps { margin: 0; padding-left: 22px; color: var(--body); font-size: 15.5px; }
+  .steps li { margin-bottom: 14px; line-height: 1.55; }
+  .steps li::marker { color: var(--accent); font-family: var(--mono); }
+  .steps code, .codeblock code { font-family: var(--mono); font-size: 13.5px; }
+  .steps code { color: var(--text); background: var(--panel-2); padding: 1px 6px; border-radius: 4px; }
+  .codeblock {
+    background: var(--term-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 20px 22px; font-family: var(--mono); font-size: 13.5px; line-height: 1.75;
+    color: var(--body); overflow-x: auto; white-space: pre; margin: 0;
+  }
+  .codeblock .cm { color: var(--muted); }
+  .codeblock .p { color: var(--ok); }
+  .codeblock .a { color: var(--accent); }
+
+  .bounds {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 18px 48px; margin-top: 26px;
+  }
+  .bound {
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--panel); padding: 18px 20px;
+  }
+  .bound h3 { margin: 0 0 8px; font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--text); }
+  .bound p { margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.6; }
+  .bound p strong { color: var(--body); font-weight: 600; }
+
+  .validate { margin: 26px 0 0; padding: 0; list-style: none; font-size: 15px; color: var(--body); }
+  .validate li { padding: 9px 0; border-top: 1px solid var(--border-soft); }
+  .validate .tick { color: var(--ok); font-family: var(--mono); margin-right: 10px; }
+  .validate .dim { color: var(--muted); }
+
+  footer { border-top: 1px solid var(--border); padding: 30px 0 44px; }
+  .foot-in {
+    display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: baseline;
+    color: var(--muted); font-size: 14px;
+  }
+  .foot-in nav { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+  .foot-in a { color: var(--body); }
+
+  @media (max-width: 880px) {
+    .hero, .quick { grid-template-columns: 1fr; }
+    .features, .bounds { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    .wrap { padding: 0 18px; }
+    .hero { padding: 36px 0 34px; gap: 30px; }
+    section { padding: 36px 0; }
+    .term-body { font-size: 12.5px; padding: 14px 16px 16px; }
+    .codeblock { font-size: 12.5px; padding: 16px; }
+    nav.main { font-size: 14px; gap: 8px 16px; }
+  }
+</style>
+</head>
+<body id="top">
+<header class="top">
+  <div class="wrap top-in">
+    <a class="brand" href="#top"><span class="dollar">$</span> rc <span class="suffix">/ about</span></a>
+    <nav class="main" aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#quick-start">Quick start</a>
+      <a href="#security">Security</a>
+      <a href="https://github.com/rc-term/rc">GitHub</a>
+      <a class="btn primary" href="../">Open remote terminal</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <h1>Your terminal. Anywhere. Under your control.</h1>
+        <p class="lede"><strong>rc</strong> runs any interactive CLI — <strong>claude</strong>,
+          <strong>codex</strong>, a shell, a training script — in a persistent session that
+          survives closed terminals, daemon restarts, and tunnel failures. Detach,
+          reattach later, and optionally follow the same session from your iPhone
+          over an end-to-end encrypted channel.</p>
+        <p class="lede">One self-contained Go binary. <strong>No tmux. No Node.js.
+          No telemetry.</strong> No paid relay required. Local sessions work fully offline.</p>
+        <div class="cta-row">
+          <a class="btn primary" href="#quick-start">Get started</a>
+          <a class="btn" href="../">Open remote terminal</a>
+          <a class="btn" href="https://github.com/rc-term/rc">GitHub</a>
+        </div>
+        <p class="hero-note">detach: ctrl+\ · session keeps running · reattach with rc attach</p>
+      </div>
+      <div class="term" aria-label="Illustration of an rc terminal session">
+        <div class="term-bar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span class="where">~/project — rc attach claude</span>
+        </div>
+        <div class="term-body"><span class="p">$</span> <span class="w">rc run -- claude</span>
+<span class="c">attached — this terminal can close; claude keeps running</span>
+<span class="c">▸ working · reading src/keeper.go</span>
+<span class="ok">✓</span> <span class="w">tests pass (12/12)</span>
+<span class="p">$</span> <span class="cursor">▊</span> <span class="c"># ctrl+\ detaches; the session lives on</span></div>
+      </div>
+    </div>
+  </div>
+  <section id="features">
+    <div class="wrap">
+      <h2>Built for long-running agents</h2>
+      <p class="sub">Everything above the remote-access line works locally, offline,
+        with nothing but the <span class="mono">rc</span> binary.</p>
+      <div class="features">
+        <div class="feat">
+          <h3><span class="tick">▸</span>Persistent native sessions</h3>
+          <p>Every <span class="mono">rc run</span> spawns a detached keeper process that owns the
+            PTY and your CLI. <strong>Closing the terminal, killing the attach client, or
+            restarting the daemon never kills the agent</strong> — each session is its own
+            failure domain, with no shared server process. No tmux anywhere in the loop.</p>
+        </div>
+        <div class="feat">
+          <h3><span class="tick">▸</span>End-to-end encrypted remote access</h3>
+          <p>Your phone pairs once by QR and speaks to the Mac over an authenticated Noise
+            handshake with a pinned Mac identity; the app bundle is verified before it runs.
+            <strong>The tunnel carries ciphertext and metadata only — never terminal
+            plaintext</strong> — and the relay cannot supply executable code.</p>
+        </div>
+        <div class="feat">
+          <h3><span class="tick">▸</span>Your tunnel, no paid relay</h3>
+          <p>Remote access rides <strong>your own free Cloudflare Tunnel</strong> and domain.
+            rc manages that lifecycle for you — <span class="mono">rc on</span> starts and verifies it,
+            <span class="mono">rc off</span> stops it — under a finite exposure TTL (24h by default).
+            A domain is the only possible cost, and only if you don’t already own one.</p>
+        </div>
+        <div class="feat">
+          <h3><span class="tick">▸</span>One phone, explicit control</h3>
+          <p>Exactly <strong>one</strong> device is paired at a time. <span class="mono">rc off</span>
+            suspends access instantly while keeping the pairing, so reconnecting needs no
+            re-pairing. Forgetting a device is separate, immediate, and permanent:
+            <span class="mono">rc revoke</span>.</p>
+        </div>
+        <div class="feat">
+          <h3><span class="tick">▸</span>Local-first, offline-capable</h3>
+          <p><span class="mono">rc run</span>, <span class="mono">rc ls</span>, <span class="mono">rc attach</span>,
+            and the <span class="mono">rc</span> dashboard need no network, no daemon, and no cloud
+            account. Your terminal renders natively — selection, scrolling, and clipboard
+            stay iTerm2’s, not a multiplexer’s.</p>
+        </div>
+        <div class="feat">
+          <h3><span class="tick">▸</span>One binary, Apache-2.0</h3>
+          <p>A single self-contained Go binary: <strong>no tmux, no Node.js, no telemetry,
+            no accounts</strong>. Open source under the
+            <a href="https://github.com/rc-term/rc/blob/main/LICENSE">Apache License 2.0</a>,
+            with third-party notices preserved.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="quick-start">
+    <div class="wrap">
+      <h2>Quick start</h2>
+      <p class="sub">Install, run an agent persistently, detach and reattach freely.
+        Phone access is a one-time, optional add-on.</p>
+      <div class="quick">
+        <ol class="steps">
+          <li><strong>Install.</strong> <code>make install</code> builds the binary and
+            registers the optional daemon. Local sessions need no daemon.</li>
+          <li><strong>Run anything.</strong> <code>rc run -- claude</code> — or codex, a shell,
+            <code>python train.py</code> — launches it under a keeper with its original
+            argv, cwd, and environment, attached immediately.</li>
+          <li><strong>Detach, reattach.</strong> <code>Ctrl+\</code> detaches; the session keeps
+            running. Bare <code>rc</code> opens the dashboard, and
+            <code>rc attach &lt;name&gt;</code> rejoins from any terminal.</li>
+          <li><strong>Go remote (optional).</strong> One guided setup with your Cloudflare
+            account, then <code>rc on</code> and <code>rc pair</code>. <code>rc off</code>
+            suspends access instantly; paired phone reconnects on the next
+            <code>rc on</code> without re-pairing.</li>
+        </ol>
+        <pre class="codeblock"><span class="p">$</span> git clone https://github.com/rc-term/rc.git
+<span class="p">$</span> cd rc &amp;&amp; make install
+<span class="p">$</span> rc run -- claude   <span class="cm"># persistent session, attached now</span>
+<span class="p">$</span> rc                 <span class="cm"># dashboard: sessions, state, actions</span>
+<span class="p">$</span> rc ls              <span class="cm"># same sessions, any shell</span>
+<span class="cm"># optional encrypted phone access:</span>
+<span class="p">$</span> rc on              <span class="cm"># enable remote (24h TTL by default)</span>
+<span class="p">$</span> rc pair            <span class="cm"># one-time QR pairing</span>
+<span class="p">$</span> rc off             <span class="cm"># suspend remote; sessions keep running</span></pre>
+      </div>
+    </div>
+  </section>
+  <section id="security">
+    <div class="wrap">
+      <h2>How it works — and where the boundaries are</h2>
+      <p class="sub">One keeper per session. A disposable daemon for remote access.
+        A tunnel that only ever sees ciphertext.</p>
+      <div class="bounds">
+        <div class="bound">
+          <h3>The keeper owns the session</h3>
+          <p>One detached process per session owns the PTY and the CLI process, forever,
+            independent of clients and of the daemon. Your terminal attaches with raw
+            passthrough (iTerm2 still renders and selects). The remote daemon never owns
+            sessions: it discovers keepers, authenticates your phone, and proxies
+            ciphertext — so it can be restarted or replaced at any time.</p>
+        </div>
+        <div class="bound">
+          <h3>What the relay can see</h3>
+          <p>Encrypted payloads and traffic metadata (timing, sizes, endpoints). Terminal
+            content is encrypted end-to-end between your Mac and your paired phone before
+            it enters the tunnel, so <strong>the relay does not need to be trusted with
+            plaintext</strong> — and it cannot supply the app code, which is verified
+            before execution.</p>
+        </div>
+        <div class="bound">
+          <h3>What GitHub Pages is trusted for</h3>
+          <p>The tiny bootstrap page at <span class="mono">/rc/</span> verifies the Mac-signed
+            bundle before running it. That hosting must deliver the bootstrap honestly:
+            <strong>a compromised verifier origin could defeat the phone client, and rc
+            does not claim otherwise.</strong> Keep the hosting account single-purpose.</p>
+        </div>
+        <div class="bound">
+          <h3>What persistence does not promise</h3>
+          <p>Sessions survive terminal, client, daemon, and tunnel death — <strong>not host
+            reboots or OS crashes</strong> (there is no checkpoint/restore of running
+            processes). Processes running as your own OS user are inside the trust
+            boundary. Full model: <a href="https://github.com/rc-term/rc/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+        </div>
+      </div>
+      <ul class="validate">
+        <li><span class="tick">✓</span><strong>CI on every push</strong> <span class="dim">— vet, unit + race suites, govulncheck, a black-box PTY onboarding harness with real interactive input, and browser E2EE/ANSI harnesses.</span></li>
+        <li><span class="tick">✓</span><strong>Live boundary-capture evidence</strong> <span class="dim">— during physical acceptance, a synthetic canary sent from the phone was absent in raw bytes and after WebSocket unmasking at the RC↔cloudflared boundary, both directions.</span></li>
+        <li><span class="tick">✓</span><strong>Deployed bootstrap hash-checked</strong> <span class="dim">— GitHub Pages serves <span class="mono">boot.js</span> byte-identical to the reviewed source.</span></li>
+        <li><span class="tick">✓</span><strong>Independently reviewed</strong> <span class="dim">— whole-system and delta security reviews of the runtime and E2EE lifecycle; confirmed findings fixed with regression tests.</span></li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot-in">
+    <span class="mono">$ rc</span>
+    <nav aria-label="Footer">
+      <a href="https://github.com/rc-term/rc">GitHub</a>
+      <a href="../">Remote terminal</a>
+      <a href="https://github.com/rc-term/rc/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/rc-term/rc/blob/main/NATIVE.md">Runtime design</a>
+      <a href="https://github.com/rc-term/rc/blob/main/LICENSE">Apache-2.0</a>
+    </nav>
+    <span>Copyright 2026 Gabriele Mastrapasqua · Apache License 2.0</span>
+  </div>
+</footer>
+</body>
+</html>

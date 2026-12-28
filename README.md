@@ -18,6 +18,8 @@ own domain is free), no mandatory cloud service. Local
 sessions work fully offline. Exactly one phone is paired at a
 time, via a one-time QR ceremony.
 
+Project page: [rc-term.github.io/rc/about/](https://rc-term.github.io/rc/about/)
+
 ## Prerequisites
 
 - macOS (Apple Silicon, tested) or Linux (best-effort). Local
