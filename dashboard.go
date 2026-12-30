@@ -289,6 +289,17 @@ func sanitizeTermText(s string) string {
 	}, s)
 }
 
+// dashVersion renders the version shown in the dashboard frame:
+// the answering daemon's stamped build when reachable, otherwise
+// this binary's own stamp (with the daemon down the user still
+// sees which rc they launched).
+func dashVersion(st AdminStatus, daemonOK bool) string {
+	if daemonOK && st.Version != "" {
+		return versionWithStamp(st.Version, st.Commit, st.BuiltAt)
+	}
+	return buildInfo()
+}
+
 func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 	now := time.Now()
 	v := humanStatus(st, now)
@@ -313,6 +324,7 @@ func (d *dashboard) render(st AdminStatus, daemonOK bool) {
 	sep := strings.Repeat("─", 52)
 	line(d.c("1", "RC") + "  Self-hosted remote terminal          " + badge)
 	line(sep)
+	line("Version             " + sanitizeTermText(dashVersion(st, daemonOK)))
 	if !daemonOK {
 		if d.daemonUnknown {
 			line(d.c("31;1", "Daemon              ") + "Unknown — not responding (sessions still run locally)")

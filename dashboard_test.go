@@ -53,6 +53,23 @@ func TestDashboardRenderClearsShrunkLines(t *testing.T) {
 	}
 }
 
+func TestDashboardFrameShowsVersion(t *testing.T) {
+	var out bytes.Buffer
+	d := &dashboard{paths: testDaemonPaths(t), out: &out}
+	// Daemon reachable: its stamped build is shown.
+	st := AdminStatus{Version: Version, Commit: "abc1234", BuiltAt: "2026-12-30T21:00:00Z"}
+	d.render(st, true)
+	if !strings.Contains(out.String(), "Version") || !strings.Contains(out.String(), Version+"+abc1234 built 2026-12-30T21:00:00Z") {
+		t.Fatalf("daemon-up frame missing stamped version:\n%s", out.String())
+	}
+	// Daemon down: the local binary's stamp still shows.
+	out.Reset()
+	d.render(AdminStatus{}, false)
+	if !strings.Contains(out.String(), "Version") || !strings.Contains(out.String(), Version) {
+		t.Fatalf("daemon-down frame missing local version:\n%s", out.String())
+	}
+}
+
 func TestDashboardDaemonDownFrame(t *testing.T) {
 	paths := testDaemonPaths(t)
 	var out bytes.Buffer
