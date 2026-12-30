@@ -144,7 +144,11 @@ func (b *verifyStubBackend) PasteText(ctx context.Context, id, text string) erro
 	return nil
 }
 func (b *verifyStubBackend) SendKey(ctx context.Context, id, key string) error { return nil }
-func (b *verifyStubBackend) Close()                                            {}
+func (b *verifyStubBackend) CreateSession(ctx context.Context, opts CreateSessionOpts) (backendSession, error) {
+	return backendSession{}, errBackendUnavailable
+}
+func (b *verifyStubBackend) StopSession(ctx context.Context, id string) error { return nil }
+func (b *verifyStubBackend) Close()                                           {}
 func (b *verifyStubBackend) pastedText() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -102,7 +102,7 @@ func TestDaemonAdminLifecycle(t *testing.T) {
 	if st.RequirePoP != cfg.RequirePoP {
 		t.Fatalf("status require_pop=%v want %v", st.RequirePoP, cfg.RequirePoP)
 	}
-	if st.Version != Version || st.PID != os.Getpid() || st.Listen != cfg.Listen || st.PublicURL != cfg.PublicURL {
+	if st.Version != Version || st.Commit != BuildCommit || st.BuiltAt != BuildDate || st.PID != os.Getpid() || st.Listen != cfg.Listen || st.PublicURL != cfg.PublicURL {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 

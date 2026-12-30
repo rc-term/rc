@@ -114,7 +114,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "rc: version takes no arguments\n")
 			return 2
 		}
-		fmt.Fprintf(stdout, "rc %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(stdout, "rc %s (%s/%s)\n", buildInfo(), runtime.GOOS, runtime.GOARCH)
 		return 0
 	case "daemon":
 		return cmdDaemon(paths, args[1:], stdout, stderr)
@@ -511,7 +511,7 @@ func cmdStatus(paths Paths, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout)
 	fmt.Fprintln(stdout, "details:")
 	uptime := time.Since(st.StartedAt).Round(time.Second)
-	fmt.Fprintf(stdout, "version:  %s\n", st.Version)
+	fmt.Fprintf(stdout, "version:  %s\n", versionWithStamp(st.Version, st.Commit, st.BuiltAt))
 	fmt.Fprintf(stdout, "pid:      %d (up %s)\n", st.PID, uptime)
 	if st.E2EEListen != "" {
 		// In E2EE mode the loopback HTTP listener is not bound;

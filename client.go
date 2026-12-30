@@ -406,7 +406,12 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 				backlog = backlog[1:]
 			case <-flushC:
 				flushC = nil
-				if !scanner.inPaste && len(scanner.pending) > 0 {
+				// Only a lone ESC flushes on idle. A held
+				// sequence prefix (possible paste marker or
+				// detach CSI split across reads) stays held
+				// until the next input resolves it, so its
+				// head never leaks into the child's input.
+				if !scanner.inPaste && scanner.canFlushPending() {
 					pushBacklog(scanner.flushPending())
 				}
 			case <-done:
@@ -543,16 +548,26 @@ func detachCSIWidth(data []byte) (int, bool) {
 	}
 	params := strings.Split(string(data[2:end]), ";")
 	ctrl := func(mod int) bool { return mod >= 2 && (mod-1)&4 != 0 }
+	// Kitty terminals that report key events append an event-type
+	// subparameter to the modifier (ESC[92;5:1u press, :2 repeat,
+	// :3 release); only the base modifier decides here.
+	modOf := func(s string) (int, bool) {
+		if i := strings.IndexByte(s, ':'); i >= 0 {
+			s = s[:i]
+		}
+		mod, err := strconv.Atoi(s)
+		return mod, err == nil
+	}
 	switch data[end] {
 	case 'u': // kitty: ESC[<key>;<mod>u
 		if len(params) == 2 && params[0] == "92" {
-			if mod, err := strconv.Atoi(params[1]); err == nil && ctrl(mod) {
+			if mod, ok := modOf(params[1]); ok && ctrl(mod) {
 				return end + 1, true
 			}
 		}
 	case '~': // modifyOtherKeys: ESC[27;<mod>;<key>~
 		if len(params) == 3 && params[0] == "27" && params[2] == "92" {
-			if mod, err := strconv.Atoi(params[1]); err == nil && ctrl(mod) {
+			if mod, ok := modOf(params[1]); ok && ctrl(mod) {
 				return end + 1, true
 			}
 		}
@@ -563,6 +578,8 @@ func detachCSIWidth(data []byte) (int, bool) {
 // detachCSIPrefixPossible reports whether p (CSI parameter bytes
 // seen so far, no final byte yet) could still grow into a detach
 // sequence: a prefix of "92"/"92;<mod>" or "27"/"27;<mod>;92".
+// The modifier may carry a kitty event-type subparameter
+// ("92;5:<ev>"), so digits may be followed by ':' and more digits.
 func detachCSIPrefixPossible(p string) bool {
 	digits := func(s string) bool {
 		for i := 0; i < len(s); i++ {
@@ -572,15 +589,25 @@ func detachCSIPrefixPossible(p string) bool {
 		}
 		return true
 	}
+	// modField reports whether s could still grow into a modifier
+	// field: digits, optionally followed by ':' and event digits
+	// (either side may be empty while the sequence is arriving).
+	modField := func(s string) bool {
+		head, tail, hasTail := strings.Cut(s, ":")
+		if !digits(head) {
+			return false
+		}
+		return !hasTail || digits(tail)
+	}
 	if p == "" || strings.HasPrefix("92", p) || strings.HasPrefix("27", p) {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "92;"); ok {
-		return digits(rest)
+		return modField(rest)
 	}
 	if rest, ok := strings.CutPrefix(p, "27;"); ok {
 		mod, tail, hasTail := strings.Cut(rest, ";")
-		if !digits(mod) {
+		if !modField(mod) {
 			return false
 		}
 		if !hasTail {
@@ -595,6 +622,18 @@ func (s *detachScanner) flushPending() []byte {
 	out := s.pending
 	s.pending = nil
 	return out
+}
+
+// canFlushPending reports whether held bytes are safe to forward
+// after an idle gap: only a lone ESC (a real Esc keypress, e.g.
+// vim). A longer held prefix may still complete into a
+// bracketed-paste marker or a kitty/modifyOtherKeys Ctrl+\
+// sequence whose tail was split across reads; forwarding the head
+// now would leak escape codes into the child's input when the
+// tail arrives later. Held sequence prefixes stay held until the
+// next input resolves them (feed re-scans pending + new bytes).
+func (s *detachScanner) canFlushPending() bool {
+	return len(s.pending) == 1 && s.pending[0] == 0x1b
 }
 
 var (

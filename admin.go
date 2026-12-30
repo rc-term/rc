@@ -18,6 +18,8 @@ import (
 
 type AdminStatus struct {
 	Version       string    `json:"version"`
+	Commit        string    `json:"commit,omitempty"`
+	BuiltAt       string    `json:"built_at,omitempty"`
 	PID           int       `json:"pid"`
 	StartedAt     time.Time `json:"started_at"`
 	Listen        string    `json:"listen"`
@@ -179,6 +181,8 @@ func (d *Daemon) status() AdminStatus {
 	framesIn, framesOut := snapIn, snapOut
 	return AdminStatus{
 		Version:           Version,
+		Commit:            BuildCommit,
+		BuiltAt:           BuildDate,
 		PID:               os.Getpid(),
 		StartedAt:         started,
 		Listen:            d.cfg.Listen,

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,21 @@ type Daemon struct {
 	lock          *daemonLock
 }
 
+// selfRcBin returns the absolute path of the running rc
+// executable ("" when it cannot be determined, which fails web
+// session creation closed).
+func selfRcBin() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	abs, err := filepath.Abs(exe)
+	if err != nil {
+		return ""
+	}
+	return abs
+}
+
 func NewDaemon(paths Paths, cfg Config) (*Daemon, error) {
 	return newDaemon(paths, cfg, nil)
 }
@@ -93,7 +109,7 @@ func newDaemon(paths Paths, cfg Config, deps *daemonDeps) (*Daemon, error) {
 		backend = deps.backend
 	}
 	if backend == nil {
-		backend = &KeeperBackend{RunDir: paths.RunDir}
+		backend = &KeeperBackend{RunDir: paths.RunDir, RcBin: selfRcBin()}
 	}
 	deviceTTL := time.Duration(cfg.DeviceTTLDays) * 24 * time.Hour
 	store, err := NewStore(paths.State, deviceTTL)

@@ -2,8 +2,10 @@ package main
 
 // Keeper backend: stateless discovery per call plus one cached IPC
 // connection per subscribed session for snapshot polling. The server
-// stays disposable — keepers are never owned, started or stopped here
-// (no process-launch API exists on this path).
+// stays disposable for reads; the one launch path is the explicit
+// CreateSession used by the authenticated web "new session" action
+// (same startKeeper a local `rc run` uses, share pinned by the
+// server right after creation).
 
 import (
 	"context"
@@ -11,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +23,10 @@ import (
 type KeeperBackend struct {
 	RunDir    string
 	OpTimeout time.Duration
+	// RcBin is the absolute path of the running rc executable,
+	// used only to spawn keepers for CreateSession. Empty means
+	// creation is unavailable (fail closed).
+	RcBin string
 
 	mu     sync.Mutex
 	conns  map[string]*keeperCachedConn
@@ -462,4 +470,350 @@ func (b *KeeperBackend) SendKey(ctx context.Context, id, key string) error {
 	// under vtMu+inputMu at delivery time (frameKey), instead of
 	// a racy metaCall-then-input pair from here.
 	return b.sendInputFrame(ctx, sess, frameKey, []byte(key))
+}
+
+// CreateSession starts a keeper for a new session (web "new
+// session"). Resolution mirrors `rc run`: the command is split
+// into argv words (no shell), the first word is looked up in an
+// PATH augmented with the usual user bin dirs (a launchd daemon's
+// PATH alone would miss e.g. ~/.local/bin/muse), "~" in the folder
+// expands to the home directory, and the session name is reserved
+// atomically before launch. The child env is the daemon's env with
+// the same augmented PATH.
+func (b *KeeperBackend) CreateSession(ctx context.Context, opts CreateSessionOpts) (backendSession, error) {
+	if err := ctx.Err(); err != nil {
+		return backendSession{}, err
+	}
+	if b.RcBin == "" {
+		return backendSession{}, fmt.Errorf("%w: cannot start sessions (rc executable unknown)", errBackendUnavailable)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return backendSession{}, fmt.Errorf("%w: home directory unknown", errBackendUnavailable)
+	}
+	cwd, err := resolveCreateCwd(opts.Cwd, home)
+	if err != nil {
+		return backendSession{}, err
+	}
+	argv, err := splitCreateCommand(opts.Command, home)
+	if err != nil {
+		return backendSession{}, err
+	}
+	cmdPath, err := lookPathCreate(argv[0], cwd, createPathEnv(home))
+	if err != nil {
+		return backendSession{}, err
+	}
+	argv[0] = cmdPath
+	name, release, err := reserveCreateName(b.RunDir, opts.Name, cwd, cmdPath)
+	if err != nil {
+		return backendSession{}, err
+	}
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	cols, rows := opts.Cols, opts.Rows
+	if cols < 1 {
+		cols = 80
+	}
+	if rows < 1 {
+		rows = 24
+	}
+	sess, err := startKeeper(b.RcBin, b.RunDir, name, cmdPath, argv[1:], cwd, createEnv(home), cols, rows)
+	if err != nil {
+		return backendSession{}, err
+	}
+	// Keeper metadata is published now: the name reservation has
+	// done its job (discovery sees the session).
+	release()
+	released = true
+	return keeperToBackend(sess), nil
+}
+
+// StopSession stops one session's keeper gracefully (control role),
+// dropping any cached remote connection first.
+func (b *KeeperBackend) StopSession(ctx context.Context, id string) error {
+	sess, err := b.find(id)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if b.conns != nil {
+		if c, ok := b.conns[id]; ok {
+			delete(b.conns, id)
+			c.conn.Close()
+		}
+	}
+	b.mu.Unlock()
+	return stopKeeper(sess.SocketPath)
+}
+
+// resolveCreateCwd expands a web-supplied folder to an existing
+// absolute directory: blank means home, "~" and "~/..." expand,
+// relative paths resolve against home.
+func resolveCreateCwd(raw, home string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if hasControl(p) {
+		return "", fmt.Errorf("%w: control characters not allowed", errInvalidCwd)
+	}
+	switch {
+	case p == "":
+		p = home
+	case p == "~":
+		p = home
+	case strings.HasPrefix(p, "~/"):
+		p = filepath.Join(home, p[2:])
+	case strings.HasPrefix(p, "~"):
+		return "", fmt.Errorf("%w: use ~ or ~/... for the home directory", errInvalidCwd)
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(home, p)
+	}
+	p = filepath.Clean(p)
+	info, err := os.Stat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("%w: folder does not exist: %s", errInvalidCwd, p)
+		}
+		return "", fmt.Errorf("%w: %s (%v)", errInvalidCwd, p, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%w: not a folder: %s", errInvalidCwd, p)
+	}
+	return p, nil
+}
+
+// expandHomeWord expands a leading "~" or "~/" in a command word.
+func expandHomeWord(word, home string) string {
+	if word == "~" {
+		return home
+	}
+	if strings.HasPrefix(word, "~/") {
+		return filepath.Join(home, word[2:])
+	}
+	return word
+}
+
+// splitCreateCommand splits a web-supplied command string into argv
+// words with single/double quoting and backslash escapes (no shell
+// interpretation: metacharacters stay literal arguments). A blank
+// command yields the user's shell ($SHELL, else /bin/sh).
+func splitCreateCommand(command, home string) ([]string, error) {
+	shellArgv := func() []string {
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		return []string{expandHomeWord(shell, home)}
+	}
+	s := strings.TrimSpace(command)
+	if s == "" {
+		return shellArgv(), nil
+	}
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	flush := func() {
+		if inWord {
+			words = append(words, cur.String())
+			cur.Reset()
+			inWord = false
+		}
+	}
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		c := runes[i]
+		switch {
+		case c == '\'':
+			inWord = true
+			closed := false
+			for i++; i < len(runes); i++ {
+				if runes[i] == '\'' {
+					closed = true
+					break
+				}
+				cur.WriteRune(runes[i])
+			}
+			if !closed {
+				return nil, fmt.Errorf("%w: unterminated single quote", errInvalidCommand)
+			}
+		case c == '"':
+			inWord = true
+			closed := false
+			for i++; i < len(runes); i++ {
+				if runes[i] == '"' {
+					closed = true
+					break
+				}
+				if runes[i] == '\\' && i+1 < len(runes) && (runes[i+1] == '"' || runes[i+1] == '\\') {
+					i++
+				}
+				cur.WriteRune(runes[i])
+			}
+			if !closed {
+				return nil, fmt.Errorf("%w: unterminated double quote", errInvalidCommand)
+			}
+		case c == '\\':
+			if i+1 >= len(runes) {
+				return nil, fmt.Errorf("%w: trailing backslash", errInvalidCommand)
+			}
+			inWord = true
+			i++
+			cur.WriteRune(runes[i])
+		case c == ' ' || c == '\t':
+			flush()
+		default:
+			inWord = true
+			cur.WriteRune(c)
+		}
+	}
+	flush()
+	if len(words) == 0 {
+		return shellArgv(), nil
+	}
+	words[0] = expandHomeWord(words[0], home)
+	return words, nil
+}
+
+// createPathEnv augments PATH with the usual user/provisioned bin
+// dirs so commands installed for interactive shells resolve under
+// a minimal daemon PATH. Only existing directories are appended.
+func createPathEnv(home string) string {
+	seen := make(map[string]bool)
+	var parts []string
+	add := func(dir string) {
+		if dir != "" && !seen[dir] {
+			seen[dir] = true
+			parts = append(parts, dir)
+		}
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		add(dir)
+	}
+	for _, dir := range []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	} {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			add(dir)
+		}
+	}
+	return strings.Join(parts, string(filepath.ListSeparator))
+}
+
+// createEnv is the child environment for a web-created session:
+// the daemon's env with PATH replaced by the augmented one.
+func createEnv(home string) []string {
+	pathVal := createPathEnv(home)
+	out := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "PATH=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "PATH="+pathVal)
+}
+
+// lookPathCreate resolves a command word like exec.LookPath but
+// against an explicit PATH and cwd (relative "./cmd" forms resolve
+// in the session folder). Empty PATH elements are skipped, never
+// treated as cwd.
+func lookPathCreate(word, cwd, pathEnv string) (string, error) {
+	check := func(p string) (string, bool) {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			return "", false
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", false
+		}
+		return abs, true
+	}
+	if strings.Contains(word, "/") {
+		p := word
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(cwd, p)
+		}
+		if abs, ok := check(p); ok {
+			return abs, nil
+		}
+		return "", fmt.Errorf("%w: %s", errCommandNotFound, word)
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		if abs, ok := check(filepath.Join(dir, word)); ok {
+			return abs, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %s", errCommandNotFound, word)
+}
+
+// reserveCreateName mirrors cmdRun's atomic name reservation for a
+// backend-created session: explicit names must be free, derived
+// names uniquify. The returned release must be called once the
+// keeper publishes its metadata (or on any failure).
+func reserveCreateName(runDir, want, cwd, cmdPath string) (string, func(), error) {
+	takenErr := func(name string) error {
+		return fmt.Errorf("%w: %q", errSessionNameTaken, name)
+	}
+	if want != "" {
+		if !sessionNameRe.MatchString(want) {
+			return "", nil, fmt.Errorf("%w: use letters, digits, '-' and '_' (max 48 chars)", errInvalidSessionName)
+		}
+		if findLiveSessionByName(runDir, want) != nil {
+			return "", nil, takenErr(want)
+		}
+		rel, claimed, cerr := claimSessionName(runDir, want)
+		if cerr != nil {
+			return "", nil, cerr
+		}
+		if !claimed {
+			if nameClaimAlive(runDir, want) {
+				return "", nil, takenErr(want)
+			}
+			clearStaleNameClaim(runDir, want)
+			rel, claimed, cerr = claimSessionName(runDir, want)
+			if cerr != nil {
+				return "", nil, cerr
+			}
+			if !claimed {
+				return "", nil, takenErr(want)
+			}
+		}
+		if findLiveSessionByName(runDir, want) != nil {
+			rel()
+			return "", nil, takenErr(want)
+		}
+		return want, rel, nil
+	}
+	live := discoverSessions(runDir)
+	for attempt := 0; attempt < 16; attempt++ {
+		cand := deriveSessionName(cwd, cmdPath, live)
+		rel, claimed, cerr := claimSessionName(runDir, cand)
+		if cerr != nil {
+			return "", nil, cerr
+		}
+		if claimed {
+			if findLiveSessionByName(runDir, cand) != nil {
+				rel()
+				live = append(live, discoveredSession{Meta: sessionMeta{Name: cand}})
+				continue
+			}
+			return cand, rel, nil
+		}
+		if !nameClaimAlive(runDir, cand) {
+			clearStaleNameClaim(runDir, cand)
+			continue
+		}
+		live = append(live, discoveredSession{Meta: sessionMeta{Name: cand}})
+	}
+	return "", nil, errors.New("could not reserve a session name; try choosing a name")
 }

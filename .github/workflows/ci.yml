@@ -38,6 +38,11 @@ jobs:
         run: go vet ./...
       - name: Build
         run: go build ./...
+      - name: Build stamp (commit + date in ./rc version)
+        run: |
+          make build
+          ./rc version
+          ./rc version | grep -F "$(git rev-parse --short=7 HEAD)"
       - name: Test
         run: go test -timeout 10m ./...
 
@@ -70,7 +75,7 @@ jobs:
       - name: Install QR decoder (zbarimg) for pair-payload validation
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zbar-tools qrencode
       - name: Build rc
-        run: CGO_ENABLED=0 go build -trimpath -buildvcs=false -o rc .
+        run: make build
       - name: Black-box PTY onboarding harness (isolated RC_HOMEs)
         run: RC_BIN=${{ github.workspace }}/rc python3 tools/blackbox_pty_test.py
 

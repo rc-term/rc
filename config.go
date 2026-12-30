@@ -15,6 +15,35 @@ import (
 	"time"
 )
 
+// BuildCommit and BuildDate are stamped at build time via
+// -ldflags "-X main.BuildCommit=... -X main.BuildDate=..." (see
+// the Makefile build target: short git SHA, "+dirty" when the
+// tree was dirty, UTC build timestamp). Unstamped builds (plain
+// `go build`) keep "unknown".
+var (
+	BuildCommit = "unknown"
+	BuildDate   = "unknown"
+)
+
+// versionWithStamp renders a version with its build stamp, e.g.
+// "0.1.0-rc.1+abc1234 built 2026-12-30T21:00:00Z". An unknown
+// commit renders the bare version.
+func versionWithStamp(version, commit, date string) string {
+	if commit == "" || commit == "unknown" {
+		return version
+	}
+	s := version + "+" + commit
+	if date != "" && date != "unknown" {
+		s += " built " + date
+	}
+	return s
+}
+
+// buildInfo is this binary's stamped version string.
+func buildInfo() string {
+	return versionWithStamp(Version, BuildCommit, BuildDate)
+}
+
 const (
 	Version           = "0.1.0-rc.1"
 	DefaultLabel      = "dev.rc.daemon"

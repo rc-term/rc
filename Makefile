@@ -2,6 +2,15 @@ SHELL := /bin/sh
 GO ?= go
 BIN ?= rc
 
+# Build stamp injected via -ldflags so `rc version`, `rc status`
+# and the web dashboard show exactly which build is installed:
+# short git SHA (+dirty when the tree was dirty) and UTC date.
+BUILD_COMMIT ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
+BUILD_DIRTY := $(shell git status --porcelain=v1 2>/dev/null)
+BUILD_STAMP := $(BUILD_COMMIT)$(if $(BUILD_DIRTY),+dirty)
+LDFLAGS := -X main.BuildCommit=$(BUILD_STAMP) -X main.BuildDate=$(BUILD_DATE)
+
 .DEFAULT_GOAL := help
 
 .PHONY: help build test race vet fmt fmt-check deps-check check coverage fuzz browser-test blackbox-test install uninstall start stop restart status doctor pair run clean
@@ -25,7 +34,7 @@ help: ## Show available targets
 	@printf '  make clean      Remove local build/coverage artifacts\n'
 
 build: ## Build ./rc
-	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -o $(BIN) .
+	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BIN) .
 
 test: ## Run tests
 	$(GO) test ./...

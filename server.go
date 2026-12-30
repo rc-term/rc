@@ -501,11 +501,17 @@ func (s *WebServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveStatic(w, r, "image/png", s.icon180)
 		return
 	case "/api/sessions":
-		if r.Method != http.MethodGet {
-			writeMethodNotAllowed(w, http.MethodGet)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			s.handleList(w, r)
+		case http.MethodPost:
+			if !s.checkMutation(w, r) {
+				return
+			}
+			s.handleCreate(w, r)
+		default:
+			writeMethodNotAllowed(w, "GET, POST")
 		}
-		s.handleList(w, r)
 		return
 	case "/api/challenge":
 		if r.Method != http.MethodGet {
@@ -954,7 +960,170 @@ func (s *WebServer) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": out,
+		// Installed-build identity for the dashboard footer:
+		// which binary the daemon actually runs.
+		"server": map[string]any{
+			"version": buildInfo(),
+			"commit":  BuildCommit,
+			"date":    BuildDate,
+		},
+	})
+}
+
+const (
+	createRateLimit      = 10
+	createRateWindow     = time.Minute
+	createSessionLockKey = "\x00create-session"
+	maxCreateFieldLen    = 1024
+	createDefaultCols    = 80
+	createDefaultRows    = 24
+)
+
+// handleCreate starts a new session from the web dashboard
+// (POST /api/sessions): folder + optional command/name, created
+// on the Mac and shared by exact identity. Authentication, PoP
+// and the global API bucket already ran in ServeHTTP; mutation
+// checks (Origin/CSRF/JSON) ran in the route. Creation is a
+// privileged spawn, so it is additionally rate-limited per device,
+// serialized, deduped by request id, and refused in read-only
+// exposure windows exactly like paste/keys.
+func (s *WebServer) handleCreate(w http.ResponseWriter, r *http.Request) {
+	ai0, _ := r.Context().Value(authCtxKey{}).(authInfo)
+	if !s.limiter.Allow("create-session:"+ai0.device.ID, createRateLimit, createRateWindow) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too many session creations; try again shortly")
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		Cwd     string `json:"cwd"`
+		Command string `json:"command"`
+	}
+	if herr := decodeJSONBody(w, r, &req); herr != nil {
+		writeError(w, herr.status, herr.msg)
+		return
+	}
+	reqID := r.Header.Get(requestIDHeader)
+	if reqID != "" && !requestIDRe.MatchString(reqID) {
+		writeError(w, http.StatusBadRequest, "invalid request id")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	cwd := strings.TrimSpace(req.Cwd)
+	command := strings.TrimSpace(req.Command)
+	if name != "" && !sessionNameRe.MatchString(name) {
+		writeError(w, http.StatusBadRequest, "invalid name: use letters, digits, '-' and '_' (max 48 chars)")
+		return
+	}
+	if len(cwd) > maxCreateFieldLen || hasControl(cwd) {
+		writeError(w, http.StatusBadRequest, "invalid folder")
+		return
+	}
+	if len(command) > maxCreateFieldLen || createCommandHasControl(command) {
+		writeError(w, http.StatusBadRequest, "invalid command")
+		return
+	}
+	opts := CreateSessionOpts{Name: name, Cwd: cwd, Command: command, Cols: createDefaultCols, Rows: createDefaultRows}
+	status, msg, meta, duplicate := s.createExec(r.Context(), ai0.device.ID, func() (Device, bool) { ai, ok := s.reauthUnderGate(r); return ai.device, ok }, opts, reqID)
+	if duplicate {
+		writeError(w, http.StatusConflict, "request already processed; refresh the session list")
+		return
+	}
+	if status != http.StatusCreated {
+		writeError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":      true,
+		"id":      meta.ID,
+		"name":    meta.Name,
+		"cwd":     meta.Cwd,
+		"command": meta.Command,
+	})
+}
+
+// createCommandHasControl rejects C0/DEL controls in a create
+// command except tab (word separator). Newlines would smuggle a
+// second line into a shell-mode session's argv, so they never pass.
+func createCommandHasControl(s string) bool {
+	for _, r := range s {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *WebServer) createErrorStatus(err error) (int, string) {
+	switch {
+	case errors.Is(err, errSessionNameTaken):
+		return http.StatusConflict, err.Error()
+	case errors.Is(err, errInvalidSessionName), errors.Is(err, errInvalidCwd),
+		errors.Is(err, errInvalidCommand), errors.Is(err, errCommandNotFound):
+		return http.StatusBadRequest, err.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "backend timeout"
+	default:
+		return s.sessionErrorStatus(err)
+	}
+}
+
+// createExec is the create core. Lock order mirrors pasteExec:
+// deduper reservation -> create lock -> authGate. The session is
+// shared by exact identity right after creation; if sharing fails
+// the just-started session is stopped again rather than left
+// running unshared and invisible.
+func (s *WebServer) createExec(ctx context.Context, deviceID string, reauth func() (Device, bool), opts CreateSessionOpts, reqID string) (int, string, backendSession, bool) {
+	finish := func(bool) {}
+	if reqID != "" {
+		fingerprint := inputFingerprint("create", "", []byte(opts.Name+"\x00"+opts.Cwd+"\x00"+opts.Command))
+		var duplicate bool
+		var err error
+		finish, duplicate, err = s.deduper.WaitOrReserve(ctx, deviceID+"\x00"+reqID, fingerprint)
+		if err != nil {
+			status, msg := s.dedupeErrorStatus(err)
+			return status, msg, backendSession{}, false
+		}
+		if duplicate {
+			return http.StatusConflict, "request already processed", backendSession{}, true
+		}
+		defer finish(false)
+	}
+	unlock := s.inputLocks.lock(createSessionLockKey)
+	defer unlock()
+	s.authGate.RLock()
+	defer s.authGate.RUnlock()
+	if _, ok := reauth(); !ok {
+		return http.StatusUnauthorized, "authentication required", backendSession{}, false
+	}
+	if err := ctx.Err(); err != nil {
+		return http.StatusRequestTimeout, "operation cancelled", backendSession{}, false
+	}
+	if s.readOnly() {
+		return http.StatusForbidden, "read-only mode", backendSession{}, false
+	}
+	timeout := 2 * s.backend.Timeout()
+	if timeout < 10*time.Second {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	meta, err := s.backend.CreateSession(ctx, opts)
+	if err != nil {
+		status, msg := s.createErrorStatus(err)
+		return status, msg, backendSession{}, false
+	}
+	if _, _, serr := s.store.AddShare(meta); serr != nil {
+		s.logger.Printf("share new session failed: %v", serr)
+		if stopErr := s.backend.StopSession(ctx, meta.ID); stopErr != nil {
+			s.logger.Printf("stop unshared new session failed: %v", stopErr)
+		}
+		return http.StatusBadGateway, "session was started but could not be shared; it was stopped", backendSession{}, false
+	}
+	finish(true)
+	return http.StatusCreated, "", meta, false
 }
 
 // sessionErrorStatus maps backend/session errors to (status, message)

@@ -27,6 +27,13 @@
   const staleBadge = $('staleBadge');
   const followBtn = $('follow');
   const wrapBtn = $('wrap');
+  const newSessionBtn = $('newSessionBtn');
+  const newSessionForm = $('newSessionForm');
+  const newNameInput = $('newName');
+  const newCwdInput = $('newCwd');
+  const newCommandInput = $('newCommand');
+  const newErrorEl = $('newError');
+  const newCreateBtn = $('newCreate');
   const actionButtons = Array.from(document.querySelectorAll('.composer button'));
 
   let sessions = [];
@@ -1091,6 +1098,13 @@
     sessions = Array.isArray(data.sessions) ? data.sessions : [];
     if (view === 'dashboard') {
       dashErrorEl.textContent = '';
+      // Installed-build identity (which daemon binary serves us).
+      const sv = $('serverVersion');
+      if (sv && data.server && data.server.version) {
+        let label = 'Installed rc ' + data.server.version;
+        if (data.server.date && data.server.date !== 'unknown') label += ' · built ' + data.server.date;
+        sv.textContent = label;
+      }
       renderDashboard();
       setStatus(sessions.length ? 'connected' : 'no shared sessions', sessions.length ? 'ok' : 'err');
       return;
@@ -1186,6 +1200,51 @@
     $('keysToggle').setAttribute('aria-expanded', nowHidden ? 'false' : 'true');
   });
 
+  // --- New session from the dashboard --------------------------------------
+  // Creates a session on the Mac (folder + optional command, e.g.
+  // "muse"; blank command starts the user's shell), shares it, then
+  // opens it. All fields are optional: blank folder means the Mac
+  // home directory, blank name is derived from folder/command.
+  newSessionBtn.addEventListener('click', () => {
+    newErrorEl.textContent = '';
+    const nowHidden = newSessionForm.classList.toggle('hidden');
+    if (!nowHidden) newCwdInput.focus();
+  });
+
+  $('newCancel').addEventListener('click', () => {
+    newSessionForm.classList.add('hidden');
+    newErrorEl.textContent = '';
+  });
+
+  newSessionForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (newCreateBtn.disabled) return;
+    const payload = {};
+    const name = newNameInput.value.trim();
+    const cwd = newCwdInput.value.trim();
+    const command = newCommandInput.value.trim();
+    if (name) payload.name = name;
+    if (cwd) payload.cwd = cwd;
+    if (command) payload.command = command;
+    newErrorEl.textContent = '';
+    newCreateBtn.disabled = true;
+    try {
+      const r = await postInput('/api/sessions', payload, '');
+      if (!r.ok || !r.data || !r.data.id) {
+        newErrorEl.textContent = errorEl.textContent || dashErrorEl.textContent || 'Could not create the session.';
+        return;
+      }
+      newSessionForm.classList.add('hidden');
+      newNameInput.value = '';
+      newCwdInput.value = '';
+      newCommandInput.value = '';
+      await refresh(false);
+      openSession(r.data.id);
+    } finally {
+      newCreateBtn.disabled = false;
+    }
+  });
+
   function autoGrow() {
     prompt.style.height = 'auto';
     prompt.style.height = prompt.scrollHeight + 'px';
@@ -1204,31 +1263,52 @@
     if (!document.hidden) refresh(false);
   });
 
+  // Clipboard write with a bounded wait: iOS Safari can leave
+  // writeText pending forever (and start rejecting it after a few
+  // calls), which used to hang copy silently with no feedback.
+  // Racing a timeout lets the textarea fallback still run inside
+  // the tap's activation window.
+  function clipboardWrite(text) {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      return Promise.resolve(false);
+    }
+    let write;
+    try {
+      write = navigator.clipboard.writeText(text);
+    } catch (_) {
+      return Promise.resolve(false);
+    }
+    return Promise.race([
+      Promise.resolve(write).then(() => true, () => false),
+      new Promise((resolve) => { setTimeout(() => resolve(false), 1500); }),
+    ]);
+  }
+
   async function copyText(text, doneMsg) {
     if (!text) {
       setError('Nothing to copy');
       return false;
     }
+    let ok = false;
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        fallbackCopy(text);
-      }
-      setError('');
-      setFeedback(doneMsg, 'ok');
-      return true;
+      ok = await clipboardWrite(text);
     } catch (_) {
+      ok = false;
+    }
+    if (!ok) {
       try {
-        fallbackCopy(text);
-        setError('');
-        setFeedback(doneMsg, 'ok');
-        return true;
-      } catch (__) {
-        setError('Copy failed');
-        return false;
+        ok = fallbackCopy(text);
+      } catch (_) {
+        ok = false;
       }
     }
+    if (!ok) {
+      setError('Copy failed');
+      return false;
+    }
+    setError('');
+    setFeedback(doneMsg, 'ok');
+    return true;
   }
 
   $('copyBuffer').addEventListener('click', async () => {
@@ -1388,18 +1468,33 @@
     updateSelectInfo();
   });
 
+  // execCommand fallback (clipboard API refused/hung). iOS Safari
+  // only copies from a textarea that is inside the viewport and
+  // selected while focused, so pin it top-left with a 16px font
+  // (smaller triggers focus zoom and a failed copy). Temporary:
+  // always removed, never left holding the selection.
   function fallbackCopy(text) {
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
     ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.width = '2px';
+    ta.style.height = '2px';
     ta.style.opacity = '0';
+    ta.style.fontSize = '16px';
     document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    if (!ok) throw new Error('copy failed');
+    let ok = false;
+    try {
+      try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand('copy') === true;
+    } finally {
+      document.body.removeChild(ta);
+    }
+    return ok;
   }
 
   async function postInput(path, payload, successMsg) {
@@ -1453,7 +1548,7 @@
     }
     setError('');
     setFeedback(data && data.duplicate ? successMsg + ' (duplicate ignored).' : successMsg, 'ok');
-    return { ok: true, uncertain: false };
+    return { ok: true, uncertain: false, data };
   }
 
   async function paste() {
@@ -1501,6 +1596,22 @@
     }
   }
 
+  // After a successful send the reader is taken to the latest
+  // output row even if they had scrolled up into history (where
+  // snapshots pause behind pendingSnapshot): re-enable follow,
+  // flush the queued snapshot and land on the last content line.
+  function goToLatest() {
+    if (selectMode) {
+      exitSelectMode();
+      return;
+    }
+    followOutput = true;
+    updateFollowButton();
+    savePrefsNow();
+    flushPending();
+    scrollToLastContent();
+  }
+
   async function send() {
     if (busy) return;
     const id = currentId;
@@ -1546,6 +1657,7 @@
           : 'Text was pasted, but Enter failed. Check the terminal before retrying.');
         setFeedback('', '');
       }
+      if (currentId === id && viewGen === gen) goToLatest();
     } finally {
       setBusy(false);
     }

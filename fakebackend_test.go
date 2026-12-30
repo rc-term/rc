@@ -34,6 +34,11 @@ type FakeBackend struct {
 	PasteEntered chan struct{}
 	PasteRelease chan struct{}
 	pasteCalls   atomic.Int64
+
+	// CreateErr, when set, makes CreateSession fail with it.
+	CreateErr error
+	// createdOpts records every CreateSession call's opts.
+	createdOpts []CreateSessionOpts
 }
 
 type fakeSession struct {
@@ -312,6 +317,81 @@ func (f *FakeBackend) SendKey(ctx context.Context, id, key string) error {
 		s.inputs = append(s.inputs, b)
 		s.text += b
 	}
+	return nil
+}
+
+// CreateSession registers a fake session like AddSession, deriving
+// a name when empty and refusing duplicate live names (mirroring
+// the keeper backend's reservation outcome).
+func (f *FakeBackend) CreateSession(ctx context.Context, opts CreateSessionOpts) (backendSession, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createdOpts = append(f.createdOpts, opts)
+	if f.CreateErr != nil {
+		return backendSession{}, f.CreateErr
+	}
+	name := opts.Name
+	if name == "" {
+		name = "created"
+		for i := 2; ; i++ {
+			taken := false
+			for _, s := range f.sessions {
+				if !s.exited && s.meta.Name == name {
+					taken = true
+					break
+				}
+			}
+			if !taken {
+				break
+			}
+			name = fmt.Sprintf("created-%d", i)
+		}
+	} else {
+		for _, s := range f.sessions {
+			if !s.exited && s.meta.Name == name {
+				return backendSession{}, fmt.Errorf("%w: %q", errSessionNameTaken, name)
+			}
+		}
+	}
+	cmdName := "shell"
+	if opts.Command != "" {
+		if fields := strings.Fields(opts.Command); len(fields) > 0 {
+			cmdName = path.Base(fields[0])
+		}
+	}
+	f.nextPID++
+	meta := backendSession{
+		ID:            fakeSID(),
+		Name:          name,
+		Width:         opts.Cols,
+		Height:        opts.Rows,
+		Created:       time.Now().Unix(),
+		Command:       cmdName,
+		Cwd:           opts.Cwd,
+		KeeperPID:     f.nextPID,
+		KeeperStarted: time.Now().Unix(),
+		ChildPID:      f.nextPID + 500000,
+	}
+	f.sessions[meta.ID] = &fakeSession{meta: meta}
+	f.order = append(f.order, meta.ID)
+	return meta, nil
+}
+
+// CreatedOpts returns every CreateSession opts seen, in order.
+func (f *FakeBackend) CreatedOpts() []CreateSessionOpts {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]CreateSessionOpts{}, f.createdOpts...)
+}
+
+func (f *FakeBackend) StopSession(ctx context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[id]
+	if !ok || s.exited {
+		return errSessionNotFound
+	}
+	s.exited = true
 	return nil
 }
 

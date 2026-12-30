@@ -330,6 +330,51 @@ func TestDetachScanner(t *testing.T) {
 	if detach || !strings.Contains(string(fwd), "\x1b[92;5u") {
 		t.Fatalf("kitty detach inside paste: fwd=%q detach=%v", fwd, detach)
 	}
+	// Kitty event-type subparameters (press/repeat/release forms
+	// ESC[92;5:<ev>u, sent when the child enables event reporting)
+	// still detach instead of leaking codes into the child's input.
+	for _, seq := range []string{"\x1b[92;5:1u", "\x1b[92;5:2u", "\x1b[92;5:3u", "\x1b[27;5:3;92~"} {
+		sx := &detachScanner{}
+		fwd, detach = sx.feed([]byte("a"+seq+"b"), true)
+		if !detach || string(fwd) != "a" {
+			t.Fatalf("kitty event-subparam detach %q: fwd=%q detach=%v", seq, fwd, detach)
+		}
+	}
+	// Split inside the event subparameter: held, then detaches.
+	s10 := &detachScanner{}
+	f1, d1 = s10.feed([]byte("x\x1b[92;5:"), true)
+	if d1 || string(f1) != "x" {
+		t.Fatalf("split event-subparam first chunk: %q %v", f1, d1)
+	}
+	_, d2 = s10.feed([]byte("3u"), true)
+	if !d2 {
+		t.Fatal("split kitty event-subparam Ctrl+\\ did not detach on completion")
+	}
+	// Inside paste the event form stays literal.
+	s11 := &detachScanner{}
+	fwd, detach = s11.feed([]byte("\x1b[200~\x1b[92;5:3u\x1b[201~"), true)
+	if detach || !strings.Contains(string(fwd), "\x1b[92;5:3u") {
+		t.Fatalf("kitty event detach inside paste: fwd=%q detach=%v", fwd, detach)
+	}
+	// Idle flush may only forward a lone ESC. A longer held prefix
+	// (possible paste marker or detach CSI split across reads)
+	// must stay held: forwarding its head leaks escape codes into
+	// the child's input when the tail arrives later.
+	s12 := &detachScanner{}
+	s12.feed([]byte("\x1b"), true)
+	if !s12.canFlushPending() {
+		t.Fatal("lone ESC must be flushable after idle")
+	}
+	s13 := &detachScanner{}
+	s13.feed([]byte("\x1b[92;5"), true)
+	if s13.canFlushPending() {
+		t.Fatal("partial detach CSI must not flush after idle")
+	}
+	s14 := &detachScanner{}
+	s14.feed([]byte("\x1b[20"), true)
+	if s14.canFlushPending() {
+		t.Fatal("partial paste marker must not flush after idle")
+	}
 }
 
 func TestResolveSelector(t *testing.T) {

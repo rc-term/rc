@@ -159,8 +159,15 @@ func TestStaticAssetsAndHeaders(t *testing.T) {
 	if status != 404 || strings.Contains(string(admin), `"version"`) {
 		t.Fatalf("admin route exposed on web listener: %d %s", status, admin)
 	}
-	status, hdr, _ = f.request(http.MethodPost, "/api/sessions", "{}", nil, nil)
-	if status != 405 || hdr.Get("Allow") != http.MethodGet {
+	// POST /api/sessions is the create route: without mutation
+	// headers it is refused by checkMutation (403), and other
+	// methods stay 405 with the GET, POST allowlist.
+	status, _, _ = f.request(http.MethodPost, "/api/sessions", "{}", nil, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("create without mutation headers status=%d, want 403", status)
+	}
+	status, hdr, _ = f.request(http.MethodPut, "/api/sessions", "{}", nil, nil)
+	if status != 405 || hdr.Get("Allow") != "GET, POST" {
 		t.Fatalf("method not allowed status=%d allow=%q", status, hdr.Get("Allow"))
 	}
 	status, _, _ = f.request(http.MethodOptions, "/api/sessions/"+url.PathEscape("$0")+"/paste", "", nil, map[string]string{"Origin": f.baseURL})
@@ -1427,7 +1434,7 @@ func TestMobileUXAssets(t *testing.T) {
 		t.Fatal("css missing dynamic viewport sizing")
 	}
 	js := string(f.web.appJS)
-	for _, needle := range []string{"flushPending", "isAtBottom", "Copied entire available buffer", "enterSelectMode", "clearSelectState", "pointerdown", "reading history", "updateJumpBtn", "lastContentScrollTop", "reconnectScrollTop"} {
+	for _, needle := range []string{"flushPending", "isAtBottom", "Copied entire available buffer", "enterSelectMode", "clearSelectState", "pointerdown", "reading history", "updateJumpBtn", "lastContentScrollTop", "reconnectScrollTop", "goToLatest", "clipboardWrite", "newSessionForm", "serverVersion"} {
 		if !strings.Contains(js, needle) {
 			t.Fatalf("app.js missing %q", needle)
 		}
@@ -1466,10 +1473,18 @@ func TestDashboardAssets(t *testing.T) {
 	e := newFakeTestEnv(t)
 	f := newWebFixture(t, e, nil, nil)
 	html := string(f.web.indexHTML)
-	for _, needle := range []string{`id="dashboardView"`, `id="sessionList"`, `id="backBtn"`, `id="send"`, `id="advKeys"`, `id="keysToggle"`, `id="fontDown"`} {
+	for _, needle := range []string{`id="dashboardView"`, `id="sessionList"`, `id="backBtn"`, `id="send"`, `id="advKeys"`, `id="keysToggle"`, `id="fontDown"`, `id="newSessionBtn"`, `id="newSessionForm"`, `id="newName"`, `id="newCwd"`, `id="newCommand"`, `id="newCreate"`, `id="serverVersion"`} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("index missing %s", needle)
 		}
+	}
+	// The standalone Enter button lives inside the Keys row, not
+	// the composer row: Send is the only submit in the bottom panel.
+	if enterAt, advAt := strings.Index(html, `id="enter"`), strings.Index(html, `id="advKeys"`); enterAt < advAt {
+		t.Fatal("Enter button must be inside the Keys (advKeys) row, after advKeys")
+	}
+	if composerRow := html[strings.Index(html, `class="composer-row"`):strings.Index(html, `id="advKeys"`)]; strings.Contains(composerRow, `id="enter"`) {
+		t.Fatal("Enter button must not be in the composer row")
 	}
 	if strings.Contains(html, `id="session"`) {
 		t.Fatal("index still has session select")

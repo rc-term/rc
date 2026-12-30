@@ -72,9 +72,36 @@ type Backend interface {
 	PasteText(ctx context.Context, id, text string) error
 	// SendKey delivers one whitelisted key (see ValidKey).
 	SendKey(ctx context.Context, id, key string) error
+	// CreateSession starts a new session: it runs Command (argv
+	// words, no shell) in Cwd, or the user's shell when Command is
+	// empty. Name is derived from Cwd/Command when empty. The
+	// returned session is NOT shared yet; the caller shares it.
+	CreateSession(ctx context.Context, opts CreateSessionOpts) (backendSession, error)
+	// StopSession asks the session's keeper to stop gracefully.
+	// Used to undo a creation whose share step failed.
+	StopSession(ctx context.Context, id string) error
 	// Close releases backend resources (cached keeper connections).
 	Close()
 }
+
+// CreateSessionOpts carries the validated web "new session" fields.
+// Empty Cwd means the user's home directory; empty Command means
+// the user's shell; empty Name is derived by the backend.
+type CreateSessionOpts struct {
+	Name    string
+	Cwd     string
+	Command string
+	Cols    int
+	Rows    int
+}
+
+var (
+	errInvalidSessionName = errors.New("invalid session name")
+	errSessionNameTaken   = errors.New("session name already exists")
+	errInvalidCwd         = errors.New("invalid folder")
+	errInvalidCommand     = errors.New("invalid command")
+	errCommandNotFound    = errors.New("command not found")
+)
 
 func validBackendSessionID(id string) bool {
 	return keeperSIDRe.MatchString(id) || sessionIDRe.MatchString(id)

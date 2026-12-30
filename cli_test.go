@@ -36,6 +36,31 @@ func TestCLIHelpVersionAndDispatch(t *testing.T) {
 	}
 }
 
+func TestVersionStampedBuild(t *testing.T) {
+	oldCommit, oldDate := BuildCommit, BuildDate
+	t.Cleanup(func() { BuildCommit, BuildDate = oldCommit, oldDate })
+
+	// Unstamped build: bare version.
+	BuildCommit, BuildDate = "unknown", "unknown"
+	if got := buildInfo(); got != Version {
+		t.Fatalf("unstamped buildInfo=%q want %q", got, Version)
+	}
+	// Stamped build (Makefile -ldflags): commit and date ride along.
+	BuildCommit, BuildDate = "abc1234+dirty", "2026-12-30T21:00:00Z"
+	want := Version + "+abc1234+dirty built 2026-12-30T21:00:00Z"
+	if got := buildInfo(); got != want {
+		t.Fatalf("stamped buildInfo=%q want %q", got, want)
+	}
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"version"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), want) {
+		t.Fatalf("version code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	// versionWithStamp with unknown date keeps the commit only.
+	if got := versionWithStamp(Version, "abc1234", "unknown"); got != Version+"+abc1234" {
+		t.Fatalf("versionWithStamp=%q", got)
+	}
+}
+
 // Regression: __keep must dispatch before path resolution —
 // keepers run with a minimal environment (no HOME/RC_HOME), so a
 // real-binary keeper previously exited during startup.
