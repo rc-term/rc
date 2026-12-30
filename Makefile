@@ -6,7 +6,7 @@ BIN ?= rc
 # and the web dashboard show exactly which build is installed:
 # short git SHA (+dirty when the tree was dirty) and UTC date.
 BUILD_COMMIT ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%d 2>/dev/null || echo unknown)
 BUILD_DIRTY := $(shell git status --porcelain=v1 2>/dev/null)
 BUILD_STAMP := $(BUILD_COMMIT)$(if $(BUILD_DIRTY),+dirty)
 LDFLAGS := -X main.BuildCommit=$(BUILD_STAMP) -X main.BuildDate=$(BUILD_DATE)

@@ -26,8 +26,9 @@ var (
 )
 
 // versionWithStamp renders a version with its build stamp, e.g.
-// "0.1.0-rc.1+abc1234 built 2026-12-30T21:00:00Z". An unknown
-// commit renders the bare version.
+// "0.1.0-rc.1+abc1234 built 2026-12-30" (date in yyyy-mm-dd form,
+// as stamped by the Makefile). An unknown commit renders the
+// bare version.
 func versionWithStamp(version, commit, date string) string {
 	if commit == "" || commit == "unknown" {
 		return version

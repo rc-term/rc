@@ -1099,11 +1099,10 @@
     if (view === 'dashboard') {
       dashErrorEl.textContent = '';
       // Installed-build identity (which daemon binary serves us).
+      // version already carries commit + built date (yyyy-mm-dd).
       const sv = $('serverVersion');
       if (sv && data.server && data.server.version) {
-        let label = 'Installed rc ' + data.server.version;
-        if (data.server.date && data.server.date !== 'unknown') label += ' · built ' + data.server.date;
-        sv.textContent = label;
+        sv.textContent = 'Installed rc ' + data.server.version;
       }
       renderDashboard();
       setStatus(sessions.length ? 'connected' : 'no shared sessions', sessions.length ? 'ok' : 'err');
