@@ -1013,16 +1013,8 @@ func (s *WebServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	cwd := strings.TrimSpace(req.Cwd)
 	command := strings.TrimSpace(req.Command)
-	if name != "" && !sessionNameRe.MatchString(name) {
-		writeError(w, http.StatusBadRequest, "invalid name: use letters, digits, '-' and '_' (max 48 chars)")
-		return
-	}
-	if len(cwd) > maxCreateFieldLen || hasControl(cwd) {
-		writeError(w, http.StatusBadRequest, "invalid folder")
-		return
-	}
-	if len(command) > maxCreateFieldLen || createCommandHasControl(command) {
-		writeError(w, http.StatusBadRequest, "invalid command")
+	if msg := validateCreateFields(name, cwd, command); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
 	opts := CreateSessionOpts{Name: name, Cwd: cwd, Command: command, Cols: createDefaultCols, Rows: createDefaultRows}
@@ -1042,6 +1034,22 @@ func (s *WebServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 		"cwd":     meta.Cwd,
 		"command": meta.Command,
 	})
+}
+
+// validateCreateFields is the field-level create validation
+// shared by the HTTP route and the E2EE create op (folder/command
+// resolution itself happens in the backend). Returns "" when valid.
+func validateCreateFields(name, cwd, command string) string {
+	if name != "" && !sessionNameRe.MatchString(name) {
+		return "invalid name: use letters, digits, '-' and '_' (max 48 chars)"
+	}
+	if len(cwd) > maxCreateFieldLen || hasControl(cwd) {
+		return "invalid folder"
+	}
+	if len(command) > maxCreateFieldLen || createCommandHasControl(command) {
+		return "invalid command"
+	}
+	return ""
 }
 
 // createCommandHasControl rejects C0/DEL controls in a create

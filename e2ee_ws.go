@@ -546,6 +546,9 @@ type e2eeOp struct {
 	Text      string `json:"text"`
 	Key       string `json:"key"`
 	RequestID string `json:"requestId"`
+	Name      string `json:"name"`
+	Cwd       string `json:"cwd"`
+	Command   string `json:"command"`
 }
 
 // reauth revalidates BOTH enrollment and the live exposure
@@ -661,6 +664,13 @@ func (c *e2eeConn) serveOps(ctx context.Context, revoked <-chan struct{}) {
 			default:
 				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
 			}
+		case "create":
+			gen := c.exposureGen()
+			select {
+			case c.opQueue <- func(jobCtx context.Context) { c.opCreate(jobCtx, op, gen) }:
+			default:
+				c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "busy")
+			}
 		default:
 			c.writeOpError(ctx, op.RID, http.StatusBadRequest, "unknown op")
 		}
@@ -680,7 +690,14 @@ func (c *e2eeConn) opList(ctx context.Context, rid string) {
 		return
 	}
 	c.e.web.store.TouchDevice(c.deviceID)
-	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": rid, "ok": true, "sessions": out})
+	_ = c.writeJSON(ctx, map[string]any{
+		"type": "result", "rid": rid, "ok": true, "sessions": out,
+		"server": map[string]any{
+			"version": buildInfo(),
+			"commit":  BuildCommit,
+			"date":    BuildDate,
+		},
+	})
 }
 
 func (c *e2eeConn) opSnapshot(ctx context.Context, op e2eeOp) {
@@ -780,6 +797,47 @@ func (c *e2eeConn) opKeys(ctx context.Context, op e2eeOp, gen uint64) {
 	}
 	c.e.web.store.TouchDevice(c.deviceID)
 	_ = c.writeJSON(ctx, map[string]any{"type": "result", "rid": op.RID, "ok": true})
+}
+
+// opCreate starts a new session (web "new session" over the E2EE
+// channel). It shares the HTTP create core (createExec): same
+// validation, per-device rate limit, request-id dedupe,
+// serialization, read-only refusal, and share-by-exact-identity.
+func (c *e2eeConn) opCreate(ctx context.Context, op e2eeOp, gen uint64) {
+	if c.jobGenStale(gen) {
+		c.writeOpError(ctx, op.RID, http.StatusConflict, "exposure changed; resend")
+		return
+	}
+	if op.RequestID != "" && !requestIDRe.MatchString(op.RequestID) {
+		c.writeOpError(ctx, op.RID, http.StatusBadRequest, "invalid request id")
+		return
+	}
+	if !c.e.web.limiter.Allow("create-session:"+c.deviceID, createRateLimit, createRateWindow) {
+		c.writeOpError(ctx, op.RID, http.StatusTooManyRequests, "too many session creations; try again shortly")
+		return
+	}
+	name := strings.TrimSpace(op.Name)
+	cwd := strings.TrimSpace(op.Cwd)
+	command := strings.TrimSpace(op.Command)
+	if msg := validateCreateFields(name, cwd, command); msg != "" {
+		c.writeOpError(ctx, op.RID, http.StatusBadRequest, msg)
+		return
+	}
+	opts := CreateSessionOpts{Name: name, Cwd: cwd, Command: command, Cols: createDefaultCols, Rows: createDefaultRows}
+	status, msg, meta, dup := c.e.web.createExec(ctx, c.deviceID, c.reauth, opts, op.RequestID)
+	if dup {
+		c.writeOpError(ctx, op.RID, http.StatusConflict, "request already processed; refresh the session list")
+		return
+	}
+	if status != http.StatusCreated {
+		c.writeOpError(ctx, op.RID, status, msg)
+		return
+	}
+	c.e.web.store.TouchDevice(c.deviceID)
+	_ = c.writeJSON(ctx, map[string]any{
+		"type": "result", "rid": op.RID, "ok": true,
+		"id": meta.ID, "name": meta.Name, "cwd": meta.Cwd, "command": meta.Command,
+	})
 }
 
 func (c *e2eeConn) opSubscribe(ctx context.Context, op e2eeOp, revoked <-chan struct{}) {

@@ -147,6 +147,23 @@ func newFakeBackendForE2EE(t *testing.T) *FakeBackend {
 // releases the pending slot after authentication, serves list,
 // and enforces read-only on paste over the E2EE channel; closing
 // the socket returns every slot.
+func TestBundleAppUIMarkers(t *testing.T) {
+	s := string(embeddedBundleAppJS)
+	for _, needle := range []string{"newSessionForm", "serverVersion", "goToLatest", "clipboardWrite", "op: 'create'"} {
+		if !strings.Contains(s, needle) {
+			t.Fatalf("bundle app.js missing %q", needle)
+		}
+	}
+	// Enter lives inside the Keys row in the bundle skeleton, not
+	// the composer row: the first id="enter" must come after the
+	// advKeys container opens.
+	enterAt := strings.Index(s, `id=\"enter\"`)
+	advAt := strings.Index(s, `id=\"advKeys\"`)
+	if enterAt < 0 || advAt < 0 || enterAt < advAt {
+		t.Fatalf("bundle skeleton Enter placement: enter=%d advKeys=%d", enterAt, advAt)
+	}
+}
+
 func TestE2EEWSHandshakePendingReleaseAndReadOnly(t *testing.T) {
 	store := e2eeTestStore(t)
 	macPriv := testMacIdentity(t)
@@ -469,6 +486,55 @@ func e2eeDeltaSetup(t *testing.T) (*E2EEServer, *fakeTestEnv, string, string, *e
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
 	return e, env, sid, wsURL, devPriv, device.ID, bundleVersion, macPub
+}
+
+// The E2EE create op starts + shares a session through the same
+// core as the HTTP route, carries build info on list, dedupes by
+// request id, and refuses invalid fields.
+func TestE2EEWSCreateOpAndListBuildInfo(t *testing.T) {
+	_, env, _, wsURL, devPriv, deviceID, bundleVersion, macPub := e2eeDeltaSetup(t)
+	_, writeOp, readPlain := e2eeAuthedConnForTest(t, wsURL, macPub, devPriv, deviceID, bundleVersion)
+
+	writeOp(map[string]any{"op": "list", "rid": "l1"})
+	reply := readPlain()
+	server, _ := reply["server"].(map[string]any)
+	if reply["ok"] != true || server == nil || server["version"] == nil || server["commit"] == nil || server["date"] == nil {
+		t.Fatalf("list reply missing server build info: %v", reply)
+	}
+
+	writeOp(map[string]any{"op": "create", "rid": "c1", "requestId": "create-e2ee-0001", "name": "e2eework", "cwd": "/some/folder", "command": "muse --continue"})
+	reply = readPlain()
+	if reply["ok"] != true || reply["name"] != "e2eework" || reply["id"] == nil || reply["cwd"] != "/some/folder" || reply["command"] != "muse" {
+		t.Fatalf("create reply = %v", reply)
+	}
+	createdID, _ := reply["id"].(string)
+	opts := env.fake.CreatedOpts()
+	if len(opts) != 1 || opts[0].Name != "e2eework" || opts[0].Cwd != "/some/folder" || opts[0].Command != "muse --continue" {
+		t.Fatalf("backend opts = %+v", opts)
+	}
+	// Shared by exact identity: snapshot over E2EE works.
+	writeOp(map[string]any{"op": "snapshot", "rid": "s1", "sessionId": createdID})
+	reply = readPlain()
+	if reply["ok"] != true {
+		t.Fatalf("snapshot of created session = %v", reply)
+	}
+
+	// Same request id: 409, no second spawn.
+	writeOp(map[string]any{"op": "create", "rid": "c2", "requestId": "create-e2ee-0001", "name": "e2eework", "cwd": "/some/folder", "command": "muse --continue"})
+	reply = readPlain()
+	if reply["ok"] != false || reply["status"] != float64(http.StatusConflict) {
+		t.Fatalf("duplicate create reply = %v, want 409", reply)
+	}
+	if got := len(env.fake.CreatedOpts()); got != 1 {
+		t.Fatalf("duplicate create spawned again: opts=%d", got)
+	}
+
+	// Invalid name: 400.
+	writeOp(map[string]any{"op": "create", "rid": "c3", "name": "bad name!"})
+	reply = readPlain()
+	if reply["ok"] != false || reply["status"] != float64(http.StatusBadRequest) {
+		t.Fatalf("invalid create reply = %v, want 400", reply)
+	}
 }
 
 // Regression (delta D-N1): the idle keepalive must ping instead of
