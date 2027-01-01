@@ -503,10 +503,23 @@ func TestAcceptanceSlowReaderFloodBounded(t *testing.T) {
 	}
 	rssAfter := keeperRSS(t, sess.Meta.KeeperPID)
 	t.Logf("keeper RSS before=%dKB after=%dKB", rssBefore, rssAfter)
+	// The keeper is this test binary: under -race its RSS carries
+	// detector shadow memory plus a much higher heap high-water
+	// mark (measured ~300 MiB at the designed retention caps:
+	// 10000 scrollback lines / 1M cells ≈ 48 MiB live). Production
+	// keepers are not instrumented (~90 MiB after the same flood).
+	// Bounds therefore differ by build; both still fail when RSS
+	// tracks the flood size instead of plateauing at the caps.
+	growthLimit := int64(64 << 10)
+	ceilingKiB := int64(128 << 10)
+	if raceBuild {
+		growthLimit = 320 << 10
+		ceilingKiB = 448 << 10
+	}
 	if rssBefore == 0 || rssAfter == 0 {
 		t.Logf("RSS unavailable on this platform; skipping RSS bound assert")
-	} else if rssAfter > rssBefore+(64<<10) && rssAfter > 128<<10 {
-		t.Fatalf("keeper RSS grew unboundedly during flood: %d -> %d KB", rssBefore, rssAfter)
+	} else if rssAfter > rssBefore+growthLimit && rssAfter > ceilingKiB {
+		t.Fatalf("keeper RSS grew unboundedly during flood: %d -> %d KB (limits +%d KiB growth, %d KiB ceiling)", rssBefore, rssAfter, growthLimit, ceilingKiB)
 	}
 }
 

@@ -105,6 +105,37 @@ func TestVTScrollbackAndTruncation(t *testing.T) {
 	}
 }
 
+// TestVTReplay: late-attach repaint renders scrollback + every
+// screen row with the cursor, tail-bounded scrollback only, and
+// the alternate grid alone while alt screen is active.
+func TestVTReplay(t *testing.T) {
+	v := NewVT(10, 3)
+	v.Write([]byte("a\r\nb\r\nc\r\nd\r\ne"))
+	lines, cx, cy, rows, alt := v.Replay(1 << 20)
+	if alt || rows != 3 || cx != 1 || cy != 2 {
+		t.Fatalf("replay meta = cx=%d cy=%d rows=%d alt=%v, want 1/2/3/false", cx, cy, rows, alt)
+	}
+	if got := strings.Join(lines, "|"); got != "a|b|c|d|e" {
+		t.Fatalf("replay lines = %q, want a|b|c|d|e", got)
+	}
+	// Byte budget bounds scrollback only: screen rows always ship.
+	lines, _, _, _, _ = v.Replay(3)
+	if got := strings.Join(lines, "|"); got != "b|c|d|e" {
+		t.Fatalf("budgeted replay lines = %q, want b|c|d|e", got)
+	}
+	// Alt screen: only the alternate grid, no scrollback/main.
+	// (Alt entry keeps the cursor where the main screen left it,
+	// so ALT lands on the last row at cx=1+3.)
+	v.Write([]byte("\x1b[?1049hALT"))
+	lines, cx, cy, _, alt = v.Replay(1 << 20)
+	if !alt || cx != 4 || cy != 2 {
+		t.Fatalf("alt replay meta = cx=%d cy=%d alt=%v, want 4/2/true", cx, cy, alt)
+	}
+	if len(lines) != 3 || lines[0] != "" || lines[1] != "" || lines[2] != " ALT" {
+		t.Fatalf("alt replay lines = %q, want [.. .. ALT]", lines)
+	}
+}
+
 func TestVTQueries(t *testing.T) {
 	v := NewVT(10, 5)
 	v.Write([]byte("ab\x1b[6n"))

@@ -45,9 +45,12 @@ type keeper struct {
 	vtMu    sync.Mutex // serializes VT access (drain + snapshot/resize)
 	inputMu sync.Mutex // serializes PTY master writes
 
-	// Raw replay ring for late local attaches (bounded circular
-	// buffer). Guarded by ringMu; lock order is always ringMu
-	// before mu. ringHead is the oldest byte offset in ring storage.
+	// Raw replay ring (bounded circular buffer), still fed by
+	// fanout; late local attaches now replay a repaint rendered
+	// from the VT emulator (buildLocalReplay) instead of this
+	// ring's byte suffix. Guarded by ringMu, which also orders
+	// attach replay against live fanout; lock order is always
+	// ringMu before mu. ringHead is the oldest byte offset.
 	ringMu      sync.Mutex
 	ring        []byte
 	ringHead    int
@@ -735,6 +738,54 @@ func (k *keeper) drainLoop() {
 }
 
 const keeperRingCap = 256 << 10
+
+// Late local attach replays a repaint rendered from the VT
+// emulator (see buildLocalReplay), not the raw ring suffix: a
+// fresh terminal lacks the stream state a mid-stream suffix
+// assumes, so cursor-relative updates paint over whatever the
+// pane showed before attach. The scrollback portion is
+// tail-bounded; every screen row is always included so cursor
+// math stays exact. Frames are chunked well under the out-queue
+// depth so a healthy client drains them without drops.
+const (
+	replayScrollBudget = 512 << 10
+	replayChunkBytes   = 128 << 10
+)
+
+// buildLocalReplay renders the late-attach repaint for a terminal
+// of cols×rows: the emulator is resized first (no rewrapping of
+// retained lines happens on resize), then history+screen (or the
+// alternate grid, preceded by alt-screen entry) is joined with
+// CRLF and the cursor placed at the emulator cursor. Caller must
+// hold ringMu so no live Output can interleave with the replay.
+func (k *keeper) buildLocalReplay(cols, rows int) [][]byte {
+	k.vtMu.Lock()
+	if cols >= 1 && rows >= 1 {
+		k.vt.Resize(cols, rows)
+	}
+	lines, cx, cy, srows, alt := k.vt.Replay(replayScrollBudget)
+	k.vtMu.Unlock()
+	var b []byte
+	if alt {
+		b = append(b, "\x1b[?1049h"...)
+	}
+	for i, ln := range lines {
+		if i > 0 {
+			b = append(b, "\r\n"...)
+		}
+		b = append(b, ln...)
+	}
+	if up := (srows - 1) - cy; up > 0 {
+		b = append(b, fmt.Sprintf("\x1b[%dA", up)...)
+	}
+	b = append(b, fmt.Sprintf("\x1b[%dG\x1b[0m", cx+1)...)
+	var frames [][]byte
+	for len(b) > replayChunkBytes {
+		frames = append(frames, b[:replayChunkBytes])
+		b = b[replayChunkBytes:]
+	}
+	return append(frames, b)
+}
 
 // ringAppendLocked appends data to the circular replay ring,
 // evicting the oldest bytes. ringMu must be held.
@@ -1456,12 +1507,16 @@ func (k *keeper) handleConn(conn net.Conn) {
 	k.mu.Unlock()
 	ackPayload, _ := marshalFrame(ack)
 	c.enqueue(frameHelloAck, ackPayload)
-	ringWrapped := false
 	if isLocal {
-		replay := k.ringSnapshotLocked()
-		ringWrapped = k.ringWrapped
-		if len(replay) > 0 {
-			c.enqueue(frameOutput, replay)
+		// Rendered repaint (see buildLocalReplay); still under
+		// ringMu so no live Output can overtake it. A failed
+		// enqueue means the client is wedged: drop the attach
+		// (fanout policy) rather than leave a hole mid-repaint.
+		for _, chunk := range k.buildLocalReplay(hello.Cols, hello.Rows) {
+			if !c.enqueue(frameOutput, chunk) {
+				c.close()
+				break
+			}
 		}
 	}
 
@@ -1477,16 +1532,17 @@ func (k *keeper) handleConn(conn net.Conn) {
 		k.ringMu.Unlock()
 		k.applyControllerResize(c, hello.Cols, hello.Rows)
 		k.writeMeta(true) // attach transitions are rare: never throttle
-		if ringWrapped {
-			// Replay began mid-stream (history evicted):
-			// nudge the child to redraw at current size.
-			k.mu.Lock()
-			verified := k.meta.ChildPID > 1 && k.meta.ChildStarted != 0 && pidStartToken(k.meta.ChildPID) == k.meta.ChildStarted && !k.childExited
-			childPID := k.meta.ChildPID
-			k.mu.Unlock()
-			if verified {
-				killGroup(childPID, syscall.SIGWINCH)
-			}
+		// Always nudge the child to redraw at the attaching
+		// terminal's size: the rendered replay carries
+		// screen+scrollback state but not the child's dynamic
+		// modes (mouse reporting, bracketed paste, cursor
+		// visibility), which a redraw re-emits.
+		k.mu.Lock()
+		verified := k.meta.ChildPID > 1 && k.meta.ChildStarted != 0 && pidStartToken(k.meta.ChildPID) == k.meta.ChildStarted && !k.childExited
+		childPID := k.meta.ChildPID
+		k.mu.Unlock()
+		if verified {
+			killGroup(childPID, syscall.SIGWINCH)
 		}
 	}
 	if childExited {
@@ -1737,14 +1793,20 @@ func (k *keeper) handleSnapshotReq(c *kconn, payload []byte) {
 		return
 	}
 	maxLines := req.MaxLines
-	if maxLines < 1 || maxLines > 10000 {
+	if maxLines < 1 {
 		maxLines = 2000
 	}
+	if maxLines > 10000 {
+		maxLines = 10000
+	}
 	maxBytes := req.MaxBytes
-	// Cap accepted snapshot bytes well below maxFrameBytes: JSON
-	// escaping of ESC-dense text can nearly double the frame size,
-	// and an oversized frame gets the connection dropped.
-	if maxBytes < (4<<10) || maxBytes > (256<<10) {
+	// Accept up to the server's capture ceiling (maxCaptureBytes
+	// = maxFrameBytes): the fit loop below shrinks the render
+	// budget until the JSON-encoded frame fits, so a larger
+	// request can never overrun the frame cap — it used to be
+	// clamped to 256 KiB here, silently nullifying any larger
+	// server configuration.
+	if maxBytes < (4<<10) || maxBytes > (1<<20) {
 		maxBytes = 256 << 10
 	}
 	// Fit the JSON-encoded frame under the IPC payload limit:
@@ -1756,7 +1818,7 @@ func (k *keeper) handleSnapshotReq(c *kconn, payload []byte) {
 	cols, rows := k.vt.Size()
 	bracketed := k.vt.BracketedPaste()
 	var resp []byte
-	for _, budget := range []int{maxBytes, 128 << 10, 64 << 10, 32 << 10, 16 << 10} {
+	for _, budget := range []int{maxBytes, 512 << 10, 256 << 10, 128 << 10, 64 << 10, 32 << 10, 16 << 10} {
 		if budget > maxBytes {
 			continue
 		}

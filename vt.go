@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	// 2000 lines matches the server's max snapshot depth: deeper
-	// scrollback is unobservable remotely and only costs keeper RSS.
-	vtDefaultScrollbackLines = 2000
+	// 10000 lines matches the server's maximum snapshot depth
+	// (maxCaptureLines): retention beyond the largest deliverable
+	// snapshot would be unobservable remotely. The cell cap below
+	// is the real memory bound on wide sessions (10000 lines at
+	// 100 cols already reaches it).
+	vtDefaultScrollbackLines = 10000
 	vtMaxScrollbackCells     = 1 << 20
 	vtMaxCols                = 1000
 	vtMaxRows                = 1000
@@ -1633,6 +1636,55 @@ func (v *VT) Snapshot(maxLines, maxBytes int) (string, bool) {
 		truncated = true
 	}
 	return text, truncated
+}
+
+// Replay renders the retained history + screen for a late local
+// attach: scrollback lines (main screen only, tail-bounded by
+// maxScrollBytes) followed by every screen row, so a fresh
+// terminal can be repainted exactly. Rendering from emulator
+// state (not the raw byte-stream suffix) avoids re-executing
+// stale cursor-relative updates, terminal queries and
+// side-effect sequences the child emitted while nobody was
+// attached. cx, cy is the 0-based cursor in screen coordinates
+// and rows the screen height; alt reports an active alternate
+// screen (lines then holds the alternate grid only, no
+// scrollback).
+func (v *VT) Replay(maxScrollBytes int) (lines []string, cx, cy, rows int, alt bool) {
+	alt = v.alt != nil
+	rows = v.rows
+	cx, cy = v.cx, v.cy
+	if alt {
+		lines = make([]string, 0, len(v.screen))
+		for _, row := range v.screen {
+			lines = append(lines, renderLine(row))
+		}
+		return lines, cx, cy, rows, alt
+	}
+	if maxScrollBytes < 0 {
+		maxScrollBytes = 0
+	}
+	var rev []string
+	used := 0
+	for i := len(v.scroll) - 1; i >= 0; i-- {
+		line := renderLine(v.scroll[i])
+		cost := len(line)
+		if used > 0 {
+			cost += 2 // CRLF separator before this line
+		}
+		if used+cost > maxScrollBytes {
+			break
+		}
+		rev = append(rev, line)
+		used += cost
+	}
+	lines = make([]string, 0, len(rev)+len(v.screen))
+	for j := len(rev) - 1; j >= 0; j-- {
+		lines = append(lines, rev[j])
+	}
+	for _, row := range v.screen {
+		lines = append(lines, renderLine(row))
+	}
+	return lines, cx, cy, rows, alt
 }
 
 // Resize changes dimensions: content is preserved by index (no

@@ -28,6 +28,14 @@ const detachKeyByte = 0x1c // Ctrl+\
 // to redirected output.
 const detachModeReset = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[<u"
 
+// attachClearSeq purges the host terminal's scrollback and screen
+// before the first replayed frame: without it, whatever the pane
+// showed before attach (an earlier program's output) remains in
+// the host scrollback above the session's history and
+// interleaves with it when the user scrolls up. Written only to
+// a real TTY stdout, never to redirected output.
+const attachClearSeq = "\x1b[3J\x1b[2J\x1b[H\x1b[0m"
+
 // Input pipeline bounds. The keeper acknowledges every Input frame;
 // the client keeps at most inputAckWindow frames unacknowledged and
 // retries a RefusedFull chunk instead of ever dropping keystrokes.
@@ -421,9 +429,15 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	}()
 
 	// Output loop runs on this goroutine until the connection ends.
+	stdoutTTY := false
+	if f, ok := stdout.(*os.File); ok {
+		_, terr := termGet(f)
+		stdoutTTY = terr == nil
+	}
 	var exitCode *int
 	var fatalMsg string
 	var stdoutBroken bool
+	cleared := false
 	for {
 		typ, payload, rerr := readFrame(conn)
 		if rerr != nil {
@@ -431,6 +445,12 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 		}
 		switch typ {
 		case frameOutput:
+			if !cleared {
+				cleared = true
+				if stdoutTTY {
+					_, _ = stdout.Write([]byte(attachClearSeq))
+				}
+			}
 			if _, werr := stdout.Write(payload); werr != nil {
 				// Redirected stdout closed (e.g. piped to
 				// head): stop consuming frames, detach locally.
@@ -468,11 +488,6 @@ func runLocalClient(socketPath, name string, stdin io.Reader, termFile, winsizeF
 	// stdin Read still blocked there is that goroutine's own lifetime
 	// (process exit reaps it). Restore terminal before reporting.
 	restore()
-	stdoutTTY := false
-	if f, ok := stdout.(*os.File); ok {
-		_, terr := termGet(f)
-		stdoutTTY = terr == nil
-	}
 	if termFile != nil && stdoutTTY {
 		// Unwind TUI modes the child may have left enabled in
 		// the outer terminal (the app is still running and will

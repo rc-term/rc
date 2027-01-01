@@ -51,7 +51,7 @@ const (
 	defaultListen     = "127.0.0.1:8787"
 	defaultPubURL     = "http://127.0.0.1:8787"
 	defaultPoll       = 350 * time.Millisecond
-	defaultMaxLines   = 2000
+	defaultMaxLines   = 10000
 	defaultMaxBytes   = 256 << 10
 	defaultMaxClients = 8
 	defaultDeviceTTL  = 10 * 24 * time.Hour

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -216,6 +217,62 @@ func TestKeeperReplayToLateLocalAttach(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("late local attach did not receive replay")
+	}
+}
+
+// TestKeeperReplayIncludesScrollback: more lines than the screen
+// holds before any local attach must reach the late local client
+// through the rendered replay (scrollback portion), not just the
+// visible screen — this is what a user scrolling up in their
+// Mac terminal sees.
+func TestKeeperReplayIncludesScrollback(t *testing.T) {
+	sess, _ := startTestKeeper(t, "replay-scroll", "/bin/cat")
+	conn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keeperHello(conn, "remote", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	var in strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&in, "replay-line-%03d\n", i)
+	}
+	if err := writeFrame(conn, frameInput, []byte(in.String())); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	waitFor(t, 5*time.Second, func() bool {
+		return strings.Contains(remoteSnapshot(t, sess).Text, "replay-line-199")
+	}, "200 lines in snapshot")
+
+	lconn, err := dialKeeper(sess.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lconn.Close()
+	if _, err := keeperHello(lconn, "local", 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	_ = lconn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var replay []byte
+	for i := 0; i < 40; i++ {
+		typ, payload, err := readFrame(lconn)
+		if err != nil {
+			break
+		}
+		if typ == frameOutput {
+			replay = append(replay, payload...)
+			if strings.Contains(string(replay), "replay-line-000") && strings.Contains(string(replay), "replay-line-199") {
+				break
+			}
+		}
+	}
+	if !strings.Contains(string(replay), "replay-line-000") {
+		t.Fatalf("replay missing oldest scrollback line; got %q", replay)
+	}
+	if !strings.Contains(string(replay), "replay-line-199") {
+		t.Fatalf("replay missing last line; got %q", replay)
 	}
 }
 
