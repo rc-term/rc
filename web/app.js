@@ -1264,9 +1264,9 @@
 
   // Clipboard write with a bounded wait: iOS Safari can leave
   // writeText pending forever (and start rejecting it after a few
-  // calls), which used to hang copy silently with no feedback.
-  // Racing a timeout lets the textarea fallback still run inside
-  // the tap's activation window.
+  // calls). The bound only limits how long failure feedback is
+  // delayed; copyText tries the synchronous textarea copy first,
+  // so this async write is only a backup.
   function clipboardWrite(text) {
     if (!navigator.clipboard || !navigator.clipboard.writeText) {
       return Promise.resolve(false);
@@ -1279,35 +1279,42 @@
     }
     return Promise.race([
       Promise.resolve(write).then(() => true, () => false),
-      new Promise((resolve) => { setTimeout(() => resolve(false), 1500); }),
+      new Promise((resolve) => { setTimeout(() => resolve(false), 3000); }),
     ]);
   }
 
-  async function copyText(text, doneMsg) {
+  function copyText(text, doneMsg) {
     if (!text) {
       setError('Nothing to copy');
-      return false;
+      return Promise.resolve(false);
     }
+    // Synchronous textarea copy first, still inside the tap
+    // handler: iOS Safari only honours execCommand('copy') during
+    // the gesture itself, so deferring the fallback behind an
+    // awaited or timed-out clipboard write loses the gesture
+    // and every copy then fails there. When the synchronous copy
+    // is unavailable the async clipboard write runs as backup;
+    // invoked in this same task, its activation still covers it.
     let ok = false;
     try {
-      ok = await clipboardWrite(text);
+      ok = fallbackCopy(text);
     } catch (_) {
       ok = false;
     }
-    if (!ok) {
-      try {
-        ok = fallbackCopy(text);
-      } catch (_) {
-        ok = false;
+    if (ok) {
+      setError('');
+      setFeedback(doneMsg, 'ok');
+      return Promise.resolve(true);
+    }
+    return clipboardWrite(text).then((wrote) => {
+      if (!wrote) {
+        setError('Copy failed');
+        return false;
       }
-    }
-    if (!ok) {
-      setError('Copy failed');
-      return false;
-    }
-    setError('');
-    setFeedback(doneMsg, 'ok');
-    return true;
+      setError('');
+      setFeedback(doneMsg, 'ok');
+      return true;
+    });
   }
 
   $('copyBuffer').addEventListener('click', async () => {
@@ -1467,20 +1474,25 @@
     updateSelectInfo();
   });
 
-  // execCommand fallback (clipboard API refused/hung). iOS Safari
-  // only copies from a textarea that is inside the viewport and
-  // selected while focused, so pin it top-left with a 16px font
-  // (smaller triggers focus zoom and a failed copy). Temporary:
-  // always removed, never left holding the selection.
+  // execCommand copy (clipboard API refused/hung/unavailable).
+  // iOS Safari only copies from a textarea that is inside the
+  // viewport and selected while focused, so pin it top-left with
+  // a 16px font (smaller triggers focus zoom and a failed copy);
+  // wrap="off" keeps a whole-buffer copy on one layout line
+  // instead of reflowing the text through a narrow box.
+  // Temporary: always removed, and focus returns to whatever
+  // held it before the copy.
   function fallbackCopy(text) {
+    const prevFocus = document.activeElement;
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
+    ta.setAttribute('wrap', 'off');
     ta.style.position = 'fixed';
     ta.style.top = '0';
     ta.style.left = '0';
-    ta.style.width = '2px';
-    ta.style.height = '2px';
+    ta.style.width = '200px';
+    ta.style.height = '20px';
     ta.style.opacity = '0';
     ta.style.fontSize = '16px';
     document.body.appendChild(ta);
@@ -1492,6 +1504,9 @@
       ok = document.execCommand('copy') === true;
     } finally {
       document.body.removeChild(ta);
+      if (prevFocus && prevFocus !== ta && document.contains(prevFocus) && prevFocus.focus) {
+        try { prevFocus.focus({ preventScroll: true }); } catch (_) { try { prevFocus.focus(); } catch (_) {} }
+      }
     }
     return ok;
   }

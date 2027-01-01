@@ -582,6 +582,17 @@ def run_stream_checks(ws, port, token, env, rc_bin):
   try { navigator.clipboard.writeText = cap; }
   catch (e) { Object.defineProperty(navigator, 'clipboard', { value: { writeText: cap }, configurable: true }); }
   window.__origExec = document.execCommand ? document.execCommand.bind(document) : null;
+  if (window.__origExec) {
+    document.execCommand = (cmd) => {
+      if (cmd !== 'copy') return window.__origExec(cmd);
+      const el = document.activeElement;
+      if (el && typeof el.value === 'string' && el.selectionStart != null) {
+        window.__copied.push(el.value.slice(el.selectionStart, el.selectionEnd));
+        return true;
+      }
+      return false;
+    };
+  }
   const p = document.getElementById('prompt');
   p.value = 'draft-keep-me';
   p.dispatchEvent(new Event('input', { bubbles: true }));
